@@ -1,7 +1,7 @@
 # Terrain atlas retirement probe
 
-Run `./src/probes/terrain_atlas/run.ps1` from PowerShell after the project classes and
-`build/reports/mesh-earlywindow-review/runtime-classpath.txt` are available. The script
+Run `./src/probes/terrain_atlas/run.ps1` from PowerShell after compiling the project.
+The Gradle wrapper resolves this checkout's runtime classpath offline. The script
 uses the installed GraalVM 25 and cached Kotlin 2.5.0-Beta2 compiler; it downloads nothing.
 
 The actual buffer, upload arena, transient memory and meshlet residency sources are

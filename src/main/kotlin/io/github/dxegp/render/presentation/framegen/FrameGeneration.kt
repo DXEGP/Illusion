@@ -162,10 +162,9 @@ object FrameGeneration {
     }
 
     @JvmStatic
-    fun load(file: File) {
-        if (!file.isFile) return
+    fun load(file: File, lines: List<String>) {
         val entries = try {
-            file.readLines(StandardCharsets.UTF_8).mapNotNull { line ->
+            lines.mapNotNull { line ->
                 val separator = line.indexOf(':')
                 if (separator <= 0) null else line.substring(0, separator) to
                     line.substring(separator + 1).trim().removeSurrounding("\"").lowercase(Locale.ROOT)

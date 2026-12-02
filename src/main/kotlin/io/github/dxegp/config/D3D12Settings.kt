@@ -121,11 +121,15 @@ object D3D12Settings {
         snapshot = null
         pushed = null
     }
-    /**
-     * 把开关交给 DLL。幂等：比较用的字符串必须包含每一个推下去的值，漏一个就漏推。
-     *
-     * <p>配置加载时 ABI 可能还不可用（那次推送被丢掉），所以设备建好后必须再调一次。
-     */
+    fun applyCaptureBeforeDeviceCreation() {
+        val enabled = IllusionConfig.PIX_CAPTURE.get() || IllusionConfig.PIX_TIMING_CAPTURE.get()
+        when (val status = MCDR_ABI.D3D12SetPIXCapture(enabled)) {
+            1 -> IllusionLogger.infoMessage("PIX capture layer loaded")
+            0 -> if (enabled) IllusionLogger.infoMessage("PIX capture requested")
+            else -> if (enabled) IllusionLogger.warnMessage("PIX capture unavailable ($status)")
+        }
+    }
+
     fun pushToNative() {
         if (!MCDR_ABI.isAvailable()) return
         val s = snapshot()
@@ -143,6 +147,7 @@ object D3D12Settings {
         }
         if (wanted == pushed) return
         pushed = wanted
+        IllusionLogger.pushNative()
         MCDR_ABI.D3D12SetEnvironment("DX12_DEBUG_LAYER", if (s.debugLayer) "1" else null)
         MCDR_ABI.D3D12SetEnvironment("DX12_PROF", if (s.profiling) "1" else null)
         MCDR_ABI.D3D12SetEnvironment(

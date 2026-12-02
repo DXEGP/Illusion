@@ -80,6 +80,7 @@ internal object NagaShaderProcessor {
 
     fun toolFingerprint(): String = fingerprint
 
+    /** 转换是无共享状态的纯调用，预热线程池按 [io.github.dxegp.render.compilation.VanillaPipelineCompiler] 的 worker 数并发进入。 */
     fun convert(input: ShaderConversionRequest): D3D12ShaderConversion {
         val filename = input.filename
         val request = JsonObject().apply {

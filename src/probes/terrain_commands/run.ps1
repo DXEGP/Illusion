@@ -9,7 +9,7 @@ $compilerJars = foreach ($library in $libraries) {
 $productionClasses = Join-Path $projectRoot 'build/classes/kotlin/main'
 $classpath = @($productionClasses, (Join-Path $projectRoot 'build/classes/java/main'),
     (Join-Path $projectRoot 'build/moddev/artifacts/minecraft-patched-26.3.0.95-merged.jar'),
-    (Get-Content -LiteralPath (Join-Path $projectRoot 'build/reports/mesh-earlywindow-review/runtime-classpath.txt') -Raw).Trim()) -join ';'
+    (& "$PSScriptRoot/../terrain_validation/runtime-classpath.ps1")) -join ';'
 $sources = @((Join-Path $projectRoot 'src/main/kotlin/io/github/dxegp/render/terrain/mesh/D3D12MeshDrawCapture.kt'),
     (Join-Path $projectRoot 'src/main/kotlin/io/github/dxegp/render/terrain/mesh/TerrainGeometryAllocations.kt'),
     (Join-Path $projectRoot 'src/main/kotlin/io/github/dxegp/render/terrain/mesh/D3D12TerrainWorkGraph.kt'),

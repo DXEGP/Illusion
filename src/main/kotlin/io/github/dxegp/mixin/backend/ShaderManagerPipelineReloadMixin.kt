@@ -51,7 +51,8 @@ abstract class ShaderManagerPipelineReloadMixin {
                 throw failure
             }
             try {
-                compile.apply(source).whenComplete { _, failure ->
+                pipelines.awaitPipelineReload(reload).thenComposeAsync(
+                    { compile.apply(source) }, executor).whenComplete { _, failure ->
                     pipelines.completePipelineReload(reload)
                     if (failure != null) pipelines.abortPipelineReload(reload)
                 }

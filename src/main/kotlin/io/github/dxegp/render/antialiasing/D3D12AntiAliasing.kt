@@ -75,10 +75,9 @@ object D3D12AntiAliasing {
     }
 
     @JvmStatic
-    fun load(file: File) {
-        if (!file.isFile) return
+    fun load(file: File, lines: List<String>) {
         try {
-            val line = file.readLines(StandardCharsets.UTF_8).firstOrNull {
+            val line = lines.firstOrNull {
                 it.startsWith("$OPTIONS_KEY:")
             } ?: return
             val mode = line.substring(OPTIONS_KEY.length + 1).trim().toIntOrNull() ?: return

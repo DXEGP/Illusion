@@ -4,6 +4,7 @@ import com.llamalad7.mixinextras.injector.ModifyExpressionValue
 import com.llamalad7.mixinextras.sugar.Local
 import com.mojang.blaze3d.vertex.UberGpuBuffer
 import io.github.dxegp.render.terrain.mesh.TerrainGeometryAllocations
+import io.github.dxegp.d3d12.device.isD3D12BackendActive
 import io.github.dxegp.render.terrain.mesh.TerrainGeometryExtractionSource
 import net.minecraft.client.renderer.chunk.ChunkSectionLayer
 import net.minecraft.client.renderer.chunk.SectionMesh
@@ -24,6 +25,7 @@ abstract class SectionGeometryAllocationMixin : TerrainGeometryExtractionSource 
         at = [At(value = "NEW", target = "com/mojang/blaze3d/vertex/UberGpuBuffer")], require = 2)
     private fun illusionAttachGeometryHeap(buffer: UberGpuBuffer<SectionMesh>,
         @Local(argsOnly = true) layer: ChunkSectionLayer): UberGpuBuffer<SectionMesh> {
+        if (!isD3D12BackendActive()) return buffer
         val dispatcher = illusionGeometryDispatcher ?: TerrainGeometryAllocations.Dispatcher(copyLock)
             .also { illusionGeometryDispatcher = it }
         dispatcher.attachBuffer(layer, buffer)

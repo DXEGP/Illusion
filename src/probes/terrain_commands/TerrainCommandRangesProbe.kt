@@ -1,6 +1,12 @@
 package io.github.dxegp.render.terrain.mesh
 
+import com.mojang.blaze3d.vertex.ByteBufferBuilder
+import com.mojang.blaze3d.vertex.MeshData
 import com.mojang.blaze3d.vertex.TlsfAllocator
+import com.mojang.renderpearl.api.pipeline.IndexType
+import com.mojang.renderpearl.api.pipeline.PrimitiveTopology
+import net.minecraft.client.renderer.chunk.ChunkSectionLayer
+import org.lwjgl.system.MemoryUtil
 import com.mojang.renderpearl.api.buffers.GpuBuffer
 import com.mojang.renderpearl.api.buffers.GpuBufferSlice
 import io.github.dxegp.d3d12.resource.D3D12GpuBuffer
@@ -8,6 +14,24 @@ import net.minecraft.client.renderer.DynamicGpuData
 import java.util.concurrent.locks.ReentrantLock
 
 fun main() {
+    fun buildSection(quadCount: Int): D3D12SectionGeometry {
+        val layer = ChunkSectionLayer.SOLID
+        val byteCount = 4 * quadCount * layer.vertexFormat().vertexSize
+        return ByteBufferBuilder(byteCount).use { buffer ->
+            MemoryUtil.memSet(buffer.reserve(byteCount), 0, byteCount.toLong())
+            val draw = MeshData.DrawState(layer.vertexFormat(), 4 * quadCount, 6 * quadCount,
+                PrimitiveTopology.QUADS, IndexType.SHORT)
+            MeshData(checkNotNull(buffer.build()), draw).use { mesh ->
+                D3D12SectionGeometry(mapOf(layer to mesh), 16)
+            }
+        }
+    }
+    val oldSection = buildSection(17)
+    val retained = checkNotNull(oldSection.snapshot("SOLID"))
+    val edited = checkNotNull(buildSection(1).snapshot("SOLID"))
+    oldSection.retire()
+    check(oldSection.snapshot("SOLID") == null && retained.generation != edited.generation)
+    check(retained.meshlets.map { it.quadCount } == listOf(16, 1) && edited.quadCount == 1)
     val commands = D3D12GpuBuffer(GpuBuffer.USAGE_INDIRECT_PARAMETERS, 320)
     val vertices = D3D12GpuBuffer(GpuBuffer.USAGE_VERTEX, 4096)
     val unrelated = D3D12GpuBuffer(GpuBuffer.USAGE_INDIRECT_PARAMETERS, 320)

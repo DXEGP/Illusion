@@ -1,107 +1,128 @@
 package io.github.dxegp.d3d12.ffi
 
 import io.github.dxegp.diagnostics.IllusionLogger
+import java.io.IOException
+import java.io.InputStream
+import java.nio.file.AtomicMoveNotSupportedException
 import java.nio.file.Files
 import java.nio.file.Path
+import java.nio.file.StandardCopyOption.ATOMIC_MOVE
+import java.nio.file.StandardCopyOption.REPLACE_EXISTING
+import java.util.Arrays
+import java.util.concurrent.ExecutionException
+import java.util.concurrent.FutureTask
 
 internal object NativeLibraryResources {
     private const val LIB_NAME = "MCDR.dll"
     private const val EXTRACT_DIR = "dxrmc"
     private const val VENDOR_MANIFEST = "/vendor/manifest.txt"
+    private const val COMPARE_BUFFER_SIZE = 64 * 1024
+
+    private enum class Extraction { MISSING, CURRENT, EXTRACTED }
+
+    private val mcdrExtraction by lazy {
+        FutureTask(::extractMcdr).also { task ->
+            Thread.ofPlatform().daemon().name("dxrmc-native-resources").start(task)
+        }
+    }
+
+    @JvmStatic
+    fun prefetchMcdr() {
+        mcdrExtraction
+    }
+
+    fun awaitMcdrPath(): Path = try {
+        mcdrExtraction.get()
+    } catch (failure: ExecutionException) {
+        throw checkNotNull(failure.cause)
+    } catch (failure: InterruptedException) {
+        Thread.currentThread().interrupt()
+        throw failure
+    }
 
     fun extractRequiredLibrary(name: String): Path {
-        val bytes = javaClass.getResourceAsStream("/$name")?.use { it.readAllBytes() }
-            ?: error("Required compiler library is not packaged: $name")
-        val directory = Path.of(System.getProperty("user.dir"), EXTRACT_DIR)
-        Files.createDirectories(directory)
-        val target = directory.resolve(name)
-        if (!Files.exists(target) || !Files.readAllBytes(target).contentEquals(bytes)) {
-            Files.write(target, bytes)
+        val directory = Files.createDirectories(Path.of(System.getProperty("user.dir"), EXTRACT_DIR))
+        val target = directory.resolve(name).toAbsolutePath()
+        check(extractResource("/$name", target) != Extraction.MISSING) {
+            "Required compiler library is not packaged: $name"
         }
-        return target.toAbsolutePath()
+        return target
     }
-    /** Copy MCDR.dll to `<user.dir>/dxrmc/` and return the path; refreshed on a byte difference, not on timestamps (JAR entries are pinned to 1980). */
-    fun extractLibrary(): Path {
-        val dir = Path.of(System.getProperty("user.dir"), EXTRACT_DIR)
-        Files.createDirectories(dir)
-        extractVendorResources(dir)
-        val dllPath = dir.resolve(LIB_NAME)
-        var useJarDll = true
-        var jarBytes: ByteArray? = null
-        try {
-            NativeLibraryResources::class.java.getResourceAsStream("/${LIB_NAME}").use { input ->
-                if (input != null) {
-                    jarBytes = input.readAllBytes()
-                }
-            }
-        } catch (ignored: Exception) {
 
+    private fun extractMcdr(): Path {
+        val directory = Files.createDirectories(Path.of(System.getProperty("user.dir"), EXTRACT_DIR))
+        extractVendorResources(directory)
+        val target = directory.resolve(LIB_NAME).toAbsolutePath()
+        check(extractResource("/$LIB_NAME", target) != Extraction.MISSING || Files.isRegularFile(target)) {
+            "$LIB_NAME is neither packaged in the JAR nor present at $target"
         }
-        if (jarBytes == null) {
-            if (!Files.exists(dllPath)) {
-                throw IllegalStateException("${LIB_NAME} is neither packaged in the JAR nor present at "
-                    + "${dllPath.toAbsolutePath()} — build the MCDR native project first")
-            }
-            useJarDll = false
-        } else if (Files.exists(dllPath)) {
-            try {
-                if (jarBytes.contentEquals(Files.readAllBytes(dllPath))) {
-                    useJarDll = false
-                }
-            } catch (ignored: Exception) {
-
-            }
-        }
-        if (useJarDll) {
-            Files.write(dllPath, jarBytes!!)
-        }
-        return dllPath.toAbsolutePath()
+        return target
     }
-    /** Unpack the bundled SDK runtimes next to MCDR.dll; never throws — a missing or broken SDK must only make itself unavailable. */
-    private fun extractVendorResources(dir: Path) {
-        try {
-            val entries = javaClass.getResourceAsStream(VENDOR_MANIFEST)?.use { input ->
-                input.readAllBytes().toString(Charsets.UTF_8)
-                    .lineSequence()
-                    .map { it.trim() }
-                    .filter { it.isNotEmpty() && !it.startsWith("#") }
-                    .toList()
+
+    private fun extractVendorResources(directory: Path) {
+        val entries = try {
+            javaClass.getResourceAsStream(VENDOR_MANIFEST)?.bufferedReader()?.useLines { lines ->
+                lines.map(String::trim).filter { it.isNotEmpty() && !it.startsWith("#") }.toList()
             } ?: return
-            var written = 0
-            var current = 0
-            val problems = mutableListOf<String>()
-            for (entry in entries) {
-                try {
-                    val bytes = javaClass.getResourceAsStream("/$entry")?.use { it.readAllBytes() }
-                    if (bytes == null) {
-                        problems += "$entry (未打进 JAR)"
-                        continue
-                    }
-                    val target = dir.resolve(entry.substringAfterLast('/'))
+        } catch (failure: IOException) {
+            IllusionLogger.warnMessage("SDK runtime manifest: ${failure.javaClass.simpleName}")
+            return
+        }
 
-                    if (Files.exists(target)) {
-                        val same = try {
-                            Files.readAllBytes(target).contentEquals(bytes)
-                        } catch (ignored: Exception) {
-                            false
-                        }
-                        if (same) {
-                            current++
-                            continue
-                        }
-                    }
-                    Files.write(target, bytes)
-                    written++
-                } catch (t: Throwable) {
-                    problems += "$entry (${t.message ?: t::class.java.simpleName})"
+        var written = 0
+        for (entry in entries) {
+            val name = entry.substringAfterLast('/')
+            try {
+                when (extractResource("/$entry", directory.resolve(name))) {
+                    Extraction.EXTRACTED -> written++
+                    Extraction.CURRENT -> Unit
+                    Extraction.MISSING -> IllusionLogger.warnMessage("SDK runtime missing: $name")
                 }
+            } catch (failure: IOException) {
+                IllusionLogger.warnMessage("SDK runtime $name: ${failure.javaClass.simpleName}")
             }
-            if (written > 0 || problems.isNotEmpty()) {
-                IllusionLogger.infoMessage("SDK runtime DLLs: $written extracted, $current already current"
-                    + (if (problems.isEmpty()) "" else "; ${problems.size} failed: ${problems.joinToString("; ")}"))
-            }
-        } catch (ignored: Throwable) {
+        }
+        if (written > 0) IllusionLogger.infoMessage("SDK runtime files extracted: $written")
+    }
 
+    private fun extractResource(resource: String, target: Path): Extraction {
+        val source = javaClass.getResourceAsStream(resource) ?: return Extraction.MISSING
+        source.use { packaged ->
+            if (!Files.isRegularFile(target)) {
+                replaceFile(target, packaged)
+                return Extraction.EXTRACTED
+            }
+            val current = Files.newInputStream(target).use { installed -> contentMatches(packaged, installed) }
+            if (current) return Extraction.CURRENT
+        }
+
+        val updated = javaClass.getResourceAsStream(resource) ?: throw IOException("Resource disappeared: $resource")
+        updated.use { replaceFile(target, it) }
+        return Extraction.EXTRACTED
+    }
+
+    private fun replaceFile(target: Path, source: InputStream) {
+        val staged = Files.createTempFile(target.parent, target.fileName.toString(), ".part")
+        try {
+            Files.copy(source, staged, REPLACE_EXISTING)
+            try {
+                Files.move(staged, target, ATOMIC_MOVE, REPLACE_EXISTING)
+            } catch (_: AtomicMoveNotSupportedException) {
+                Files.move(staged, target, REPLACE_EXISTING)
+            }
+        } finally {
+            Files.deleteIfExists(staged)
+        }
+    }
+
+    private fun contentMatches(packaged: InputStream, installed: InputStream): Boolean {
+        val packagedBytes = ByteArray(COMPARE_BUFFER_SIZE)
+        val installedBytes = ByteArray(COMPARE_BUFFER_SIZE)
+        while (true) {
+            val count = packaged.readNBytes(packagedBytes, 0, packagedBytes.size)
+            if (installed.readNBytes(installedBytes, 0, installedBytes.size) != count) return false
+            if (count == 0) return true
+            if (!Arrays.equals(packagedBytes, 0, count, installedBytes, 0, count)) return false
         }
     }
 }

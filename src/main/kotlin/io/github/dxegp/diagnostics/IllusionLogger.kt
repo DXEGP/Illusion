@@ -110,8 +110,7 @@ object IllusionLogger {
 
     /** 应用 `config/dxr_mc-client.toml` 当前值（配置加载/变更时调用）。 */
     fun applyFromConfig() {
-        applyOpt(IllusionConfig.LOG_LEVEL.get(), IllusionConfig.NATIVE_VERBOSE.get(),
-            IllusionConfig.SHUTDOWN_TRACE.get(), IllusionConfig.NATIVE_LOG_FILE.get())
+        applyOpt(IllusionConfig.LOG_LEVEL.get(), IllusionConfig.NATIVE_VERBOSE.get())
     }
 
     /** 立刻应用内置默认值：本类在配置读到之前就会被触碰，这段窗口里的输出也得已被过滤。 */
@@ -121,14 +120,10 @@ object IllusionLogger {
 
     /**
      * 配置加载与热变更都走这里。
-     * @param shutdownTrace 关停路径的 native 进度标记是否**无视 logLevel 恒定输出**（默认 true，与 native 默认一致）
-     * @param nativeLogFile native 日志镜像到该文件，空 = 只走 stderr；启动器不落盘子进程输出，用户端取证只靠它
      */
     fun applyOpt(
         level: IllusionLogLevel,
         nativeVerbose: Boolean,
-        shutdownTrace: Boolean = true,
-        nativeLogFile: String = "",
     ) {
         val effective = if (ENV_VERBOSE) IllusionLogLevel.DEBUG else level
         configured = effective
@@ -137,7 +132,6 @@ object IllusionLogger {
             Configurator.setLevel(name, effective.toLog4j())
         }
         val nativeLevel = if (ENV_VERBOSE || nativeVerbose) NATIVE_DEBUG else effective.nativeLevel
-        pushNative(nativeLevel, shutdownTrace, nativeLogFile)
         val source = if (ENV_VERBOSE) "D3D12_LOG_VERBOSE" else "config/dxr_mc-client.toml"
         val banner = "log level = $effective (native $nativeLevel, source: $source)"
         if (banner != lastBanner) {
@@ -146,7 +140,10 @@ object IllusionLogger {
         }
     }
 
-    private fun pushNative(level: Int, shutdownTrace: Boolean, nativeLogFile: String) {
+    fun pushNative() {
+        val level = if (ENV_VERBOSE || nativeVerbose) NATIVE_DEBUG else configured.nativeLevel
+        val shutdownTrace = IllusionConfig.SHUTDOWN_TRACE.get()
+        val nativeLogFile = IllusionConfig.NATIVE_LOG_FILE.get()
         try {
             if (MCDR_ABI.isAvailable()) {
                 MCDR_ABI.D3D12SetLogLevel(level)

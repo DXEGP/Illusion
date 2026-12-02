@@ -2,6 +2,7 @@ package io.github.dxegp.mixin.presentation;
 
 import com.llamalad7.mixinextras.injector.ModifyExpressionValue;
 import com.mojang.blaze3d.pipeline.RenderTarget;
+import io.github.dxegp.d3d12.device.D3D12ActiveBackendKt;
 import io.github.dxegp.render.presentation.D3D12GUISplit;
 import net.minecraft.client.renderer.GameRenderer;
 import org.objectweb.asm.Opcodes;
@@ -18,7 +19,9 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 public class GameRendererBlurTargetMixin {
     @Inject(method = "processBlurEffect", at = @At("HEAD"), remap = false)
     private void illusionPrepareBlurBackdrop(CallbackInfo callback) {
-        D3D12GUISplit.prepareBlurBackdrop();
+        if (D3D12ActiveBackendKt.isD3D12BackendActive()) {
+            D3D12GUISplit.prepareBlurBackdrop();
+        }
     }
 
     @ModifyExpressionValue(method = "processBlurEffect", at = @At(value = "FIELD",
@@ -26,7 +29,6 @@ public class GameRendererBlurTargetMixin {
                              "mainRenderTarget:Lcom/mojang/blaze3d/pipeline/RenderTarget;",
                      opcode = Opcodes.GETFIELD), remap = false)
     private RenderTarget dxr_mc$guiTargetForBlur(RenderTarget original) {
-        RenderTarget split = D3D12GUISplit.targetForFrame();
-        return split != null ? split : original;
+        return D3D12ActiveBackendKt.isD3D12BackendActive() ? D3D12GUISplit.targetForFrame() : original;
     }
 }

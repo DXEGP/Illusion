@@ -12,6 +12,7 @@ import io.github.dxegp.d3d12.command.D3D12PreparedRasterCapture
 import io.github.dxegp.d3d12.command.D3D12TerrainPreparedFacts
 import io.github.dxegp.d3d12.command.D3D12RasterAttachmentRole
 import io.github.dxegp.d3d12.device.D3D12AdapterInfo
+import io.github.dxegp.d3d12.device.isD3D12BackendActive
 import io.github.dxegp.d3d12.ffi.MCDR_ABI
 import io.github.dxegp.d3d12.resource.D3D12GpuBuffer
 import io.github.dxegp.d3d12.resource.D3D12TransientMemory
@@ -56,14 +57,14 @@ object D3D12TerrainWorkGraph {
     }
 
     fun requireIndirectAvailable(available: Boolean): Boolean {
-        if (D3D12AdapterInfo.current != null && D3D12Settings.meshTerrain) {
+        if (isD3D12BackendActive() && D3D12Settings.meshTerrain) {
             check(available) { "Terrain Work Graph requires vanilla indirect draw support" }
         }
         return available
     }
 
     fun useIndirectDraw(requested: Boolean): Boolean =
-        requested || (D3D12AdapterInfo.current != null && D3D12Settings.meshTerrain)
+        requested || (isD3D12BackendActive() && D3D12Settings.meshTerrain)
 
     fun requiresOrderedDraw(pipeline: RenderPipeline): Boolean {
         val location = pipeline.location.toString()

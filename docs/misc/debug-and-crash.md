@@ -112,12 +112,10 @@ watchdog 杀掉（watchdog 只看 `Render thread` 在不在），只能由用户
 
 ### 1.5 卡死：`D3D12ExitWatchdog`
 
-在 `IllusionClient` 的 `init` 里 `D3D12ExitWatchdog.start()`（mod 加载期启动，客户端专用）。
+创建 D3D12 设备时，`D3D12ExitWatchdog.start` 接收当前渲染线程。
 
 - 线程名 `backend-exit-watchdog`，`isDaemon = true`。
-- 每 `POLL_MS = 5_000` ms 扫一次 `Thread.getAllStackTraces()`，看有没有名字恰为 `Render thread` 的线程。
-- **先见到过** `Render thread` 才开始判退出（`sawRenderThread`），避免慢启动被误判成退出卡死。
-- 一旦该线程消失，再等 `GRACE_MS = 15_000` ms 复核；仍不在就 `dumpAndExit()`。
+- 守护线程通过 `join()` 等待渲染线程结束。宽限 15 秒后 JVM 仍在运行才调用 `dumpAndExit()`。
 - `dumpAndExit` 把全部线程的 `name [state] daemon=` 与栈帧打到 stderr，并**追加**写
   `%TEMP%\backend-java.log`（`System.getProperty("java.io.tmpdir")`，失败就只留 stderr），最后 `System.exit(1)`。
 
@@ -320,7 +318,6 @@ int formatLogPrefix(char* out, size_t outSize, const char* level, const char* lo
    和前 4 次特定用途的关闭生效，属于临时手段而非日志规范。
 4. 环境变量名在注释与代码之间不一致：`IllusionLogger` 实际读的是 `D3D12_LOG_VERBOSE`，而
    `IllusionConfig` 与该类自己的注释里写的是 `DX12_LOG_VERBOSE`。只有前者生效。
-5. `D3D12ExitWatchdog` 的 dump 头行写「after 20s」，实际是 5 s 轮询 + 15 s 宽限。
 
 ## 5. 诊断开关清单
 

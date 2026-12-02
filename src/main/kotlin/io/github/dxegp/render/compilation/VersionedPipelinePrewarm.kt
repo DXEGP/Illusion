@@ -1,6 +1,11 @@
 package io.github.dxegp.render.compilation
 
 import io.github.dxegp.d3d12.shader.CompilationRevokedException
+import java.util.Collections
+import java.util.concurrent.CompletableFuture
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.Executor
+import java.util.concurrent.atomic.AtomicReference
 
 class VersionedPipelinePrewarm<Key, Value : AutoCloseable> : AutoCloseable {
     private val lock = Any()
@@ -18,27 +23,53 @@ class VersionedPipelinePrewarm<Key, Value : AutoCloseable> : AutoCloseable {
         currentGeneration
     }
 
+    /**
+     * 在 [executor] 上并行编译整份清单。首个失败即停止派发新任务，已编译出的对象全部关闭；
+     * 保持 [inventory] 的顺序进入 [Prepared]，发布端不依赖 Map 的遍历顺序。
+     */
     fun prepare(
         expectedGeneration: Long,
         inventory: Iterable<Key>,
+        executor: Executor,
         compile: (Key) -> Value,
         validate: (Value) -> Boolean,
     ): Prepared<Key, Value> {
-        val staged = LinkedHashMap<Key, Value>()
+        checkGeneration(expectedGeneration)
+        val keys = inventory.toList()
+        val duplicate = keys.groupingBy { it }.eachCount().entries.firstOrNull { it.value > 1 }
+        require(duplicate == null) { "Duplicate pipeline in prewarm inventory: ${duplicate?.key}" }
+        val staged = ConcurrentHashMap<Key, Value>(keys.size)
+        val failure = AtomicReference<Throwable>()
+        val tasks = ArrayList<CompletableFuture<Void>>(keys.size)
         try {
-            checkGeneration(expectedGeneration)
-            for (key in inventory) {
-                check(!staged.containsKey(key)) { "Duplicate pipeline in prewarm inventory: $key" }
-                checkGeneration(expectedGeneration)
-                val pipeline = compile(key)
-                staged[key] = pipeline
-                check(validate(pipeline)) { "Pipeline prewarm failed: $key" }
-                checkGeneration(expectedGeneration)
+            for (key in keys) {
+                if (failure.get() != null) break
+                tasks += CompletableFuture.runAsync({
+                    if (failure.get() != null) return@runAsync
+                    try {
+                        checkGeneration(expectedGeneration)
+                        val pipeline = compile(key)
+                        staged[key] = pipeline
+                        check(validate(pipeline)) { "Pipeline prewarm failed: $key" }
+                        checkGeneration(expectedGeneration)
+                    } catch (error: Throwable) {
+                        failure.compareAndSet(null, error)
+                    }
+                }, executor)
             }
-            return Prepared(this, expectedGeneration, java.util.Collections.unmodifiableMap(staged))
-        } catch (failure: Throwable) {
-            closeAll(staged.values, failure)
-            throw failure
+        } catch (error: Throwable) {
+            failure.compareAndSet(null, error)
+        }
+        CompletableFuture.allOf(*tasks.toTypedArray()).join()
+        try {
+            failure.get()?.let { throw it }
+            checkGeneration(expectedGeneration)
+            val ordered = LinkedHashMap<Key, Value>(keys.size)
+            for (key in keys) ordered[key] = staged.getValue(key)
+            return Prepared(this, expectedGeneration, Collections.unmodifiableMap(ordered))
+        } catch (error: Throwable) {
+            closeAll(staged.values, error)
+            throw error
         }
     }
 

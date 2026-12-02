@@ -93,6 +93,11 @@ VS/PS 和生成的 MS/AS 均由 DXC 产生 SM6.9 DXIL，具体地形执行约束
 `VanillaFrameCoordinator` 是帧资源版本的唯一 owner。`prepareResourceReload()` 在帧间计算下一版本并保留本次候选；`VanillaPipelineCompiler.publishPipelineReload` 安装可恢复的 frontend、成功提交同代 native programs 后，由候选发布 `resourceVersion`。即使主颜色、深度附件和尺寸不变，下一真实帧也采用新版本；失败或撤销的重载保持旧版本，下一帧按版本比较撤销旧 motion、VRS 和重建历史兼容。
 
 `VanillaPipelineCompiler` 的 source cache 按真实 source identity、generation、id/stage/defines 保存模块，pipeline cache 保存普通与 flipY 变体。重载 token 校验所属 compiler，新代际撤销旧 pending；缓存与 frontend 各持独立租约，成功发布才更换活动缓存。设备只通过中立 compiler 接口转交 SPI 调用。
+
+启动时，安装原版 fallback cache 前先提交 GUI 与 GUI_TEXTURED 两种方向的编译，有 Tracy 时也提交 TRACY_BLIT。已发布资源上的新管线在原版前端反射开始前提交 normal 与 flipY。其它缓存未命中进入 `illusion-pipeline-compile`。按管线、方向和实际源码的身份合并同一请求。原版 `PipelineCache.get` 或 `setPipeline` 立即需要一个尚未完成的 PSO 时，可以在锁外等待该任务。关闭原版缓存时，最后一个编译任务读完才会释放源码的 include 缓冲。
+
+`beginPipelineReload` 在渲染线程登记事务和收集清单。`illusion-pipeline-prewarm` 把两种方向的管线交给 2 个 worker。后台完成后，原版 `finishCompile` 取已准备好的结果，`publishPipelineReload` 在渲染线程一次性安装。准备期间绘制继续使用已发布缓存。撤销后关闭已建的管线，后台准备与原版前端都退出后才关闭源码。设备关闭须等编译线程退出后才能销毁 native 设备。
+`CompletedCompilationCache` 对同一 fingerprint 的在途转换只执行一次，等待者共享同一个 future；`invalidate()`/`close()` 以 `CompilationRevokedException` 终止在途任务。`NagaShaderProcessor.convert` 不再串行化：库按无共享状态的可重入调用实现，worker 可并行进入。
 库不保存跨调用 IR；每次转换独立持有数据，原模块不会因另一条管线重绑定而被修改。
 native DXIL 缓存拥有最终 DXC 产物；生成源码变化自然改变其内容键。
 

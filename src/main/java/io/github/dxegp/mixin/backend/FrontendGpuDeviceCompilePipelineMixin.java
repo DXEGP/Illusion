@@ -5,6 +5,7 @@ import com.mojang.renderpearl.api.pipeline.RenderPipeline;
 import com.mojang.renderpearl.api.pipeline.ShaderSource;
 import com.mojang.renderpearl.frontend.FrontendGpuDevice;
 import io.github.dxegp.d3d12.backend.D3D12PipelineBridge;
+import io.github.dxegp.d3d12.device.D3D12Device;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
@@ -28,5 +29,8 @@ public class FrontendGpuDeviceCompilePipelineMixin {
     private void dxr_mc$registerPipeline(RenderPipeline pipeline, ShaderSource shaderSource,
         Executor executor, CallbackInfoReturnable<CompletableFuture<CompiledRenderPipeline.Pending>> cir) {
         D3D12PipelineBridge.register(pipeline, shaderSource);
+        if (((FrontendGpuDeviceBackendAccessor) this).illusionBackend() instanceof D3D12Device device) {
+            device.getPipelines().prewarmFrontendPipeline(shaderSource, pipeline);
+        }
     }
 }

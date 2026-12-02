@@ -3,6 +3,7 @@ package io.github.dxegp.mixin.temporal
 import com.mojang.renderpearl.api.buffers.GpuBufferSlice
 import com.llamalad7.mixinextras.injector.wrapmethod.WrapMethod
 import com.llamalad7.mixinextras.injector.wrapoperation.Operation
+import io.github.dxegp.d3d12.device.isD3D12BackendActive
 import io.github.dxegp.render.frame.vanilla.VanillaFrameCoordinator
 import net.minecraft.client.renderer.LevelRenderer
 import net.minecraft.client.renderer.LevelTargetBundle
@@ -31,6 +32,10 @@ abstract class LevelRendererMainPassDepthMixin {
         thirdFlag: Boolean,
         operation: Operation<Any?>,
     ) {
+        if (!isD3D12BackendActive()) {
+            operation.call(slice, firstFlag, sections, frame, secondFlag, thirdFlag)
+            return
+        }
         try {
             operation.call(slice, firstFlag, sections, frame, secondFlag, thirdFlag)
         } catch (failure: Throwable) {
@@ -41,7 +46,7 @@ abstract class LevelRendererMainPassDepthMixin {
 
     @Inject(method = ["lambda\$addMainPass\$0"], at = [At("HEAD")], remap = false)
     private fun illusionWorldPassStarted(callback: CallbackInfo) {
-        VanillaFrameCoordinator.worldPassStarted()
+        if (isD3D12BackendActive()) VanillaFrameCoordinator.worldPassStarted()
     }
 
     @Inject(method = ["lambda\$addMainPass\$0"], at = [At("RETURN")], remap = false)
@@ -54,6 +59,6 @@ abstract class LevelRendererMainPassDepthMixin {
         thirdFlag: Boolean,
         callback: CallbackInfo,
     ) {
-        VanillaFrameCoordinator.worldPassCompleted(targets)
+        if (isD3D12BackendActive()) VanillaFrameCoordinator.worldPassCompleted(targets)
     }
 }

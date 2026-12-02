@@ -8,48 +8,32 @@ import kotlin.collections.iterator
  * 判定成立时必须 `System.exit(1)`，否则启动器作为父进程会一直等下去。
  */
 object D3D12ExitWatchdog {
-    private const val RENDER_THREAD_NAME = "Render thread"
-    private const val POLL_MS = 5_000L
     private const val GRACE_MS = 15_000L
 
     @Volatile
     private var started = false
 
     @JvmStatic
-    fun start() {
+    fun start(renderThread: Thread) {
         if (started) return
         started = true
 
         val watchdog = Thread({
             try {
-                var sawRenderThread = false
-                while (true) {
-                    Thread.sleep(POLL_MS)
-                    val renderAlive = renderThreadAlive()
-                    if (renderAlive) {
-                        sawRenderThread = true
-                        continue
-                    }
-                    if (!sawRenderThread) continue
-
-                    Thread.sleep(GRACE_MS)
-                    if (!renderThreadAlive()) {
-                        dumpAndExit()
-                    }
-                }
+                renderThread.join()
+                Thread.sleep(GRACE_MS)
+                dumpAndExit()
             } catch (e: InterruptedException) {
+                Thread.currentThread().interrupt()
             }
         }, "backend-exit-watchdog")
         watchdog.isDaemon = true
         watchdog.start()
     }
 
-    private fun renderThreadAlive(): Boolean =
-        Thread.getAllStackTraces().keys.any { RENDER_THREAD_NAME == it.name }
-
     private fun dumpAndExit() {
         val msg = buildString {
-            append("WATCHDOG: render thread gone but the JVM is still alive after 20s, forcing exit\n")
+            append("WATCHDOG: render thread exited more than ${GRACE_MS / 1000}s ago\n")
             for ((t, stack) in Thread.getAllStackTraces()) {
                 append("Thread ").append(t.name)
                     .append(" [").append(t.state).append("] daemon=")

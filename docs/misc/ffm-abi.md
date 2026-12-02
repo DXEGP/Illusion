@@ -529,5 +529,6 @@ upcall 这条要单独说：`onFenceComplete` 在 native 线程上执行，异�
 
 ## native 资源所有者
 
-`d3d12.ffi.NativeLibraryResources` 负责读取 vendor 清单、按内容刷新运行库与 MCDR.dll。
-`MCDR_ABI` 先调用解包，再用自身共享 Arena 完成唯一 libraryLookup、绑定与布局校验；资源组件不反向初始化 ABI。
+原版选中 D3D12 后，`d3d12.ffi.NativeLibraryResources` 启动一次后台解包，读取 vendor 清单并按内容刷新运行库与 `MCDR.dll`。
+文件先分块比较，有变化时先写临时文件再替换。OpenGL 和 Vulkan 的后端选择不触发解包。
+`MCDR_ABI` 首次加载时等待解包结果，再用自身共享 Arena 完成 `libraryLookup`、绑定和布局校验。解包线程只读写文件，完成后退出。

@@ -4,6 +4,7 @@ import com.mojang.serialization.Codec
 import io.github.dxegp.Illusion
 import io.github.dxegp.render.presentation.framegen.FrameGeneration
 import io.github.dxegp.d3d12.ffi.MCDR_ABI
+import io.github.dxegp.d3d12.device.isD3D12BackendActive
 import java.io.File
 import java.nio.charset.StandardCharsets
 import java.util.Optional
@@ -54,7 +55,7 @@ object NvidiaReflex {
 
     /** native 三个入口都解析到才算可用。 */
     @JvmStatic
-    fun isAvailable(): Boolean = MCDR_ABI.D3D12ReflexAvailable() == 1
+    fun isAvailable(): Boolean = isD3D12BackendActive() && MCDR_ABI.D3D12ReflexAvailable() == 1
 
     private var currentMode: Int = DEFAULT_MODE
 
@@ -64,8 +65,10 @@ object NvidiaReflex {
     private fun push(mode: Int) {
         val effective = if (mode == 0 && FrameGeneration.isEnabled()) 1 else mode
         currentMode = effective
-        MCDR_ABI.D3D12SetReflexMode(effective)
+        if (isD3D12BackendActive()) applyDeviceMode()
     }
+
+    fun applyDeviceMode() = MCDR_ABI.D3D12SetReflexMode(currentMode)
 
     /** 帧生成强制开启入口：必须同时写选项与 native —— 只写选项在 `Options.load` 期间不触发回调。 */
     @JvmStatic
@@ -91,12 +94,9 @@ object NvidiaReflex {
     }
 
     @JvmStatic
-    fun load(file: File) {
-        if (!file.isFile) {
-            return
-        }
+    fun load(file: File, lines: List<String>) {
         try {
-            for (line in file.readLines(StandardCharsets.UTF_8)) {
+            for (line in lines) {
                 if (!line.startsWith("$OPTIONS_KEY:")) {
                     continue
                 }

@@ -1,24 +1,18 @@
 package io.github.dxegp.mixin.antialiasing;
 
-import io.github.dxegp.config.D3D12Settings;
+import io.github.dxegp.d3d12.device.D3D12ActiveBackendKt;
 import net.minecraft.client.renderer.GameRenderer;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
 
-/**
- * 开 mesh 地形时强制走 improved transparency（Wavelet OIT）。
- *
- * <p>必须：经典半透明依赖排序索引缓冲，而 mesh 路径的线程组执行顺序不保证 —— 两者只能二选一；
- * OIT 顺序无关，三段都能直接吃 meshlet 派发。只把开关抬成 true，线框调试（F3 + G）仍按原逻辑走。
- */
 @Mixin(GameRenderer.class)
 public abstract class GameRendererTransparencyMixin {
 
     @Inject(method = "useImprovedTransparency", at = @At("HEAD"), cancellable = true)
-    private void dxr_mc$forceOitForMeshTerrain(CallbackInfoReturnable<Boolean> cir) {
-        if (D3D12Settings.INSTANCE.getMeshTerrain()) {
+    private void dxr_mc$forceD3D12Oit(CallbackInfoReturnable<Boolean> cir) {
+        if (D3D12ActiveBackendKt.isD3D12BackendActive()) {
             cir.setReturnValue(Boolean.TRUE);
         }
     }

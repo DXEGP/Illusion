@@ -98,7 +98,6 @@
     "diagnostics.GuiRendererProfMixin",
     "diagnostics.LevelRendererProfMixin",
     "diagnostics.SectionRenderDispatcherProfMixin",
-    "terrain.SectionUploadCaptureMixin",
     "terrain.CompiledSectionGeometryMixin",
     "terrain.SectionGeometryAllocationMixin",
     "terrain.UberGpuBufferAllocationMixin",

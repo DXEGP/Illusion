@@ -35,7 +35,7 @@ applied → Option/UI；完整 Published → persistent → settingsToSave → o
 
 视频设置项为什么不放进 toml：它们必须是原版 `OptionInstance` 才能复用原版的取值集合与格式化
 键（如 `options.percent_value`）；但它们不是 `Options` 的字段，原版 `processDumpedOptions` 遍历
-看不到，所以由 Kotlin `OptionsRenderOptionsMixin` 在 `Options.load`/`save` 的 TAIL 按 `键:值` 行读写同一文件。loadSavedSettings 包住 AA 与其余项的一次批量加载，全部读入后归一化 requested 并初始化 persistent；AA/比例/DLSS/SR/FG 保存时统一读 settingsToSave。应用通过真实配置候选发布，临时 resize NONE applied 保持可渲染，磁盘仍保存 persistent。详细契约见 [渲染配置](../../rendering/render-configuration.md)。
+看不到，所以由 Kotlin `OptionsRenderOptionsMixin` 在原版 `Options.load` 读文件时收集 `dxrMc` 行，在 TAIL 分发给各选项；保存仍在 `Options.save` 的 TAIL 执行。loadSavedSettings 包住 AA 与其余项的一次批量加载，全部读入后归一化 requested 并初始化 persistent；AA/比例/DLSS/SR/FG 保存时统一读 settingsToSave。应用通过真实配置候选发布，临时 resize NONE applied 保持可渲染，磁盘仍保存 persistent。详细契约见 [渲染配置](../../rendering/render-configuration.md)。
 
 ---
 
@@ -515,7 +515,7 @@ false 都会在下一帧被拉回），不是只在首帧设一次——只设�
 | `config/D3D12Settings.kt` | 把配置解析成不可变 `Snapshot`，处理旧来源兼容层，把关键值推给 native |
 | `render/presentation/D3D12HdrPresentation.kt` | HDR 呈现选项（`options.hdr`）、`options.txt` 读写、重启判定 |
 | `render/vrs/D3D12VRSSettings.kt` | VRS 的两个玩家可见取值（关/自动）与取值翻译键 |
-| `config/ImprovedTransparencyLock.kt` | D3D12 下把「改进的透明」强制常开并给出原因 |
+| `mixin/antialiasing/GameRendererTransparencyMixin.java` | D3D12 绘制时强制 OIT，玩家的原版透明选项保留原值 |
 | `client/settings/D3D12VideoSettingsScreen.kt` | 视频设置屏幕：布局、页签、滚动、绘制、输入、应用/撤销 |
 | `client/settings/D3D12VideoSettingsContent.kt` | 四个页面的内容、条目类型、灰化联动与取值过滤 |
 | `client/settings/D3D12Widget.kt` | 控件基类、`WidgetRenderer`（提取器的 alpha/scissor 封装）、调色板 |
@@ -529,7 +529,6 @@ false 都会在下一帧被拉回），不是只在首帧设一次——只设�
 | `mixin/options/OptionsRenderOptionsMixin.kt` | Kotlin 统一加载 AA 及其余设置，建立 persistent；保存各业务配置并补 HDR 重启提示 |
 | `mixin/options/VideoSettingsScreenOptionsAccessor.java` | 取出原版三个私有选项数组 |
 | `mixin/options/OptionInstanceAccessor.java`、`TooltipAccessor.java` | 读 `OptionInstance` 的 tooltip（Kotlin 侧看不到织入接口） |
-| `mixin/diagnostics/MinecraftRenderFrameProfMixin.java` | 每帧调用「改进的透明」的强制开启 |
 | `Illusion\src\main\resources\assets\dxr_mc\lang\en_us.json`、`zh_cn.json` | 全部界面与配置文案，两份必须同步 |
 
 ### 待复核（代码里有不一致，本文未当成结论）
@@ -540,8 +539,6 @@ false 都会在下一帧被拉回），不是只在首帧设一次——只设�
 2. **默认值两处不一致**：`[dlss] implementation` 出厂默认 `STREAMLINE`，`Snapshot` fallback 是
    `NGX`；`[renderer] presentChildWindow` 出厂默认 `true`，fallback 是 `false`。fallback 只在
    「配置还没读进来」时生效，可能是刻意保守值，但没有注释说明。
-3. **`ImprovedTransparencyLock.lockReason()` 与其语言键没有调用点**，实际只有每帧 `ensure()` 在
-   强制开启，玩家看不到锁定原因；KDoc 里「界面打开时调用」的说法与现状不符。
 
 ---
 

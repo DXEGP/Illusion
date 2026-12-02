@@ -5,6 +5,7 @@ import com.mojang.renderpearl.api.pipeline.ShaderSource
 import com.mojang.renderpearl.backend.api.BackendRenderPipeline
 import io.github.dxegp.d3d12.backend.D3D12CompiledRenderPipeline
 import io.github.dxegp.d3d12.command.D3D12CommandEncoderBackend
+import java.util.concurrent.CompletableFuture
 
 interface D3D12PipelineReload
 
@@ -27,6 +28,7 @@ class D3D12PipelineReloadRequest(
 interface D3D12PipelineCompiler : AutoCloseable {
     fun requestPipelineReload(): Long
     fun beginPipelineReload(request: D3D12PipelineReloadRequest): D3D12PipelineReload
+    fun awaitPipelineReload(reload: D3D12PipelineReload): CompletableFuture<Void>
     fun completePipelineReload(reload: D3D12PipelineReload)
     fun abortPipelineReload(reload: D3D12PipelineReload)
     fun abortPipelineReloadRequest(request: Long)
@@ -38,6 +40,9 @@ interface D3D12PipelineCompiler : AutoCloseable {
         frontendInventory: Set<RenderPipeline>,
         frontend: FrontendReloadInstall,
     )
+    fun prewarmPipelines(source: ShaderSource, inventory: List<RenderPipeline>)
+    fun prewarmFrontendPipeline(source: ShaderSource, pipeline: RenderPipeline)
+    fun closeShaderSource(source: ShaderSource)
     fun getOrCompilePipeline(
         pipeline: RenderPipeline,
         orientation: D3D12PipelineOrientation,

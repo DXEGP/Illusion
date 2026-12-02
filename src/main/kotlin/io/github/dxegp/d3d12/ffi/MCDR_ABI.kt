@@ -362,7 +362,7 @@ object MCDR_ABI {
         var lib: SymbolLookup? = null
         var failure: Throwable? = null
         try {
-            val dllPath = NativeLibraryResources.extractLibrary()
+            val dllPath = NativeLibraryResources.awaitMcdrPath()
             lib = SymbolLookup.libraryLookup(dllPath, ARENA)
         } catch (t: Throwable) {
             failure = t

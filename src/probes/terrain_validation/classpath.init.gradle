@@ -1,0 +1,13 @@
+gradle.rootProject { project ->
+    project.plugins.withId("java") {
+        project.tasks.register("writeTerrainProbeClasspath") {
+            def runtime = project.configurations.named("runtimeClasspath")
+            def destination = project.layout.buildDirectory.file("reports/terrain-validation/runtime-classpath.txt")
+            doLast {
+                def output = destination.get().asFile
+                output.parentFile.mkdirs()
+                output.setText(runtime.get().asPath, "UTF-8")
+            }
+        }
+    }
+}

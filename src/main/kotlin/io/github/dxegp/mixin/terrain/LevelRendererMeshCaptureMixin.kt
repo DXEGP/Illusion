@@ -3,6 +3,7 @@ package io.github.dxegp.mixin.terrain
 import com.llamalad7.mixinextras.injector.ModifyExpressionValue
 import com.llamalad7.mixinextras.sugar.Local
 import io.github.dxegp.render.terrain.mesh.D3D12MeshDrawCapture
+import io.github.dxegp.d3d12.device.isD3D12BackendActive
 import io.github.dxegp.render.terrain.mesh.D3D12SectionGeometryOwner
 import io.github.dxegp.render.terrain.mesh.D3D12TerrainWorkGraph
 import io.github.dxegp.render.terrain.mesh.TerrainGeometryExtractionSource
@@ -36,7 +37,7 @@ abstract class LevelRendererMeshCaptureMixin {
 
     @Inject(method = ["extractSectionDrawGroups"], at = [At("HEAD")])
     private fun D3D12BeginMeshCapture(callback: CallbackInfoReturnable<Int>) {
-        D3D12MeshDrawCapture.beginFrame()
+        if (isD3D12BackendActive()) D3D12MeshDrawCapture.beginFrame()
     }
 
     @ModifyExpressionValue(method = ["extractSectionDrawGroups"],
@@ -48,6 +49,7 @@ abstract class LevelRendererMeshCaptureMixin {
                                 @Local slice: SectionRenderDispatcher.RenderSectionBufferSlice,
                                 @Local draw: SectionMesh.SectionDraw,
                                 @Local(argsOnly = true) sections: List<DynamicGpuData.ChunkSectionInfo>): DynamicGpuData.IndexedDraw {
+        if (!isD3D12BackendActive()) return command
         val customIndexBytes = if (draw.hasCustomIndexBuffer())
             Math.multiplyExact(draw.indexCount().toLong(), draw.indexType().bytes.toLong()) else 0L
         val reads = (sectionRenderDispatcher as TerrainGeometryExtractionSource)
@@ -59,6 +61,6 @@ abstract class LevelRendererMeshCaptureMixin {
 
     @Inject(method = ["resetLevelRenderData"], at = [At("HEAD")])
     private fun D3D12ClearMeshCapture(callback: CallbackInfo) {
-        D3D12MeshDrawCapture.beginFrame()
+        if (isD3D12BackendActive()) D3D12MeshDrawCapture.beginFrame()
     }
 }

@@ -143,6 +143,8 @@ file="META-INF/accesstransformer.cfg"
 
 ### 3.5 GUI 拆分与目标归属（3）
 
+显示帧、世界主 pass 与 GUI 拆分以当前设备的实际后端为准。D3D12 帧使用 `VanillaFrameCoordinator` 和拆分目标，OpenGL 与 Vulkan 沿用原版帧与渲染目标。
+
 | Mixin | 目标（类#方法） | 注入点 | 目的 |
 | --- | --- | --- | --- |
 | `render\GuiRendererTargetMixin` | `GuiRenderer#draw` | `@ModifyExpressionValue`（INVOKE `GameRenderer#mainRenderTarget`） | GUI 画到 `D3D12GUISplit` 的独立目标（`targetForFrame() ?: original`） |
@@ -156,17 +158,15 @@ file="META-INF/accesstransformer.cfg"
 | `render\GameRendererSmaaWorldMixin` | `GameRenderer#render` | ① `@Inject` INVOKE `GuiRenderer#render()V` ② `@Inject` INVOKE `CommandEncoder#clearDepthTexture(GpuTexture,D)` shift=BEFORE | ① 世界画完、GUI 未画之间依次 `D3D12TAA` → `D3D12SMAAWorld` → `SuperResolution` → DLSS 提交记账 → `D3D12GUISplit.prepareForGui` ② 清深度前只做 DLSS 的每帧记账 |
 | `render\LevelRendererMainPassDepthMixin` | `LevelRenderer#lambda$addMainPass$0` | `@Inject` RETURN, remap=false | 采时域数据、录速度 pass、深度快照、OIT 透射率（唯一无条件入帧图的 pass，且在任何清深度之前） |
 | `render\ChunkSectionsToRenderSamplerMixin` | `ChunkSectionsToRender#renderGroup` / `#renderOit` | `@ModifyVariable`（HEAD, argsOnly）×2 | 只给地形专用 sampler 加超分 mip bias，不污染共享 sampler 缓存 |
-| `render\GameRendererTransparencyMixin` | `GameRenderer#useImprovedTransparency` | `@Inject` HEAD, cancellable | mesh 地形强制返回 `true`：mesh 路径的线程组顺序不保证，只能走顺序无关的 Wavelet OIT |
-| `terrain\SectionUploadCaptureMixin` | `SectionRenderDispatcher$RenderSection#addSectionBuffersToUberBuffer` | `@Inject` HEAD | 将顶点数据交给本次 `CompiledSectionMesh` 的几何 owner，上传重试与仅索引更新不重建描述符 |
-| `terrain\CompiledSectionGeometryMixin` | `CompiledSectionMesh`、`#close` | owner 接口 + `@Inject` HEAD | 持有每个网格独立的几何状态，释放时退休；已冻结帧快照保持有效 |
+| `antialiasing\GameRendererTransparencyMixin` | `GameRenderer#useImprovedTransparency` | `@Inject` HEAD, cancellable | 实际 D3D12 设备强制 OIT，GL/VK 继续读取原版选项和线框状态 |
+| `terrain\CompiledSectionGeometryMixin` | `CompiledSectionMesh` 构造器、`#close` | `@Inject` RETURN / HEAD | 按实际设备为 D3D12 构建逐层描述符，关闭时释放该代引用 |
 | `terrain\LevelRendererMeshCaptureMixin` | `LevelRenderer#extractSectionDrawGroups`、`#resetLevelRenderData` | `@ModifyExpressionValue` NEW + `@Local` + `@Inject` | 将 IndexedDraw 绑定到实际网格的图层快照及段信息，并清理帧缓存 |
 | `terrain\DynamicGpuDataCaptureMixin` | `DynamicGpuData#writeChunkSectionCommands` | `@Inject` RETURN | 将参数 buffer 身份、offset、length 绑定到冻结的绘制快照 |
 
 深度唯一有效的采集点是 `LevelRenderer#lambda$addMainPass$0` 的 RETURN：帧图 main pass 是唯一无条件进入帧图的 pass，
 深度在那一刻有效、且在全部 `clearDepthTexture` 之前。**不要改挂 `GameRenderer.render`**（那时深度已清过三次，采样全为
 `mean=0.0`），也不要挂 `always_on_top` pass（`hasAnyAlwaysOnTop()` 为假时根本不跑）。
-`SectionUploadCaptureMixin` 必须挂 `addSectionBuffersToUberBuffer`，不要改挂 `SectionCompiler.compile`：后者能成功应用，
-但回调一次也不触发。
+26.3 构建结果含方块、流体和 NeoForge 追加的同层图元。D3D12 在原版关闭对应 MeshData 前读取顶点。
 
 ### 3.7 视频设置与选项（9）
 
@@ -175,7 +175,7 @@ file="META-INF/accesstransformer.cfg"
 | `options\PreferredGraphicsApiMixin` | `PreferredGraphicsApi`（`<clinit>` / `values` / `getBackendsToTry`） | `@Inject` TAIL + `@ModifyReturnValue` ×2 | 往原版枚举里追加 `D3D12` 常量、把 `CODEC` 重建为 `StringRepresentable.fromEnum(values)`、让后端尝试列表只含我们的条目 |
 | `options\PreferredGraphicsApiAccessor` | `PreferredGraphicsApi#<init>` | `@Invoker("<init>")`，方法体抛 `AssertionError` | 造枚举常量；AT 救不了枚举构造器，只能这样 |
 | `options\OptionsMixin` | `Options#<init>` | `@ModifyArg`（`OptionInstance` 七参构造 index=1）+ `@Inject` at INVOKE `Object.<init>` shift=AFTER + `@Inject` RETURN | 给图形后端选项换 tooltip；安装「永不」限帧档；最后再补一次 NEVER 的专用 tooltip |
-| `options\OptionsRenderOptionsMixin.kt` | `Options#load` / `#save`；`#isRestartRequiredToApplyVideoSettings` | `@Inject` TAIL ×2；`@Inject` RETURN cancellable | 单个 Kotlin mixin：loadSavedSettings 一次加载 AA 和其余渲染选项；save 读取各业务的可保存配置；HDR 待重启时返回 true |
+| `options\OptionsRenderOptionsMixin.kt` | `Options#load` / `#save`；`#isRestartRequiredToApplyVideoSettings` | `@WrapOperation` 收集原版读取的 `dxrMc` 行；`@Inject` TAIL ×2；`@Inject` RETURN cancellable | 单个 Kotlin mixin：loadSavedSettings 一次加载 AA 和其余渲染选项；save 读取各业务的可保存配置；HDR 待重启时返回 true |
 | `options\OptionsGraphicsPresetMixin` | `Options#applyGraphicsPreset` | `@Inject` INVOKE `GraphicsPreset#apply` shift=AFTER | 画质预设联动抗锯齿（fast=off、fancy=SMAA、fabulous=TAA、custom 不动） |
 | `options\OptionsScreenVideoMixin` | `OptionsScreen#openScreenButton` | `@Inject` HEAD, cancellable | 标题等于 `VIDEO` 且 HDR 可用时，换成自绘的视频设置界面 |
 | `options\VideoSettingsScreenOptionsAccessor` | `VideoSettingsScreen#displayOptions` / `#qualityOptions` / `#preferenceOptions` | `@Invoker` ×3 | 取出原版三个私有静态选项数组 |
@@ -215,7 +215,7 @@ javac 给枚举隐式加了 `name` / `ordinal`，少写就 `NoSuchMethodExceptio
 
 | Mixin | 目标（类#方法） | 段 |
 | --- | --- | --- |
-| `render\MinecraftRenderFrameProfMixin` | `Minecraft#renderFrame` | `FRAME`（HEAD 还负责 `frameStart` 与 `ImprovedTransparencyLock.ensure()`） |
+| `diagnostics\MinecraftRenderFrameProfMixin` | `Minecraft#renderFrame` | `FRAME`（HEAD 还负责 `frameStart`） |
 | `render\GameRendererProfMixin` | `GameRenderer#extract` / `#render` / `#renderLevel` | `EXTRACT` / `RENDER` / `WORLD` |
 | `render\GuiRendererProfMixin` | `GuiRenderer#render` | `GUI` |
 | `render\LevelRendererProfMixin` | `LevelRenderer#submitFeatures` / `#prepareChunkRenders` / `#compileSections` | `SUBMIT_FEATURES` / `PREPARE_CHUNKS` / `COMPILE_SECTIONS` |
@@ -356,7 +356,7 @@ resize 后旧 backbuffer 在释放等待期间继续可见，也避免窗口重�
 | 包 | 按注入的系统分：`render` / `options` / `core` / `client` / `debug` | 29 / 10 / 2 / 2 / 1 条 |
 | 类名 | 目标类名 + 作用 + `Mixin`；访问器叫 `XxxAccessor` | `GameRendererSmaaWorldMixin`、`OptionInstanceAccessor` |
 | 处理器方法 | `dxr_mc$` + 动词短语 | `dxr_mc$adoptEarlyWindow`、`dxr_mc$clearEarlyWindow` |
-| 目标写不出名字时 | `@Mixin(targets = "全限定名")` | `SectionUploadCaptureMixin`、`debug\PreparedFrameProfMixin`（目标是内部类） |
+| 目标写不出名字时 | `@Mixin(targets = "全限定名")` | `debug\PreparedFrameProfMixin`（目标是内部类） |
 
 `dxr_mc$` 前缀是为了在堆栈、字节码工具与崩溃日志里能一眼看出这是本模组注入的成员，而不是原版方法。
 
@@ -424,7 +424,7 @@ mixin 侧：Java 路径相对 `src/main/java/io/github/dxegp/`，Kotlin 路径�
 | `mixin/resolution/MainTargetRenderScaleMixin.java`、`mixin/resolution/RenderTargetCreateBuffersScaleMixin.java`、`mixin/resolution/LevelRendererWorldTargetsScaleMixin.java` | 渲染比例的三个尺寸点 |
 | `mixin/presentation/GuiRendererTargetMixin.java`、`mixin/presentation/CubeMapTargetMixin.java`、`mixin/presentation/GameRendererBlurTargetMixin.java` | GUI 目标归属 |
 | `mixin/backend/FrontendGpuDeviceCompilePipelineMixin.java`、`mixin/backend/ShaderManagerRequiredFailureMixin.java`、`mixin/backend/GameRendererPreloadUiShaderMixin.java` | 管线与着色器 |
-| `mixin/terrain/SectionUploadCaptureMixin.kt`、`CompiledSectionGeometryMixin.kt`、`LevelRendererMeshCaptureMixin.kt`、`DynamicGpuDataCaptureMixin.kt` | 地形网格所有权、退休与绘制快照采集 |
+| `mixin/terrain/CompiledSectionGeometryMixin.kt`、`LevelRendererMeshCaptureMixin.kt`、`DynamicGpuDataCaptureMixin.kt` | 地形网格所有权、退休与绘制快照采集 |
 | `mixin/diagnostics/` 下的 ProfMixin、`mixin/debug/PreparedFrameProfMixin.java` | 阶段计时 |
 | `mixin/options/OptionsMixin.java`、`mixin/options/OptionsRenderOptionsMixin.kt`、`mixin/options/OptionsGraphicsPresetMixin.java` | Options 构造/提示、统一加载保存和画质预设接线 |
 | `mixin/options/PreferredGraphicsApiMixin.java`、`mixin/options/PreferredGraphicsApiAccessor.java` | 往原版枚举里追加 D3D12 |

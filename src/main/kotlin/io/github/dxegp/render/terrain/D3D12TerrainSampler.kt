@@ -3,7 +3,7 @@ package io.github.dxegp.render.terrain
 import com.mojang.renderpearl.api.textures.AddressMode
 import com.mojang.renderpearl.api.textures.FilterMode
 import com.mojang.renderpearl.api.textures.GpuSampler
-import io.github.dxegp.d3d12.device.D3D12AdapterInfo
+import io.github.dxegp.d3d12.device.isD3D12BackendActive
 import io.github.dxegp.render.resolution.D3D12RenderScale
 import io.github.dxegp.d3d12.shader.D3D12GpuSampler
 import io.github.dxegp.render.reconstruction.dlss.DeepLearningSuperSampling
@@ -36,7 +36,6 @@ object D3D12TerrainSampler {
     @JvmStatic
     fun wrap(original: GpuSampler?): GpuSampler? {
         if (original == null) return null
-        if (D3D12AdapterInfo.current == null) return original
         val bias = currentBias()
         if (bias == 0f) return original
         val key = Key(original.addressModeU, original.addressModeV, original.minFilter, original.magFilter,
@@ -66,7 +65,7 @@ object D3D12TerrainSampler {
     /** 当前应使用的 bias；不超分时恒为 0。 */
     @JvmStatic
     fun currentBias(): Float {
-        if (D3D12AdapterInfo.current == null) return 0f
+        if (!isD3D12BackendActive()) return 0f
         if (!SuperResolution.isEnabled()) return 0f
         val scale = D3D12RenderScale.current() / 100.0
         if (!(scale > 0.0 && scale <= 1.0)) return 0f

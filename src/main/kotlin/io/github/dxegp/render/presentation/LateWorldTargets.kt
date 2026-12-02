@@ -8,6 +8,7 @@ import com.mojang.renderpearl.api.buffers.GpuBuffer
 import com.mojang.renderpearl.api.buffers.GpuBufferSlice
 import io.github.dxegp.d3d12.command.D3D12CommandEncoderBackend
 import io.github.dxegp.d3d12.device.D3D12Device
+import io.github.dxegp.d3d12.device.isD3D12BackendActive
 import io.github.dxegp.render.frame.vanilla.VanillaFrameCoordinator
 import io.github.dxegp.render.frame.vanilla.VanillaFrameInputs
 import java.nio.ByteOrder
@@ -63,6 +64,7 @@ internal object LateWorldTargets : AutoCloseable {
     private var projectionScope: ProjectionScope? = null
 
     fun importWorldTarget(source: RenderTarget): RenderTarget {
+        if (!isD3D12BackendActive()) return source
         RenderSystem.assertOnRenderThread()
         val inputs = checkNotNull(VanillaFrameCoordinator.currentFrame()) { "World target has no frozen frame" }
         check(frame == null) { "World target was imported twice" }

@@ -6,6 +6,8 @@ import com.mojang.renderpearl.api.device.GpuBackend
 import com.mojang.renderpearl.api.device.GpuDevice
 import com.mojang.renderpearl.frontend.FrontendGpuDevice
 import io.github.dxegp.render.terrain.mesh.D3D12TerrainWorkGraph
+import io.github.dxegp.render.vrs.D3D12VariableShadingRate
+import io.github.dxegp.render.presentation.latency.NvidiaReflex
 import io.github.dxegp.render.frame.vanilla.VanillaCommandRecordingFactory
 import io.github.dxegp.render.compilation.VanillaPipelineVariants
 import io.github.dxegp.render.compilation.VanillaPipelineCompiler
@@ -13,6 +15,7 @@ import com.mojang.renderpearl.api.device.GpuDebugOptions
 import io.github.dxegp.Illusion.Companion.NATIVE_NAME
 import io.github.dxegp.config.D3D12Settings
 import io.github.dxegp.diagnostics.D3D12Fatal
+import io.github.dxegp.diagnostics.D3D12ExitWatchdog
 import io.github.dxegp.d3d12.device.D3D12Device
 import io.github.dxegp.d3d12.device.D3D12SubmissionMode
 import org.lwjgl.sdl.SDLError
@@ -57,6 +60,7 @@ class D3D12Backend : GpuBackend {
     override fun createDevice(debugOptions: GpuDebugOptions): GpuDevice {
         try {
             D3D12Settings.pushToNative()
+            D3D12Settings.applyCaptureBeforeDeviceCreation()
             val submissionMode = if (D3D12Settings.asyncRenderThread) D3D12SubmissionMode.ASYNCHRONOUS
                 else D3D12SubmissionMode.SYNCHRONOUS
             if (submissionMode == D3D12SubmissionMode.SYNCHRONOUS) {
@@ -70,6 +74,9 @@ class D3D12Backend : GpuBackend {
             try {
                 D3D12Settings.pushToNative()
                 D3D12TerrainWorkGraph.requireSupport()
+                D3D12VariableShadingRate.applyDeviceRate()
+                NvidiaReflex.applyDeviceMode()
+                D3D12ExitWatchdog.start(Thread.currentThread())
                 return FrontendGpuDevice(device)
             } catch (failure: Throwable) {
                 device.close()

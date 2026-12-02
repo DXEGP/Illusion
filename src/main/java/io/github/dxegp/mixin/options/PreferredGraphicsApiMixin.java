@@ -6,6 +6,7 @@ import com.mojang.serialization.Codec;
 import io.github.dxegp.diagnostics.D3D12Fatal;
 import io.github.dxegp.d3d12.backend.D3D12Backend;
 import io.github.dxegp.d3d12.backend.D3D12GraphicsApi;
+import io.github.dxegp.d3d12.ffi.NativeLibraryResources;
 import net.minecraft.client.PreferredGraphicsApi;
 import net.minecraft.util.StringRepresentable;
 import org.spongepowered.asm.mixin.Final;
@@ -62,6 +63,7 @@ public abstract class PreferredGraphicsApiMixin {
     private GpuBackend[] dxr_mc$injectDx12Backend(GpuBackend[] vanilla) {
         if (!D3D12GraphicsApi.isDx12(this)) return vanilla;
 
+        NativeLibraryResources.prefetchMcdr();
         return new GpuBackend[] { new D3D12Backend() };
     }
 }

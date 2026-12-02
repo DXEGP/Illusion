@@ -2,6 +2,7 @@ package io.github.dxegp.mixin.presentation;
 
 import com.llamalad7.mixinextras.injector.ModifyExpressionValue;
 import com.mojang.blaze3d.pipeline.RenderTarget;
+import io.github.dxegp.d3d12.device.D3D12ActiveBackendKt;
 import io.github.dxegp.render.presentation.D3D12GUISplit;
 import net.minecraft.client.renderer.CubeMap;
 import org.spongepowered.asm.mixin.Mixin;
@@ -19,7 +20,6 @@ public class CubeMapTargetMixin {
                     "mainRenderTarget()Lcom/mojang/blaze3d/pipeline/RenderTarget;"),
             remap = false)
     private RenderTarget dxr_mc$guiTargetForPanorama(RenderTarget original) {
-        RenderTarget split = D3D12GUISplit.targetForFrame();
-        return split != null ? split : original;
+        return D3D12ActiveBackendKt.isD3D12BackendActive() ? D3D12GUISplit.targetForFrame() : original;
     }
 }

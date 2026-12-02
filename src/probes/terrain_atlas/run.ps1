@@ -18,8 +18,10 @@ $compilerJars = foreach ($library in $compilerLibraries) {
 }
 $java = 'C:/Program Files/GraalVM/JDKs/25.1/bin/java.exe'
 if (!(Test-Path -LiteralPath $java)) { throw "Required installed JDK is unavailable: $java" }
-$runtimeClasspath = (Get-Content 'build/reports/mesh-earlywindow-review/runtime-classpath.txt' -Raw).Trim()
-$projectClasspath = "build/classes/kotlin/main;build/classes/java/main;$runtimeClasspath"
+$runtimeClasspath = (& "$PSScriptRoot/../terrain_validation/runtime-classpath.ps1")
+$mainClasses = (Resolve-Path 'build/classes/kotlin/main').Path
+$projectClasspath = "$mainClasses;build/classes/java/main;$runtimeClasspath"
+$compilerFlags = @('-no-stdlib', '-no-reflect', '-jvm-target', '25', "-Xfriend-paths=$mainClasses", '-classpath', $projectClasspath)
 $output = 'build/reports/workgraph/terrain-atlas-probe'
 $classes = Join-Path $output 'classes'
 $production = Join-Path $output 'production'
@@ -32,10 +34,10 @@ $sources = @(
     'src/main/kotlin/io/github/dxegp/render/terrain/mesh/D3D12SectionGeometry.kt',
     'src/main/kotlin/io/github/dxegp/render/terrain/mesh/D3D12MeshletResidency.kt'
 )
-& $java -cp ($compilerJars -join ';') org.jetbrains.kotlin.cli.jvm.K2JVMCompiler -no-stdlib -no-reflect -jvm-target 25 -classpath $projectClasspath -d $production @sources
+& $java -cp ($compilerJars -join ';') org.jetbrains.kotlin.cli.jvm.K2JVMCompiler @compilerFlags -d $production @sources
 if ($LASTEXITCODE -ne 0) { throw 'Atlas retirement production sources failed project ABI compilation' }
 $sources += 'src/probes/terrain_atlas/TerrainAtlasAbi.kt', 'src/probes/terrain_atlas/TerrainAtlasRetirementProbe.kt'
-& $java -cp ($compilerJars -join ';') org.jetbrains.kotlin.cli.jvm.K2JVMCompiler -no-stdlib -no-reflect -jvm-target 25 -classpath $projectClasspath -d $classes @sources
+& $java -cp ($compilerJars -join ';') org.jetbrains.kotlin.cli.jvm.K2JVMCompiler @compilerFlags -d $classes @sources
 if ($LASTEXITCODE -ne 0) { throw 'Atlas retirement production sources failed isolated compilation' }
 & $java -cp "$classes;$projectClasspath" io.github.dxegp.render.terrain.mesh.TerrainAtlasRetirementProbeKt
 if ($LASTEXITCODE -ne 0) { throw 'Atlas retirement production-source probe failed' }

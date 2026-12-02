@@ -3,6 +3,7 @@ package io.github.dxegp.mixin.presentation
 import com.llamalad7.mixinextras.injector.wrapmethod.WrapMethod
 import com.llamalad7.mixinextras.injector.wrapoperation.Operation
 import com.mojang.blaze3d.pipeline.RenderTarget
+import io.github.dxegp.d3d12.device.isD3D12BackendActive
 import io.github.dxegp.render.frame.vanilla.VanillaFrameCoordinator
 import io.github.dxegp.render.presentation.D3D12GUISplit
 import net.minecraft.client.Minecraft
@@ -14,6 +15,10 @@ import org.spongepowered.asm.mixin.injection.ModifyArg
 abstract class MinecraftDisplayFrameMixin {
     @WrapMethod(method = ["renderFrame"], remap = false)
     private fun illusionRetireUnpresentedFrame(advanceGameTime: Boolean, operation: Operation<Any?>) {
+        if (!isD3D12BackendActive()) {
+            operation.call(advanceGameTime)
+            return
+        }
         try {
             operation.call(advanceGameTime)
         } catch (failure: Throwable) {

@@ -44,3 +44,5 @@ assets/mojangles_ascii.png
 /.graphflow
 /ref
 /logs
+/.graphflow-cache
+/graphflow-out

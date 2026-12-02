@@ -35,13 +35,7 @@
 
 ### 2.1 数据从哪来：段上传时采集
 
-- `CompiledSectionGeometryMixin` 为每个 `CompiledSectionMesh` 创建独立的
-  `D3D12SectionGeometry`，通过 `D3D12SectionGeometryOwner` 暴露。没有按世界坐标索引的全局注册表。
-- `SectionUploadCaptureMixin` 在 `addSectionBuffersToUberBuffer` 的 HEAD 将顶点数据交给
-  **本次上传所属的 mesh 对象**，每层记录 `generation`、`indexCount`、`vertexBytes`、`indexBytes`
-  与不可变 meshlet 列表。HEAD 仅构建该对象的数据，不将它发布为当前 section 的生效网格。
-- 同一 mesh 的同一层仅切分一次；UberBuffer 上传重试复用已有结果。`vertexBuffer == null`
-  表示仅更新排序索引，不覆盖已有顶点描述符。捕获不受 `[mesh] terrain` 临时开关影响。
+- `CompiledSectionGeometryMixin` 在非空 `CompiledSectionMesh` 构造末尾检查实际 RenderPearl 后端。D3D12 按编译结果逐层生成 meshlet 描述符，保存 generation、索引数和字节数。每个 mesh 独立持有结果；上传重试和透明索引重排均复用已有描述符。
 - 原版只有在全部上传完成后才激活 mesh。绘制采集直接读取实际参与绘制的 mesh，见 §2.3；
   新旧网格、不同世界和取消的构建不共享图层状态，空层不会从旧版本继承。
 - `CompiledSectionMesh.close()` 调用 `retire()`：清空 owner 持有的图层并拒绝后续上传。
@@ -376,7 +370,7 @@ stage1 处理上一步结果与着色率图。枚举值：`PASSTHROUGH = 0`、`M
 
 在场时把 stage0 切到 PASSTHROUGH 的原因（源码注释 + 实测）：不切的话，
 32–96 方块那一圈 1X2 会盖住图像，用户看到的是地平线一条边缘在闪。
-启动时会推一次并打 `VRS combiners = MIN / PASSTHROUGH.`。
+D3D12 设备创建后会推一次并打 `VRS combiners = MIN / PASSTHROUGH.`。OpenGL 与 Vulkan 读取选项时不调用 native VRS。
 
 - 组合器必须在 `SetShadingRateNow` **之前**设置：`RSSetShadingRate` 把基率与两个组合器
   一起写进命令列表状态。设置函数是幂等的（缓存上一次的值）。

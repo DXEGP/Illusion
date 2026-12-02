@@ -2,6 +2,7 @@ package io.github.dxegp.mixin.antialiasing
 
 import com.llamalad7.mixinextras.injector.wrapmethod.WrapMethod
 import com.llamalad7.mixinextras.injector.wrapoperation.Operation
+import io.github.dxegp.d3d12.device.isD3D12BackendActive
 import io.github.dxegp.render.frame.vanilla.VanillaFrameCoordinator
 import net.minecraft.client.renderer.GameRenderer
 import net.minecraft.client.renderer.state.GameRenderState
@@ -20,6 +21,10 @@ abstract class GameRendererSmaaWorldMixin {
 
     @WrapMethod(method = ["render"], remap = false)
     private fun illusionDisplayFrame(operation: Operation<Any?>) {
+        if (!isD3D12BackendActive()) {
+            operation.call()
+            return
+        }
         try {
             VanillaFrameCoordinator.beginDisplayFrame(gameRenderState)
             operation.call()
@@ -31,6 +36,10 @@ abstract class GameRendererSmaaWorldMixin {
 
     @WrapMethod(method = ["renderLevel"], remap = false)
     private fun illusionAbortFailedDisplayScene(operation: Operation<Any?>) {
+        if (!isD3D12BackendActive()) {
+            operation.call()
+            return
+        }
         try {
             operation.call()
         } catch (failure: Throwable) {
@@ -45,7 +54,7 @@ abstract class GameRendererSmaaWorldMixin {
         remap = false,
     )
     private fun illusionCompleteWorldBeforeHud(callback: CallbackInfo) {
-        VanillaFrameCoordinator.beforeDisplayScene()
+        if (isD3D12BackendActive()) VanillaFrameCoordinator.beforeDisplayScene()
     }
 
     @Inject(
@@ -54,7 +63,7 @@ abstract class GameRendererSmaaWorldMixin {
         remap = false,
     )
     private fun illusionBeforeGui(callback: CallbackInfo) {
-        VanillaFrameCoordinator.beforeGui()
+        if (isD3D12BackendActive()) VanillaFrameCoordinator.beforeGui()
     }
 
     @Inject(
@@ -63,6 +72,6 @@ abstract class GameRendererSmaaWorldMixin {
         remap = false,
     )
     private fun illusionAfterGui(callback: CallbackInfo) {
-        VanillaFrameCoordinator.afterGui()
+        if (isD3D12BackendActive()) VanillaFrameCoordinator.afterGui()
     }
 }

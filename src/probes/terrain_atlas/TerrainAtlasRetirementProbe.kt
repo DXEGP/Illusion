@@ -6,7 +6,7 @@ import io.github.dxegp.d3d12.resource.D3D12TransientMemory
 
 private fun geometry(generation: Long, meshlets: Int) = D3D12SectionGeometry.LayerUpload(
     generation, "SOLID", meshlets * 6, meshlets * 112, meshlets * 24,
-    List(meshlets) { D3D12MeshletBuilder.Meshlet(0, 1, 0, 0, 0, 255, 255, 255, 1) })
+    List(meshlets) { quad -> D3D12MeshletBuilder.Meshlet(quad, 1, 0, 0, 0, 255, 255, 255, 1) })
 
 fun main() {
     val context = 41L
@@ -23,35 +23,39 @@ fun main() {
     fun destroys(handle: Long): Int = MCDR_ABI.buffers.getValue(handle).destroys
 
     val first = residency.prepare(context, staging, listOf(original))
-    check(first.size() == 1024L * 1024L)
+    val firstHandle = first.buffer.handle()
+    check(first.buffer.size() == 1024L * 1024L)
     staging.rotate(1L)
+    check(residency.prepare(context, staging, listOf(original)).generation == first.generation)
     val second = residency.prepare(context, staging, listOf(addition))
-    check(second !== first && second.size() == 2L * 1024L * 1024L)
-    check(destroys(first.handle()) == 0)
+    val secondHandle = second.buffer.handle()
+    check(second.generation != first.generation && second.buffer.size() == 2L * 1024L * 1024L)
+    check(destroys(firstHandle) == 0)
     MCDR_ABI.completedFences[context] = 1L
     MCDR_ABI.completedFences[context + 1L] = 1000L
     collect()
-    check(destroys(first.handle()) == 0) { "Unsealed replacement retired on an earlier fence" }
+    check(destroys(firstHandle) == 0) { "Unsealed replacement retired on an earlier fence" }
     staging.rotate(2L)
     collect()
-    check(destroys(first.handle()) == 0) { "Other context completion retired this atlas" }
+    check(destroys(firstHandle) == 0) { "Other context completion retired this atlas" }
     MCDR_ABI.completedFences[context] = 2L
     collect()
-    check(destroys(first.handle()) == 1 && destroys(second.handle()) == 0)
+    check(destroys(firstHandle) == 1 && destroys(secondHandle) == 0)
 
-    val priorOffset = residency.offset(addition)
+    val priorOffset = second.offset(addition)
     MCDR_ABI.failCopyAt = MCDR_ABI.copyCalls + 1
     check(runCatching { residency.prepare(context, staging, listOf(overflow)) }.isFailure)
     val failed = latestAtlas()
-    check(failed != second.handle() && destroys(failed) == 0)
-    check(residency.prepare(context, staging, listOf(addition)) === second)
-    check(residency.offset(addition) == priorOffset) { "Failed upload changed published offsets" }
+    check(failed != secondHandle && destroys(failed) == 0)
+    val retained = residency.prepare(context, staging, listOf(addition))
+    check(retained.generation == second.generation && retained.buffer === second.buffer)
+    check(retained.offset(addition) == priorOffset) { "Failed upload changed published offsets" }
     staging.rotate(3L)
     collect()
     check(destroys(failed) == 0) { "Failed upload retired before its submission completed" }
     MCDR_ABI.completedFences[context] = 3L
     collect()
-    check(destroys(failed) == 1 && destroys(second.handle()) == 0)
+    check(destroys(failed) == 1 && destroys(secondHandle) == 0)
 
     MCDR_ABI.failCopyAt = MCDR_ABI.copyCalls + 1
     check(runCatching { residency.prepare(context, staging, listOf(abandoned)) }.isFailure)
@@ -60,7 +64,7 @@ fun main() {
     collect()
     check(destroys(unsubmitted) == 0) { "Unsubmitted resource retired without command destruction" }
     staging.close()
-    check(destroys(unsubmitted) == 1 && destroys(second.handle()) == 0)
+    check(destroys(unsubmitted) == 1 && destroys(secondHandle) == 0)
     residency.close()
     staging.close()
     residency.close()

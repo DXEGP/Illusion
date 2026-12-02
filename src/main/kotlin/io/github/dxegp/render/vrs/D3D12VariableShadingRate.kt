@@ -5,6 +5,7 @@ import io.github.dxegp.Illusion
 import io.github.dxegp.config.IllusionConfig
 import io.github.dxegp.d3d12.ffi.MCDR_ABI
 import io.github.dxegp.d3d12.device.D3D12AdapterInfo
+import io.github.dxegp.d3d12.device.isD3D12BackendActive
 import io.github.dxegp.render.reconstruction.SuperResolution
 import java.io.File
 import java.nio.charset.StandardCharsets
@@ -34,7 +35,7 @@ object D3D12VariableShadingRate {
         { _, value -> value.getTranslatedName() },
         OptionInstance.Enum<D3D12VRSSettings>(MODES, modeCodec()),
         D3D12VRSSettings.OFF,
-        { value -> push(value) },
+        { value -> if (isAvailable()) push(value) },
     )
 
     /** `options.txt` 文本 ↔ 取值；选项不是 `Options` 的字段，codec 只做名字映射。 */
@@ -59,7 +60,12 @@ object D3D12VariableShadingRate {
 
     /** True while the game really renders through DXRMC's D3D12 backend（非 D3D12 时按钮置灰）。 */
     @JvmStatic
-    fun isAvailable(): Boolean = D3D12AdapterInfo.current != null
+    fun isAvailable(): Boolean = isD3D12BackendActive()
+
+    fun applyDeviceRate() {
+        push(OPTION.get())
+        pushCombiners()
+    }
 
     /**
      * 取值 → native：AUTO 推 [MAX_TERRAIN_RATE] 只为让 native 做一次能力预检（tier 0 / 不支持返回 0），
@@ -243,7 +249,7 @@ object D3D12VariableShadingRate {
         MCDR_ABI.D3D12SetShadingRateNow(ctx, RATE_1X1)
     }
 
-    fun pushCombiners() {
+    private fun pushCombiners() {
         when (val status = MCDR_ABI.D3D12SetShadingRateCombiners(COMBINER_MIN, COMBINER_PASSTHROUGH)) {
             1 -> Illusion.LOGGER.info("[${Illusion.MODID}] VRS combiners = MIN / PASSTHROUGH.")
             Int.MIN_VALUE -> Illusion.LOGGER.info(
@@ -313,16 +319,12 @@ object D3D12VariableShadingRate {
     }
 
     /**
-     * 从 `options.txt` 读回取值（行格式 `key:value`，值是枚举名）。`Options.load` 时游戏还没
-     * `isRunning()`，`OPTION.set` 不触发回调，所以末尾自己推一次 native。
+     * 启动时在设备创建后应用保存的 VRS 档位，已有 D3D12 设备时立即应用。
      */
     @JvmStatic
-    fun load(file: File) {
-        if (!file.isFile) {
-            return
-        }
+    fun load(file: File, lines: List<String>) {
         try {
-            for (line in file.readLines(StandardCharsets.UTF_8)) {
+            for (line in lines) {
                 if (!line.startsWith("$OPTIONS_KEY:")) {
                     continue
                 }
@@ -334,8 +336,7 @@ object D3D12VariableShadingRate {
             Illusion.LOGGER.warn("[${Illusion.MODID}] could not read $OPTIONS_KEY from $file", t)
             return
         }
-        push(OPTION.get())
-        pushCombiners()
+        if (isAvailable()) applyDeviceRate()
     }
 
     /** 写回 `options.txt`：先丢掉自己的旧行，重复保存不会堆叠。 */

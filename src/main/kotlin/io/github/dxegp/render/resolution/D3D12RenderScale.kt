@@ -128,10 +128,8 @@ object D3D12RenderScale {
     }
 
     @JvmStatic
-    fun load(file: File) {
-        if (!file.isFile) return
+    fun load(file: File, lines: List<String>) {
         try {
-            val lines = file.readLines(StandardCharsets.UTF_8)
             val plain = lines.firstOrNull { it.startsWith("$OPTIONS_KEY:") }
                 ?.substring(OPTIONS_KEY.length + 1)?.trim()?.toIntOrNull()
             val dlss = lines.firstOrNull { it.startsWith("$DLSS_OPTIONS_KEY:") }

@@ -3,7 +3,7 @@ package io.github.dxegp.render.presentation
 import com.mojang.serialization.Codec
 import io.github.dxegp.Illusion
 import io.github.dxegp.d3d12.ffi.MCDR_ABI
-import io.github.dxegp.d3d12.device.D3D12AdapterInfo
+import io.github.dxegp.d3d12.device.isD3D12BackendActive
 import java.io.File
 import java.nio.charset.StandardCharsets
 import java.util.Optional
@@ -49,9 +49,8 @@ object D3D12HdrPresentation {
     @JvmStatic
     fun option(): OptionInstance<Int> = OPTION
 
-    /** 判据是 [D3D12AdapterInfo.current]（设备真的建起来），不是配置里的首选后端。 */
     @JvmStatic
-    fun isAvailable(): Boolean = D3D12AdapterInfo.current != null
+    fun isAvailable(): Boolean = isD3D12BackendActive()
 
     /** 当前模式（下标 0/1/2），也是写回 `options.txt` 的值。 */
     @JvmStatic
@@ -71,17 +70,14 @@ object D3D12HdrPresentation {
 
     private fun push(mode: Int) {
         currentMode = mode
-        MCDR_ABI.D3D12SetHdrMode(mode)
+        if (isAvailable()) MCDR_ABI.D3D12SetHdrMode(mode)
     }
 
     /** 从 `options.txt` 读回模式（认名字与数字两种写法），并立刻推给 native。 */
     @JvmStatic
-    fun load(file: File) {
-        if (!file.isFile) {
-            return
-        }
+    fun load(file: File, lines: List<String>) {
         try {
-            for (line in file.readLines(StandardCharsets.UTF_8)) {
+            for (line in lines) {
                 if (!line.startsWith("$OPTIONS_KEY:")) {
                     continue
                 }

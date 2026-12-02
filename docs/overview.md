@@ -58,6 +58,7 @@ early-service 独立 source set 与核心模组分开编译，窗口共享类型
 | [`antialiasing/README.md`](antialiasing/README.md) | TAA / SMAA / 后期锐化：历史缓冲、速度缓冲 | 残影、抖动、GUI 拆分问题 |
 | [`mesh&vrs/README.md`](mesh&vrs/README.md) | mesh shader（meshlet）与 VRS / 渲染比例 | 地形管线、性能取舍 |
 | [`shaders/README.md`](shaders/README.md) | naga 编译链、manifest 绑定、阶段链接、RAW buffer 与 mesh 入口 | 构建编译器、编译失败、绑定错位 |
+| [JVM 渲染性能优化方案](rendering/jvm-performance-plan.md) | 后台编译、重载发布、区块上传和逐 draw 录制 | 排查首次绘制、重载或移动时的卡顿 |
 | [`misc/backend-and-device.md`](misc/backend-and-device.md) | D3D12 后端、设备、资源与内存管理 | 加资源类型、改每帧流程 |
 | [`misc/vanilla-d3d12-architecture.md`](misc/vanilla-d3d12-architecture.md) | 当前原版帧路径、实际 SPI、生命周期缺口及业务封装改进顺序 | 审查 D3D12 架构、安排重构与性能工作 |
 | [`misc/ffm-abi.md`](misc/ffm-abi.md) | JVM ↔ native 的 FFM ABI | 新增或修改 native 导出 |

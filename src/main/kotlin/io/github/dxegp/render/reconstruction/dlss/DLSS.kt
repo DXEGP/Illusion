@@ -121,10 +121,8 @@ object DeepLearningSuperSampling {
     }
 
     @JvmStatic
-    fun load(file: File) {
-        if (!file.isFile) return
+    fun load(file: File, lines: List<String>) {
         try {
-            val lines = file.readLines(StandardCharsets.UTF_8)
             val toggle = lines.firstOrNull { it.startsWith("$OPTIONS_KEY:") }
                 ?.substring(OPTIONS_KEY.length + 1)?.trim()?.lowercase()
             val enabled = when (toggle) {

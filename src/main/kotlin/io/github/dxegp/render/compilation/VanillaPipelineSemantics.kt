@@ -8,6 +8,7 @@ import java.util.WeakHashMap
 internal class VanillaPipelineSemantics {
     private val routes = WeakHashMap<RenderPipeline, D3D12RasterRoute>()
 
+    @Synchronized
     fun route(pipeline: RenderPipeline): D3D12RasterRoute = routes.getOrPut(pipeline) {
         if (D3D12TerrainWorkGraph.requiresOrderedDraw(pipeline)) {
             D3D12RasterRoute.ORDERED_INDIRECT
@@ -19,5 +20,6 @@ internal class VanillaPipelineSemantics {
         }
     }
 
+    @Synchronized
     fun clear() = routes.clear()
 }

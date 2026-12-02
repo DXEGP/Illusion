@@ -1,9 +1,11 @@
 package io.github.dxegp.render.terrain.mesh
 
-import java.nio.ByteBuffer
+import com.mojang.blaze3d.vertex.MeshData
+import io.github.dxegp.config.D3D12Settings
+import net.minecraft.client.renderer.chunk.ChunkSectionLayer
 import java.util.concurrent.atomic.AtomicLong
 
-class D3D12SectionGeometry {
+class D3D12SectionGeometry(renderedLayers: Map<ChunkSectionLayer, MeshData>, meshQuads: Int = D3D12Settings.meshQuads) {
     class LayerUpload(
         val generation: Long,
         val layer: String,
@@ -29,17 +31,13 @@ class D3D12SectionGeometry {
     }
 
     private val generation = nextGeneration.incrementAndGet()
-    private var retired = false
-    private var layers: Map<String, LayerUpload> = emptyMap()
-
-    @Synchronized
-    fun captureUpload(layer: String, indexCount: Int, indexBytes: Int, vertex: ByteBuffer?) {
-        if (retired || vertex == null || layer in layers || indexCount <= 0) return
-        val built = D3D12MeshletBuilder.build(vertex,
-            quadsPerMeshlet = io.github.dxegp.config.D3D12Settings.meshQuads) ?: return
-        val upload = LayerUpload(generation, layer, indexCount, vertex.remaining(), indexBytes,
-            built.meshlets)
-        layers = layers + (layer to upload)
+    private var layers: Map<String, LayerUpload> = buildMap {
+        for ([layer, mesh] in renderedLayers) {
+            val vertex = mesh.vertexBuffer()
+            val built = D3D12MeshletBuilder.build(vertex, quadsPerMeshlet = meshQuads) ?: continue
+            put(layer.name, LayerUpload(generation, layer.name, mesh.drawState().indexCount(),
+                vertex.remaining(), mesh.indexBuffer()?.remaining() ?: 0, built.meshlets))
+        }
     }
 
     @Synchronized
@@ -47,7 +45,6 @@ class D3D12SectionGeometry {
 
     @Synchronized
     fun retire() {
-        retired = true
         layers = emptyMap()
     }
 
