@@ -6,6 +6,7 @@ import org.gradle.language.jvm.tasks.ProcessResources
 import org.jetbrains.kotlin.gradle.dsl.JvmDefaultMode
 import org.jetbrains.kotlin.gradle.dsl.JvmTarget
 import org.jetbrains.kotlin.gradle.tasks.KotlinCompile
+import java.nio.file.Files
 import java.util.Locale
 import java.util.regex.Pattern
 
@@ -224,12 +225,6 @@ neoForge {
             }
             if (providers.gradleProperty("dxrmc.dlssImpl").isPresent) {
                 environment("MCDR_DLSS_IMPL", providers.gradleProperty("dxrmc.dlssImpl").get())
-            }
-            // DXRMC：把选定的环境变量显式转给 runClient 的 JVM。Loom 的 run config **不继承**
-            // shell 环境（Gradle 守护进程持有它自己启动时的环境），所以 `$env:X=…` 常常到不了
-            // JavaExec 子进程 —— `-P` 走 Gradle 命令行则一定生效。
-            if (providers.gradleProperty("dxrmc.dxcDir").isPresent) {
-                environment("MCDR_DXC_DIR", providers.gradleProperty("dxrmc.dxcDir").get())
             }
             // 自动化取证：直接进指定存档（P75/P76 画面比对用；普通游玩不设置）。
             // 注意 Loom 的 runClient **不支持** `--args=`，参数只能在这里追加。
@@ -511,16 +506,18 @@ sourceSets.named("main") {
 //                     binaries are redistributable, but the release build no longer
 //                     ships them; when they are missing the FSR probe reports
 //                     itself unavailable and the renderer falls back.
-data class VendorJarLib(val dir: File, val files: List<String>, val license: File?, val licenseName: String)
+data class VendorJarLib(val dir: File, val files: List<String>, val license: File, val licenseName: String) {
+    val resources: Map<String, File>
+        get() = files.associateWith(dir::resolve) + ("LICENSE-$licenseName.txt" to license)
+}
 
 // P216：图形管线硬要求 SM 6.9（不再有 D3DCompile/SM 5.1 兜底），而 6.9 只有 **Agility SDK 619
 // 的 core** 才会报（inbox D3D12Core 最高 6.8）。DXC 同理：`dxcompiler.dll` 必须能编 6_9。
 // 所以这三个 DLL 从 P216 起**必须随发行包走**，否则用户机上图形管线一条都建不出来。
-// 来源是 native 的 vcpkg manifest（`MCDR\vcpkg_installed\x64-windows\`），与开发目录里那份同一版本；
-// 许可证文件分别来自 vcpkg 的 `share\<port>\copyright`（Microsoft DirectX / LLVM-NCSA）。
 val mcdrDependencyRoot = file(providers.gradleProperty("mcdrDependencyRoot").getOrElse("../MCDR"))
-val vcpkgBinDir = mcdrDependencyRoot.resolve("vcpkg_installed/x64-windows/bin")
-val vcpkgShareDir = mcdrDependencyRoot.resolve("vcpkg_installed/x64-windows/share")
+val vcpkgReleaseDir = mcdrDependencyRoot.resolve("vcpkg_installed/x64-windows/x64-windows")
+val vcpkgBinDir = vcpkgReleaseDir.resolve("bin")
+val vcpkgShareDir = vcpkgReleaseDir.resolve("share")
 
 val vendorJarLibs = listOf(
     // XeSS 运行时仍在子模块里（上游 intel/xess 的 bin/ 自带这些 DLL，Intel 许可证允许再分发）。
@@ -598,11 +595,6 @@ val vendorDevLibs = listOf(
 // `srcDir(taskProvider)` harvests exactly what the task declares, so a
 // manifest-only declaration silently shipped a manifest with no DLLs next to it.
 //
-// Like copyNative this NEVER fails the build: a missing source just means the matching
-// runtime is absent from the JAR. But note the severity changed with P216: a missing
-// `MCDR\external\` (XeSS) only disables upscaling, while a missing
-// `MCDR\vcpkg_installed\` (D3D12Core / DXC) makes the D3D12 backend unable to build a
-// single graphics pipeline -- the warning below is then a release blocker, not a notice.
 val vendorJarRoot = layout.buildDirectory.dir("generated/vendorJar")
 val vendorJarDir = vendorJarRoot.map { it.dir("vendor") }
 val stageVendorLibs = tasks.register("stageVendorLibs") {
@@ -612,74 +604,24 @@ val stageVendorLibs = tasks.register("stageVendorLibs") {
     // captures the script instance, and the configuration cache refuses to
     // serialise that ("cannot serialize Gradle script object references").
     val root = vendorJarDir.get().asFile
-    val jarLibs: List<VendorJarLib> = vendorJarLibs
+    val resources = vendorJarLibs.flatMap { it.resources.entries }.associate { it.key to it.value }
     outputs.dir(root)
     outputs.upToDateWhen { false }
 
     doLast {
-        try {
-            root.mkdirs()
-            // 变量名不叫 `manifest`：Groovy 版的 `doLast` 闭包会把 `manifest` 解析到 Task 自己的
-            // 属性上（已踩过坑）。Kotlin 里不再委托给 Task，但保留 `manifestEntries` 这个名字，
-            // 免得以后有人改回 Groovy 时又踩一次。
-            val manifestEntries = mutableListOf<String>()
-            var staged = 0
-            val missing = mutableListOf<String>()
-            jarLibs.forEach { entry ->
-                val srcDir = entry.dir
-                if (!srcDir.isDirectory) {
-                    missing += "$srcDir (目录不存在)"
-                    return@forEach
-                }
-                entry.files.forEach file@{ name ->
-                    val src = File(srcDir, name)
-                    if (!src.isFile) {
-                        missing += src.toString()
-                        return@file
-                    }
-                    val dst = File(root, name)
-                    if (!dst.isFile || dst.length() != src.length()) {
-                        src.copyTo(dst, overwrite = true)
-                        staged++
-                    }
-                    manifestEntries += "vendor/$name"
-                }
-                val lic = entry.license
-                if (lic != null && lic.isFile) {
-                    val name = "LICENSE-${entry.licenseName}.txt"
-                    val dst = File(root, name)
-                    if (!dst.isFile || dst.length() != lic.length()) {
-                        lic.copyTo(dst, overwrite = true)
-                        staged++
-                    }
-                    manifestEntries += "vendor/$name"
-                } else {
-                    missing += "licence for $srcDir ($lic)"
-                }
+        Files.createDirectories(root.toPath())
+        val (present, missing) = resources.entries.partition { (_, source) -> source.isFile && source.length() > 0L }
+        for ((name, source) in present) {
+            val target = root.resolve(name)
+            if (!target.isFile || Files.mismatch(source.toPath(), target.toPath()) != -1L) {
+                source.copyTo(target, overwrite = true)
             }
-            val mf = File(root, "manifest.txt")
-            mf.writeText(manifestEntries.joinToString("\n") + "\n")
-            // 删掉上次阶段化留下、这次不再打包的文件。发行包不再含 FidelityFX 之后，
-            // 旧的 amd_fidelityfx_*.dll 仍躺在 build/generated/vendorJar/vendor/ 里，
-            // processResources 会把它原样打回 JAR —— 清单之外的条目一律清掉。
-            val keep = manifestEntries.mapTo(HashSet()) { it.substringAfterLast('/') }
-            keep += "manifest.txt"
-            (root.listFiles() ?: emptyArray()).forEach { stale ->
-                if (stale.isFile && stale.name !in keep) {
-                    stale.delete()
-                    logger.lifecycle("[stageVendorLibs] pruned stale ${stale.name}")
-                }
-            }
-            logger.lifecycle("[stageVendorLibs] ${manifestEntries.size} resource(s) in the mod JAR " +
-                "($staged copied, rest already current)")
-            if (missing.isNotEmpty()) {
-                logger.warn("[stageVendorLibs] not staged (missing source): ${missing.joinToString(", ")}. " +
-                    "XeSS would only disable upscaling, but a missing D3D12Core/dxcompiler/dxil means " +
-                    "the D3D12 backend cannot build any graphics pipeline (SM 6.9 is mandatory, P216).")
-            }
-        } catch (t: Throwable) {
-            logger.warn("[stageVendorLibs] skipped: $t")
         }
+        val keep = present.mapTo(HashSet()) { it.key }
+        keep += "manifest.txt"
+        root.listFiles().orEmpty().filter { it.isFile && it.name !in keep }.forEach { Files.delete(it.toPath()) }
+        root.resolve("manifest.txt").writeText(present.joinToString("\n", postfix = "\n") { "vendor/${it.key}" })
+        if (missing.isNotEmpty()) logger.warn("Missing SDK runtime files: ${missing.joinToString { it.value.path }}")
     }
 }
 // NOT `sourceSets.main.resources.srcDir stageVendorLibs`: a task provider added
@@ -698,6 +640,9 @@ val stageVendorLibs = tasks.register("stageVendorLibs") {
 tasks.named<ProcessResources>("processResources") {
     from(stageVendorLibs) {
         into("vendor")
+    }
+    from(mcdrDependencyRoot.resolve("external/dlss/NVIDIAImageScaling/samples/third_party/imgui/LICENSE.txt")) {
+        rename { "LICENSE-imgui.txt" }
     }
 }
 
@@ -795,14 +740,15 @@ val stageVendorLibsAll = tasks.register("stageVendorLibsAll") {
     description = "TEST ONLY: stages every runtime DLL (shipped SDKs + DLSS/FidelityFX/Streamline/NRC) into one vendor/ tree."
     // Captured by value for the configuration cache, same as the other staging tasks.
     val root = vendorAllDir.get().asFile
-    val jarLibs: List<VendorJarLib> = vendorJarLibs
+    dependsOn(stageVendorLibs)
+    val shipped = vendorJarDir.get().asFile
     val devLibRoot: File = mcdrDependencyRoot.resolve("lib")
     outputs.dir(root)
     outputs.upToDateWhen { false }
 
     doLast {
-        try {
-            root.mkdirs()
+        run {
+            Files.createDirectories(root.toPath())
             // Not named `manifest`: the Groovy version of this task shadowed the Task property.
             val manifestEntries = mutableListOf<String>()
             val clashes = mutableListOf<String>()
@@ -824,7 +770,7 @@ val stageVendorLibsAll = tasks.register("stageVendorLibsAll") {
                     return
                 }
                 val dst = File(root, asName)
-                if (!dst.isFile || dst.length() != src.length()) {
+                if (!dst.isFile || Files.mismatch(src.toPath(), dst.toPath()) != -1L) {
                     src.copyTo(dst, overwrite = true)
                     staged++
                 }
@@ -833,25 +779,9 @@ val stageVendorLibsAll = tasks.register("stageVendorLibsAll") {
                 manifestEntries += "vendor/$asName"
             }
 
-            jarLibs.forEach { entry ->
-                if (!entry.dir.isDirectory) {
-                    missing += "$entry.dir (目录不存在)"
-                    return@forEach
-                }
-                entry.files.forEach file@{ name ->
-                    val src = File(entry.dir, name)
-                    if (!src.isFile) {
-                        missing += src.toString()
-                        return@file
-                    }
-                    stage(src, name)
-                }
-                val lic = entry.license
-                if (lic != null && lic.isFile) {
-                    stage(lic, "LICENSE-${entry.licenseName}.txt")
-                } else {
-                    missing += "licence for ${entry.dir} ($lic)"
-                }
+            shipped.resolve("manifest.txt").readLines().filter(String::isNotBlank).forEach { entry ->
+                val name = entry.substringAfterLast('/')
+                stage(shipped.resolve(name), name)
             }
 
             // Dev-only SDKs: MCDR/lib/{dlss,fidelityfx,streamline,nrc}/*.dll.
@@ -872,7 +802,7 @@ val stageVendorLibsAll = tasks.register("stageVendorLibsAll") {
             keep += "manifest.txt"
             (root.listFiles() ?: emptyArray()).forEach { stale ->
                 if (stale.isFile && stale.name !in keep) {
-                    stale.delete()
+                    Files.delete(stale.toPath())
                     logger.lifecycle("[stageVendorLibsAll] pruned stale ${stale.name}")
                 }
             }
@@ -880,13 +810,11 @@ val stageVendorLibsAll = tasks.register("stageVendorLibsAll") {
                 "[stageVendorLibsAll] ${manifestEntries.size} entries, " +
                     "${"%,d".format(Locale.ROOT, totalBytes)} bytes on disk ($staged copied, rest already current)")
             if (clashes.isNotEmpty()) {
-                logger.warn("[stageVendorLibsAll] duplicate names, last one wins: ${clashes.joinToString(", ")}")
+                logger.warn("[stageVendorLibsAll] kept first copy of duplicate runtimes: ${clashes.joinToString(", ")}")
             }
             if (missing.isNotEmpty()) {
                 logger.warn("[stageVendorLibsAll] not staged (missing source): ${missing.joinToString(", ")}")
             }
-        } catch (t: Throwable) {
-            logger.warn("[stageVendorLibsAll] skipped: $t")
         }
     }
 }
@@ -961,7 +889,19 @@ val jarJarMetadata = tasks.register("generateEarlyServiceMetadata") {
     }
 }
 
+val verifyRequiredVendorLibraries = tasks.register("verifyRequiredVendorLibraries") {
+    dependsOn(stageVendorLibs)
+    val required = vendorJarLibs.filter { it.dir == vcpkgBinDir }.flatMap { it.resources.values }
+    doLast {
+        val missing = required.filterNot { it.isFile && it.length() > 0L }
+        if (missing.isNotEmpty()) {
+            throw GradleException("Missing release SDK runtime files: ${missing.joinToString { it.absolutePath }}")
+        }
+    }
+}
+
 tasks.named<Jar>("jar") {
+    dependsOn(verifyRequiredVendorLibraries)
     includeEmptyDirs = false
     eachFile {
         if (!path.startsWith("io/github/dxegp/bootstrap/earlywindow/service/") &&
@@ -984,6 +924,7 @@ tasks.named<Jar>("jar") {
 }
 
 val jarALL = tasks.register<Jar>("jarALL") {
+    dependsOn(verifyRequiredVendorLibraries)
     group = "build"
     description = "TEST ONLY: same content as `jar` plus every runtime DLL (DLSS / FidelityFX / " +
         "Streamline / NRC). Never publish; the extra binaries are not redistributable."

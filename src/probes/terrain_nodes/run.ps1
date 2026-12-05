@@ -19,10 +19,10 @@ $manifest = foreach ($source in $runtimeFiles) {
     [pscustomobject]@{ File = (Split-Path $source -Leaf); Source = $source; SHA256 = (Get-FileHash -LiteralPath $source -Algorithm SHA256).Hash }
 }
 $manifest | Export-Csv -LiteralPath (Join-Path $reportDirectory 'runtime-manifest.csv')
-$newShader = Join-Path $PSScriptRoot 'fused-candidate.hlsl'
-$oldShader = Join-Path $projectRoot 'src/main/resources/assets/illusion/shaders/terrain/terrain_workgraph.hlsl'
+$oldShader = Join-Path $PSScriptRoot 'five-node-reference.hlsl'
+$newShader = Join-Path $projectRoot 'src/main/resources/assets/illusion/shaders/terrain/terrain_workgraph.hlsl'
 $argumentsShader = Join-Path $projectRoot 'src/main/resources/assets/illusion/shaders/terrain/terrain_arguments.hlsl'
-@($newShader, $oldShader, $argumentsShader, (Join-Path $PSScriptRoot 'main.cpp')) | ForEach-Object {
+@($newShader, $oldShader, $argumentsShader, (Join-Path (Split-Path $newShader) "terrain_depth_pyramid.hlsl"), (Join-Path $PSScriptRoot 'main.cpp')) | ForEach-Object {
     [pscustomobject]@{ File = $_; SHA256 = (Get-FileHash -LiteralPath $_ -Algorithm SHA256).Hash }
 } | Export-Csv -LiteralPath (Join-Path $reportDirectory 'source-manifest.csv')
 $vcvars = 'C:/Program Files/Microsoft Visual Studio/18/Community/VC/Auxiliary/Build/vcvars64.bat'

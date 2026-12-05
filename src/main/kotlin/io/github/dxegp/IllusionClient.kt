@@ -2,6 +2,7 @@ package io.github.dxegp
 
 import io.github.dxegp.Illusion.Companion.MODID
 import io.github.dxegp.Illusion.Companion.MOD_NAME
+import io.github.dxegp.diagnostics.D3D12DebugWindow
 import io.github.dxegp.diagnostics.D3D12PixCaptureController
 import io.github.dxegp.diagnostics.IllusionLogger
 import io.github.dxegp.render.config.RenderConfiguration
@@ -28,6 +29,7 @@ class IllusionClient(container: ModContainer) {
         Illusion.LOGGER.info("[$MODID] $MOD_NAME Client setup: D3D12 backend is registered via PreferredGraphicsApiMixin; creation is driven by the vanilla backend-selection loop")
         container.eventBus?.let {
             D3D12PixCaptureController.register(it)
+            D3D12DebugWindow.register(it)
         }
     }
 }

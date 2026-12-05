@@ -1,8 +1,8 @@
 package io.github.dxegp.mixin.terrain
 
-import io.github.dxegp.d3d12.device.isD3D12BackendActive
 import io.github.dxegp.render.terrain.mesh.D3D12SectionGeometry
 import io.github.dxegp.render.terrain.mesh.D3D12SectionGeometryOwner
+import io.github.dxegp.render.terrain.mesh.D3D12CompiledGeometryResult
 import net.minecraft.client.renderer.chunk.CompiledSectionMesh
 import net.minecraft.client.renderer.chunk.SectionCompiler
 import net.minecraft.client.renderer.chunk.TranslucencyPointOfView
@@ -21,11 +21,11 @@ abstract class CompiledSectionGeometryMixin : D3D12SectionGeometryOwner {
     override val d3d12Geometry: D3D12SectionGeometry? get() = meshGeometry
 
     @Inject(method = ["<init>"], at = [At("RETURN")])
-    private fun D3D12BuildGeometry(view: TranslucencyPointOfView, results: SectionCompiler.Results,
+    private fun D3D12TakeGeometry(view: TranslucencyPointOfView, results: SectionCompiler.Results,
                                    startTimeNs: Long, callback: CallbackInfo) {
-        if (results.renderedLayers.isNotEmpty() && isD3D12BackendActive()) {
-            meshGeometry = D3D12SectionGeometry(results.renderedLayers)
-        }
+        val pending = results as D3D12CompiledGeometryResult
+        meshGeometry = pending.compiledGeometry ?: return
+        pending.compiledGeometry = null
     }
 
     @Inject(method = ["close"], at = [At("HEAD")])

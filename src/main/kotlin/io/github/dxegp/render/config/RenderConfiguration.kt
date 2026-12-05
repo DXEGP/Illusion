@@ -203,6 +203,9 @@ object RenderConfiguration {
         FrameGeneration.backendOption(MCDR_ABI.FG_BACKEND_XESSFG),
     )
 
+    internal fun canPrepareNextRecording(): Boolean = initialized && requestState == RequestState.Settled &&
+        !PreparedRenderConfiguration.extentChanged(published)
+
     @JvmStatic
     fun applyPendingAtFrameStart() {
         RenderSystem.assertOnRenderThread()

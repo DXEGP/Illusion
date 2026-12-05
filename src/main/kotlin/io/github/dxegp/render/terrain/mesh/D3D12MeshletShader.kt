@@ -2,12 +2,11 @@ package io.github.dxegp.render.terrain.mesh
 
 import com.mojang.renderpearl.api.vertex.VertexFormat
 import io.github.dxegp.d3d12.shader.D3D12CompiledShader
-import io.github.dxegp.d3d12.shader.D3D12OitCaptureShader
 import io.github.dxegp.d3d12.shader.NagaVertexAdapter
 
 /**
  * 地形 MS/AS 生成器（meshlet 版）：每组 = 1 meshlet（16 quad / 64 顶点 / 32 三角形），索引按 `SV_GroupThreadID`
- * 算术展开、不读索引缓冲；`cull=true` 额外生成 `as_main`（6 向背面 + 视锥）。契约 t14 顶点池（28 B/顶点）/
+ * 算术展开、不读索引缓冲；`cull=true` 额外生成 `as_main`（6 向背面 + 视锥）。契约 t14 顶点池（20 B/顶点）/
  * t15 SectionDesc / t16 MeshletDesc / b8；VS 矩阵必须 row_major（`mul(float4, M)`，不要 `mul(M, v)`）。
  */
 object D3D12MeshletShader {
@@ -18,13 +17,11 @@ object D3D12MeshletShader {
     /** 每组最多图元数（16 quad × 2 三角形）。 */
     const val MAX_PRIMITIVES = 32
 
-    const val VERTEX_STRIDE = 28
-
     const val DISPATCH_ROW_WIDTH = 256
 
-    fun build(shader: D3D12CompiledShader, format: VertexFormat?, stride: Int = VERTEX_STRIDE,
+    fun build(shader: D3D12CompiledShader, format: VertexFormat, pipelineName: String,
               cull: Boolean = false, backfaceCull: Boolean = true, quadsPerMeshlet: Int = 16,
-              visibleWork: Boolean = false, capture: D3D12OitCaptureShader? = null): String? {
+              visibleWork: Boolean = false): String? {
         require(!visibleWork || !cull)
         require(quadsPerMeshlet in listOf(16, 32, 64))
         val threads = minOf(quadsPerMeshlet * 4, 128)
@@ -35,44 +32,21 @@ object D3D12MeshletShader {
         var renamed = vertex.source
         var meshOutputType = "D3D12VertexOutput"
         var vertexStore = "        verts[outputVertex] = vs_main(vin);"
-        val positionInput = vertex.inputs.singleOrNull { it.name == "Position" && it.hlslType == "float3" }
-        if (capture != null) {
-            if (positionInput == null || capture.profile != io.github.dxegp.d3d12.shader.D3D12OitCaptureProfile.TERRAIN) return null
-            val output = Regex("typedef (\\w+) D3D12VertexOutput;").find(renamed)?.groupValues?.get(1) ?: return null
-            val declaration = Regex("\\bstruct ${Regex.escape(output)}\\s*\\{([^}]*)}\\s*;",
-                RegexOption.DOT_MATCHES_ALL).find(renamed) ?: return null
-            val fieldPattern = Regex("\\b(\\w+)\\s*:\\s*\\w+$")
-            val fields = declaration.groupValues[1].split(';').filter { it.isNotBlank() }.map {
-                fieldPattern.find(it.trim())?.groupValues?.get(1) ?: return null
-            }
-            if (fields.isEmpty()) return null
-            meshOutputType = "McdrOitMeshVertexOutput"
-            renamed += "\n" + capture.prelude + "\nstruct $meshOutputType {" + declaration.groupValues[1] +
-                "\n    float4 McdrOitPreviousClip : MCDR_OIT_PREVIOUS_CLIP;\n};\n"
-            vertexStore = buildString {
-                appendLine("        D3D12VertexOutput original = vs_main(vin);")
-                for (field in fields) appendLine("        verts[outputVertex].$field = original.$field;")
-                append("        verts[outputVertex].McdrOitPreviousClip = " +
-                    "McdrOitTerrainPreviousClipV2(m.sectionId, vin.input${positionInput.location});")
-            }
-        }
         val camera = resolveCameraUniforms(vertex.uniforms)
         val cu = if (cull) resolveCullUniforms(vertex.uniforms) ?: return null else null
 
         val decode = buildString {
             for (input in vertex.inputs) {
                 val field = D3D12MeshVertexDecode.Field(input.hlslType, "input${input.location}")
-                val element = format?.let { vertexFormat -> runCatching { vertexFormat.getElement(input.name) }.getOrNull() }
+                val element = format.elements.firstOrNull { it.name() == input.name }
                 when {
-                    element != null ->
-                        append(D3D12MeshVertexDecode.decodeField(field, element.format().name,
-                            element.offset(), stride))
+                    element != null -> appendLine("        vin.${field.name} = ${D3D12CompactTerrainVertex.shaderInput(input.name)};")
                     input.name == "ChunkPosition" ->
                         appendLine("        vin.${field.name} = int3(s.chunkX, s.chunkY, s.chunkZ);")
                     input.name == "ChunkVisibility" ->
                         appendLine("        vin.${field.name} = s.visibility;")
                     else ->
-                        appendLine("        vin.${field.name} = (${field.type})0;  // 无匹配的顶点元素")
+                        error("Terrain $pipelineName has no vertex source for ${input.name}")
                 }
             }
         }
@@ -170,13 +144,12 @@ void as_main(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID)
 
         val primitiveFields = buildString {
             if (camera != null) append("uint shadingRate : SV_ShadingRate;")
-            if (capture != null) append("nointerpolation uint2 oitSurface : MCDR_OIT_TERRAIN;")
         }
         val vrsPrimStruct = if (primitiveFields.isEmpty()) "" else
             "struct D3D12MeshPrimitive { $primitiveFields };\n"
         val vrsPrimParam = if (primitiveFields.isEmpty()) "" else
             ",\n             out primitives D3D12MeshPrimitive prims[$maxPrimitives]"
-        val vrsRate = if (camera == null) "" else if (capture != null) "uint primRate = 0u;" else """
+        val vrsRate = if (camera == null) "" else """
     // 按"段的盒子"而不是"meshlet 的盒子"定档：同段跨阈值会同屏出现 1X2/2X2，TAA 夹紧后细碎闪烁。
     float3 vrsBase = (float3(s.chunkX, s.chunkY, s.chunkZ) - float3(${camera.cameraBlockPos}))
                    + ${camera.cameraOffset};
@@ -195,11 +168,6 @@ void as_main(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID)
             if (camera != null) {
                 appendLine("        prims[vid * 2u].shadingRate = primRate;")
                 appendLine("        prims[vid * 2u + 1u].shadingRate = primRate;")
-            }
-            if (capture != null) {
-                appendLine("        uint sectionPrimitive = m.localVertexOffset / 2u + vid * 2u;")
-                appendLine("        prims[vid * 2u].oitSurface = uint2(m.sectionId, sectionPrimitive);")
-                appendLine("        prims[vid * 2u + 1u].oitSurface = uint2(m.sectionId, sectionPrimitive + 1u);")
             }
         }
 
@@ -283,7 +251,6 @@ float4 meshReadUNorm16(uint a, uint count) {
     uint2 w = meshReadWords(a, (count + 1u) / 2u).xy;
     return float4(w.x & 65535u, w.x >> 16, w.y & 65535u, w.y >> 16) / 65535.0;
 }
-float4 meshReadUNorm32(uint a, uint count) { return float4(meshReadWords(a, count)); }
 float4 meshReadSNorm8(uint a, uint count) {
     uint w = meshVertices.Load(a);
     int4 s = int4(int(w << 24) >> 24, int(w << 16) >> 24, int(w << 8) >> 24, int(w) >> 24);
@@ -312,12 +279,25 @@ uint4 meshReadUInt16(uint a, uint count) {
     return uint4(w.x & 65535u, w.x >> 16, w.y & 65535u, w.y >> 16);
 }
 uint4 meshReadUInt32(uint a, uint count) { return meshReadWords(a, count); }
+float3 compactPosition(uint address) {
+    uint2 bits = meshVertices.Load2(address);
+    uint3 shifts = uint3(0, 10, 20);
+    uint3 high = (bits.x >> shifts) & 1023u;
+    uint3 low = (bits.y >> shifts) & 1023u;
+    return float3((high << 10) | low) / 32768.0 - 8.0;
+}
+float2 compactUV(uint address) {
+    uint bits = meshVertices.Load(address + 12u);
+    uint2 packed = uint2(bits, bits >> 16);
+    int2 bias = 1 - 2 * int2((packed >> 15) & 1u);
+    return float2(int2(packed & 32767u) - bias) / 32768.0;
+}
 D3D12VertexInput loadTerrainVertex(SectionDesc s, uint vertexIndex) {
+    uint address = vertexIndex * ${D3D12CompactTerrainVertex.STRIDE}u;
     D3D12VertexInput vin = (D3D12VertexInput)0;
 $decode    return vin;
 }
 
-#ifndef MCDR_TILE_TERRAIN_ENVELOPES
 $asBlock$vrsPrimStruct
 // 线程组 = 一个 meshlet：前 quadCount*4 线程各解一个顶点，前 quadCount 线程算术写出一个 quad 的两个三角形；不读索引，带 AS 时 meshlet 号来自 payload。
 [numthreads($threads, 1, 1)]
@@ -355,7 +335,6 @@ $vertexStore
         tris[vid * 2u + 1u] = uint3(baseV, baseV + 2u, baseV + 3u);
 $vrsStore    }
 }
-#endif
 """
     }
 

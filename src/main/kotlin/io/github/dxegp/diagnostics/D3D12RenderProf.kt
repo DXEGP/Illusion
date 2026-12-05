@@ -4,6 +4,10 @@ import io.github.dxegp.d3d12.shader.D3D12StackSampler
 import java.lang.management.ManagementFactory
 import java.util.Locale
 
+interface SectionTreeProfile {
+    val reachableNonemptySections: Int
+}
+
 /**
  * 渲染线程分段计时：mixin 在目标方法 HEAD/RETURN 调 begin/end，每 [INTERVAL] 帧输出一次均值。
  * 互操作硬约束：本类是 Java mixin 的埋点目标，它们以 `D3D12RenderProf.begin(x)` / `D3D12RenderProf.RENDER_GROUP`
@@ -62,6 +66,17 @@ object D3D12RenderProf {
     private var multiDrawBatches = 0L
     private var multiDrawCount = 0L
     private var multiDrawNanos = 0L
+
+    private var frustumRebuilds = 0
+    private var reachableNonempty = 0
+    private var frustumCandidates = 0
+
+    @JvmStatic
+    fun recordSectionFrustum(reachable: Int, candidates: Int) {
+        frustumRebuilds++
+        reachableNonempty = reachable
+        frustumCandidates = candidates
+    }
 
     private var gcCountBase = -1L
     private var gcTimeBase = -1L
@@ -160,6 +175,10 @@ object D3D12RenderProf {
                 " [execFeaturesSolid=${ms(acc[EXEC_FEATURES] * inv)}ms]" +
                 " ${gcStats()}"
         )
+        if (frustumRebuilds > 0) {
+            IllusionLogger.debugMessage("sections: refreshes=$frustumRebuilds reachableNonempty=$reachableNonempty frustum=$frustumCandidates")
+            frustumRebuilds = 0
+        }
         IllusionLogger.debugMessage(D3D12StackSampler.report(10))
         System.err.flush()
         acc.fill(0L)

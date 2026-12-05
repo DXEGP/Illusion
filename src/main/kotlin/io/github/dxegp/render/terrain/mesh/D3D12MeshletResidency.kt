@@ -5,7 +5,7 @@ import io.github.dxegp.d3d12.ffi.MCDR_ABI
 import io.github.dxegp.d3d12.resource.D3D12GpuBuffer
 import io.github.dxegp.d3d12.resource.D3D12TransientMemory
 import java.nio.ByteOrder
-import java.util.Collections
+import it.unimi.dsi.fastutil.objects.Reference2IntOpenHashMap
 import java.util.WeakHashMap
 import java.util.concurrent.atomic.AtomicLong
 
@@ -18,19 +18,27 @@ class D3D12MeshletResidency : AutoCloseable {
     internal class PreparedDescriptors private constructor(
         val buffer: D3D12GpuBuffer,
         val generation: Long,
-        val ranges: Map<D3D12SectionGeometry.LayerUpload, DescriptorRange>,
+        private val offsets: Reference2IntOpenHashMap<D3D12SectionGeometry.LayerUpload>,
     ) {
-        fun offset(geometry: D3D12SectionGeometry.LayerUpload): Int = ranges.getValue(geometry).descriptorOffset
+        fun offset(geometry: D3D12SectionGeometry.LayerUpload): Int = offsets.getInt(geometry).also {
+            check(it >= 0) { "Terrain geometry missing from descriptor batch" }
+        }
+
+        fun range(geometry: D3D12SectionGeometry.LayerUpload): DescriptorRange? {
+            val offset = offsets.getInt(geometry)
+            return if (offset >= 0) DescriptorRange(offset, geometry.meshlets.size) else null
+        }
 
         companion object {
             fun capture(buffer: D3D12GpuBuffer, generation: Long,
                 geometries: List<D3D12SectionGeometry.LayerUpload>,
                 offsets: Map<D3D12SectionGeometry.LayerUpload, Int>): PreparedDescriptors {
-                val ranges = LinkedHashMap<D3D12SectionGeometry.LayerUpload, DescriptorRange>(geometries.size)
+                val ranges = Reference2IntOpenHashMap<D3D12SectionGeometry.LayerUpload>(geometries.size)
+                ranges.defaultReturnValue(-1)
                 for (geometry in geometries) {
-                    ranges[geometry] = DescriptorRange(offsets.getValue(geometry), geometry.meshlets.size)
+                    ranges.put(geometry, offsets.getValue(geometry))
                 }
-                return PreparedDescriptors(buffer, generation, Collections.unmodifiableMap(ranges))
+                return PreparedDescriptors(buffer, generation, ranges)
             }
         }
     }
@@ -96,9 +104,13 @@ class D3D12MeshletResidency : AutoCloseable {
 
     @Synchronized
     internal fun prepare(ctx: Long, staging: D3D12TransientMemory,
-                         geometries: List<D3D12SectionGeometry.LayerUpload>): PreparedDescriptors {
+                         geometries: List<D3D12SectionGeometry.LayerUpload>, cached: PreparedDescriptors? = null): PreparedDescriptors {
         check(!closed) { "Terrain meshlet residency is closed" }
         val current = generation
+        if (current != null && cached != null && cached.buffer === current.buffer && cached.generation == current.identity) {
+            current.retainRead(staging)
+            return cached
+        }
         var missing: ArrayList<D3D12SectionGeometry.LayerUpload>? = null
         var needed = 0L
         for (geometry in geometries) {

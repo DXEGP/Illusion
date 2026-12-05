@@ -13,6 +13,7 @@ import com.mojang.renderpearl.api.textures.GpuTexture
 import io.github.dxegp.diagnostics.IllusionLogger
 import io.github.dxegp.diagnostics.RenderProfiling
 import io.github.dxegp.diagnostics.D3D12RenderProf
+import io.github.dxegp.diagnostics.D3D12DebugWindow
 import io.github.dxegp.Illusion
 import io.github.dxegp.d3d12.ffi.MCDR_ABI
 import io.github.dxegp.d3d12.ffi.DisplayFrameSettlement
@@ -87,8 +88,9 @@ class D3D12CommandEncoderBackend internal constructor(
     internal fun destroyCommandsAndReleaseResources() {
         if (!commandsDestroyed) {
             settleCommandsForClosure()
-            when (val settlement = settleDisplayPresentation(2_000L)) {
-                DisplayFrameSettlement.Empty, is DisplayFrameSettlement.Completed -> Unit
+            while (true) when (val settlement = settleDisplayPresentation(2_000L)) {
+                DisplayFrameSettlement.Empty -> break
+                is DisplayFrameSettlement.Completed -> Unit
                 is DisplayFrameSettlement.TimedOut -> error(
                     "Device shutdown: display presentation remains pending serial=${settlement.receipt.serial}")
                 is DisplayFrameSettlement.SubmissionUnknown -> error(
@@ -126,12 +128,18 @@ class D3D12CommandEncoderBackend internal constructor(
     internal fun commandDevice(): D3D12Device? = device
     internal fun settleDisplayPresentation(timeoutMs: Long): DisplayFrameSettlement {
         check(!commandsDestroyed) { "Command context is destroyed" }
-        settlePendingSubmit()
-        return MCDR_ABI.D3D12SettleDisplayFrameV1(ctx, timeoutMs)
+        settleCommandWork()
+        val sampling = D3D12DebugWindow.sampling
+        val started = if (sampling) System.nanoTime() else 0L
+        val result = MCDR_ABI.D3D12SettleDisplayFrameV1(ctx, timeoutMs)
+        if (sampling && result != DisplayFrameSettlement.Empty) {
+            D3D12DebugWindow.recordPresentWait(started, System.nanoTime())
+        }
+        return result
     }
     internal fun <T> contextControl(action: (Long) -> T): T {
         check(!commandsDestroyed) { "Command context is destroyed" }
-        try { settlePendingSubmit() }
+        try { settleCommandWork() }
         catch (failure: Throwable) {
             if (recordingRejection !== failure) throw failure
         }
@@ -153,7 +161,10 @@ class D3D12CommandEncoderBackend internal constructor(
             CommandSubmissionOutcome.OwnershipPending -> error("Command submission ownership remains pending")
             is CommandSubmissionOutcome.Submitted -> error("Recording status returned a submitted outcome")
         }
-        if (rejected && currentRenderPass != null) abortWorldRenderPassState()
+        if (rejected) {
+            if (currentRenderPass != null) abortWorldRenderPassState()
+            recording.discardRejectedDisplayFrame(nativeContext)
+        }
         val aborted = MCDR_ABI.D3D12AbortDisplayFrame(nativeContext) == 1
         if (aborted && rejected) cancelPendingReadbacks()
         aborted
@@ -213,12 +224,21 @@ class D3D12CommandEncoderBackend internal constructor(
     private fun ensureListOpen() {
         check(!commandsDestroyed && !closing) { "Command encoder is closed" }
         recordingRejection?.let { throw it }
-        settlePendingSubmit()
+        settleCommandWork()
         check(!submissionFailed) { "Command submission failed; context remains retained" }
         drainCompletedCallbacks()
         if (!MCDR_ABI.D3D12IsListOpen(this.ctx)) {
             MCDR_ABI.D3D12BeginCommandList(this.ctx)
             check(MCDR_ABI.D3D12IsListOpen(this.ctx)) { "Command list could not be opened" }
+        }
+    }
+
+    private var lastSubmittedFence = 0L
+
+    private fun settleCommandWork() {
+        settlePendingSubmit()
+        if (recordingRejection == null && !submissionFailed) {
+            recording.retireSubmittedDisplayFrame(ctx, lastSubmittedFence)
         }
     }
 
@@ -229,9 +249,14 @@ class D3D12CommandEncoderBackend internal constructor(
     private fun settlePendingSubmit() {
         if (!this.pendingSubmit) return
         val prof = RenderProfiling.enabled
-        val t0 = if (prof) System.nanoTime() else 0L
+        val sampling = D3D12DebugWindow.sampling
+        val t0 = if (prof || sampling) System.nanoTime() else 0L
         val outcome = MCDR_ABI.D3D12SettleCommandSubmissionV1(this.ctx, 10_000L)
-        if (prof) gProfWaitSubmitNs += System.nanoTime() - t0
+        if (prof || sampling) {
+            val completed = System.nanoTime()
+            if (prof) gProfWaitSubmitNs += completed - t0
+            if (sampling) D3D12DebugWindow.recordCommandWait(t0, completed)
+        }
         when (outcome) {
             is CommandSubmissionOutcome.Submitted -> {
                 check(outcome.fence > pendingFenceBefore) { "Async submission did not publish its fence" }
@@ -268,7 +293,7 @@ class D3D12CommandEncoderBackend internal constructor(
     }
 
     private fun settleCommandsForClosure() {
-        try { settlePendingSubmit() }
+        try { settleCommandWork() }
         catch (failure: Throwable) {
             if (recordingRejection !== failure) throw failure
         }
@@ -277,7 +302,7 @@ class D3D12CommandEncoderBackend internal constructor(
         if (pendingCallbacks.isNotEmpty()) {
             try {
                 submit()
-                settlePendingSubmit()
+                settleCommandWork()
             } catch (failure: Throwable) {
                 if (recordingRejection !== failure) throw failure
                 discardRejectedRecording()
@@ -305,6 +330,7 @@ class D3D12CommandEncoderBackend internal constructor(
     }
 
     private fun acceptSubmission(submittedFence: Long) {
+        lastSubmittedFence = submittedFence
         if (pendingCallbacks.isNotEmpty()) {
             submittedCallbacks.addLast(submittedFence to pendingCallbacks.toList())
             pendingCallbacks.clear()
@@ -511,6 +537,7 @@ class D3D12CommandEncoderBackend internal constructor(
                 bufferHandle(destination.buffer()), destination.offset(), payload.remaining().toLong())) {
                 "Buffer upload recording failed: ${MCDR_ABI.D3D12LastError()}"
             }
+            (destination.buffer() as D3D12GpuBuffer).recordWrite()
             prepared?.confirmRecorded()
         } catch (failure: Throwable) {
             try { prepared?.discard() }
@@ -526,6 +553,7 @@ class D3D12CommandEncoderBackend internal constructor(
             source.length())) {
             "Buffer copy recording failed: ${MCDR_ABI.D3D12LastError()}"
         }
+        (target.buffer() as D3D12GpuBuffer).recordWrite()
     }
 
     override fun writeToTexture(destination: GpuTexture, source: ByteBuffer, mipLevel: Int,
@@ -595,10 +623,9 @@ class D3D12CommandEncoderBackend internal constructor(
         return object : GpuFence {
             private var completed = false
 
-            override fun awaitCompletion(timeoutMs: Long): Boolean {
+            override fun awaitCompletion(timeoutNS: Long): Boolean {
                 if (!this.completed) {
-                    val timeoutNs = if (timeoutMs > Long.MAX_VALUE / 1_000_000L) Long.MAX_VALUE else timeoutMs * 1_000_000L
-                    this.completed = MCDR_ABI.D3D12WaitForFence(this@D3D12CommandEncoderBackend.ctx, target, timeoutNs)
+                    this.completed = MCDR_ABI.D3D12WaitForFence(this@D3D12CommandEncoderBackend.ctx, target, timeoutNS)
                 }
                 return this.completed
             }
@@ -650,16 +677,7 @@ class D3D12CommandEncoderBackend internal constructor(
             gProfLastSubmitNs = profStart
         }
 
-        val profT0 = if (prof) System.nanoTime() else 0L
         MCDR_ABI.D3D12AsyncSendCommandsReady(this.ctx)
-        val recordingReady = MCDR_ABI.D3D12AsyncRenderWaitRecordingReady(this.ctx, 5_000L)
-        if (prof) gProfRecordingReadyNs += System.nanoTime() - profT0
-        if (!recordingReady) {
-            IllusionLogger.warnMessage("asyncRenderWaitRecordingReady timeout after 5000ms; ownership retained, ctx=0x"
-                + this.ctx.toULong().toString(16))
-            System.err.flush()
-            error("Async recording handoff remains pending")
-        }
 
         if (prof) {
             ++gProfAsyncFrames
@@ -668,12 +686,11 @@ class D3D12CommandEncoderBackend internal constructor(
                 val inv = 1.0 / PROF_INTERVAL
                 IllusionLogger.debugMessage("prof n=${PROF_INTERVAL}"
                     + " frameInterval=${profMs(gProfIntervalNs * inv)}"
-                    + "ms recordingReady=${profMs(gProfRecordingReadyNs * inv)}"
                     + "ms waitSubmit=${profMs(gProfWaitSubmitNs * inv)}"
                     + "ms submitTotal=${profMs(gProfTotalNs * inv)}ms")
                 D3D12RenderProf.logRasterDrawTiming(PROF_INTERVAL)
                 System.err.flush()
-                gProfIntervalNs = 0L; gProfRecordingReadyNs = 0L
+                gProfIntervalNs = 0L
                 gProfWaitSubmitNs = 0L; gProfTotalNs = 0L
             }
         }
@@ -711,7 +728,6 @@ class D3D12CommandEncoderBackend internal constructor(
         private var gProfAsyncFrames = 0L
         private var gProfLastSubmitNs = 0L
         private var gProfIntervalNs = 0L
-        private var gProfRecordingReadyNs = 0L
         private var gProfWaitSubmitNs = 0L
         private var gProfTotalNs = 0L
     }

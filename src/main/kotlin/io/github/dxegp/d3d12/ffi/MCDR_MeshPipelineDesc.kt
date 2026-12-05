@@ -138,8 +138,8 @@ class MCDRMeshPipelineDesc {
         desc.set(MCDRLayout.I32, OFF_COLOR_COUNT, colorTargets.size)
         if (colorTargets.isNotEmpty()) {
             val array = arena.allocateFfmArray(colorTargets.size, MCDRLayout.COLOR_TARGET)
-            for (i in 0 until colorTargets.size) {
-                writeColorTarget(array, i * MCDRLayout.COLOR_TARGET.byteSize(), colorTargets[i])
+            for ([i, element] in colorTargets.withIndex()) {
+                writeColorTarget(array, i * MCDRLayout.COLOR_TARGET.byteSize(), element)
             }
             desc.set(MCDRLayout.PTR, OFF_COLOR_TARGETS, array)
         }
@@ -160,10 +160,10 @@ class MCDRMeshPipelineDesc {
         if (bindings.isNotEmpty()) {
             val array = arena.allocateFfmArray(bindings.size, MCDRLayout.PIPELINE_BINDING)
             val stride = MCDRLayout.PIPELINE_BINDING.byteSize()
-            for (i in 0 until bindings.size) {
+            for ([i, element] in bindings.withIndex()) {
                 val base = i * stride
-                array.set(BYTE, base + OFF_PB_TYPE, bindings[i].type.toByte())
-                array.set(BYTE, base + OFF_PB_REG, bindings[i].reg.toByte())
+                array.set(BYTE, base + OFF_PB_TYPE, element.type.toByte())
+                array.set(BYTE, base + OFF_PB_REG, element.reg.toByte())
             }
             desc.set(MCDRLayout.PTR, OFF_BINDINGS, array)
         }

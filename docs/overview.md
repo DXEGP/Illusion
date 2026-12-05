@@ -50,7 +50,6 @@ early-service 独立 source set 与核心模组分开编译，窗口共享类型
 | 文档 | 主题 | 什么时候看 |
 | --- | --- | --- |
 | [`rendering/README.md`](rendering/README.md) | 集中渲染器目标契约：业务封装、世界增量、Kotlin mixin、FFM、能力/资产/生命周期；尚未实现 | 实施新渲染器的 JVM 接线 |
-| [`rendering/transmittance-tile-execution.md`](rendering/transmittance-tile-execution.md) | 四子样本透明 tile 的阶段顺序、内容租约、stage 输出映射与归一化输出契约 | 改 OIT terrain producer、Work Graph 分桶或 tile replay |
 | [`rendering/render-configuration.md`](rendering/render-configuration.md) | requested → prepared → applied 配置契约、FG/SR 提交与世界输出归属 | 改配置、尺寸、超分或帧生成接线 |
 | [`superresolution/README.md`](superresolution/README.md) | 超分总览：后端抽象、渲染比例、超分掩码 | 改升采样、加新超分后端 |
 | [`superresolution/dlss.md`](superresolution/dlss.md) | DLSS / DLAA 专项：NGX、preset、输出纹理 | 动 DLSS 路径、排查 NGX 初始化 |

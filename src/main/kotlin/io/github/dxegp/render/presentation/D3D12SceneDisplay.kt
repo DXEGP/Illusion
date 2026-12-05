@@ -18,7 +18,6 @@ import io.github.dxegp.d3d12.resource.D3D12GpuTexture
 import io.github.dxegp.render.frame.vanilla.VanillaFrameInputs
 import io.github.dxegp.render.frame.vanilla.VanillaWorldOutput
 import io.github.dxegp.render.reconstruction.ReconstructionFrameInputs
-import io.github.dxegp.render.reconstruction.OpaqueReconstructionInputs
 import io.github.dxegp.render.presentation.display.DisplayPostInputs
 import io.github.dxegp.render.presentation.display.DisplayPostSources
 import io.github.dxegp.render.presentation.display.DisplayPostKind
@@ -100,22 +99,6 @@ internal object D3D12SceneDisplay : AutoCloseable {
     }
 
     fun prepareWorldOutput(value: VanillaFrameInputs) {
-        if (frame === value) {
-            check(!sealed) { "Scene display was sealed before world completion" }
-            return
-        }
-        prepareOutput(value, null)
-    }
-
-    fun prepareOpaqueForOit(value: VanillaFrameInputs): RenderTarget {
-        val opaque = checkNotNull(ReconstructionFrameInputs.capturedOpaque(value)) {
-            "Opaque scene display has no current captured inputs"
-        }
-        prepareOutput(value, opaque)
-        return checkNotNull(targetForFrame())
-    }
-
-    private fun prepareOutput(value: VanillaFrameInputs, opaque: OpaqueReconstructionInputs?) {
         check(frame == null && !sealed) { "Scene display was prepared twice" }
         val destination = ensureTarget()
         val color = checkNotNull(destination.getColorTexture() as? D3D12GpuTexture)
@@ -123,15 +106,14 @@ internal object D3D12SceneDisplay : AutoCloseable {
         check(color.getWidth(0) == value.displayWidth && color.getHeight(0) == value.displayHeight) {
             "Scene display differs from frozen frame extent ${value.identity}"
         }
-        val sourceDepth = opaque?.depth ?: ReconstructionFrameInputs.capturedDepth()
+        val sourceDepth = ReconstructionFrameInputs.capturedDepth()
             ?: error("World depth is unavailable at scene display preparation")
         check(sourceDepth.getWidth(0) == value.identity.width && sourceDepth.getHeight(0) == value.identity.height &&
             depth.getWidth(0) == value.displayWidth && depth.getHeight(0) == value.displayHeight) {
             "World/post depth transfer differs from frozen source or display extent ${value.identity}"
         }
         val encoder = checkNotNull(D3D12Device.sharedCommandEncoder())
-        samplingGrid = if (opaque != null) VanillaWorldOutput.recordOpaque(value, encoder, opaque)
-        else VanillaWorldOutput.record(value, encoder)
+        samplingGrid = VanillaWorldOutput.record(value, encoder)
         val mapping = if (samplingGrid == VanillaWorldOutput.SamplingGrid.TEMPORAL_DISPLAY)
             DepthMapping.RASTER_TO_DISPLAY else DepthMapping.SAME_GRID
         recordDepthTransfer(encoder, value, sourceDepth, checkNotNull(destination.getDepthTextureView()), mapping)

@@ -1,12 +1,18 @@
 # 地形节点融合 GPU 检查
 
-运行 `./src/probes/terrain_nodes/run.ps1 -NativeRoot D:/Projects/MinecraftMod/DXRMC/rebuild/MCDR`。脚本从指定 native 目录读取 Release DLL、导入库与 ABI header，使用 `run/dxrmc` 的 Agility/DXC runtime；`-RuntimeDirectory` 可覆盖。只执行独立进程中的小缓冲区工作图，不启动或操作游戏，不读取画面。`-BuildOnly` 只编译 C++，HLSL 的生产 DXC 编译由实际运行执行。
+在 `rebuild/Illusion` 运行 `./src/probes/terrain_nodes/run.ps1 -NativeRoot ../MCDR`。脚本使用指定 native 工程的 Release DLL 和开发目录中的 Agility/DXC runtime，另起独立 GPU 测试进程。`-RuntimeDirectory` 可指定运行库目录。
 
-程序读取当前生产五节点 `terrain_workgraph.hlsl` 与本目录三节点 `fused-candidate.hlsl`，仅补上固定相机、单位矩阵和背面剔除宏；不改图节点。融合候选因单列表连续派发长尾退出正式资源，保留独立源便于核对既有证据，检查不依赖忽略目录里的旧副本。通过真实 C ABI 创建 state object、上传候选与 atlas、DispatchGraph、等待 fence 并读回 visible。旧新图分别编译背面剔除开/关两种变体，各执行 20 个场景：0/1/63/64/65/129 项、整组剔除、混合方向/非轴向/无界、runtime cull 关闭、远处 meshlet/section、多 section、容量恰满和溢出。比较实际计数、overflow bit 0、原样 section 表、无序 work 集合、重复项、未写区与末尾 canary。溢出时各自保留的前缀允许不同，但每项必须属于预期集合、无重复且不越界。
+程序比较生产两节点 `terrain_workgraph.hlsl` 和测试用五节点 `five-node-reference.hlsl`。生产 `SectionEntry` 更新 section 表并直接派发可见区段，`MeshletRange` 用 wave 前缀计数为可见 meshlet 连续分配输出。旧的三节点实验保存在 `fused-candidate.hlsl`。通过真实 C ABI 创建 state object、上传候选与 atlas、DispatchGraph、等待 fence 并读回 visible。旧新图分别编译背面剔除开/关两种变体，各执行 21 个场景：0/1/63/64/65/129 项、整组剔除、混合方向/非轴向/无界、runtime cull 关闭、远处 meshlet/section、多 section、65 个 section 跨组尾部、容量恰满和溢出。比较实际计数、overflow bit 0、原样 section 表、无序 work 集合、重复项、未写区与末尾 canary。溢出时各自保留的前缀允许不同，但每项必须属于预期集合、无重复且不越界。
 
-另外用独立的 64 线程 broadcasting WG 报告实际运行的 `WaveGetLaneCount()`。只给离线编译副本的 `MeshletRange` 增加 `WaveSize(32)`/`WaveSize(64)`，分别编译；不创建或派发这两份强制波宽变体。生产 Initialize/Finalize 的 compute 入口也编译，**没有执行其 GPU 逻辑**：通用 compute ABI 使用 texture u0/b0，地形专用 ABI 的 visible/arguments 输出为私有缓冲区。此检查覆盖图写出的 overflow 和 count，未覆盖最终 draw slice 清零及 terrain 专用调用链。
+合批图分别检查 1 到 4 个页槽。一次派发提交多条 32 字节入口记录，记录按非页槽顺序提交。各页使用不同的候选、atlas 和容量，核对每页 section 表、可见集合和溢出。只提交两个页槽的四槽变体同时核对空闲页整段保持原值。生产批量 ABI 另测两页各自输出与同一图层跨多组复用深度金字塔。
 
-计时复用真实 query pool ABI，在同一录制里交替旧新次序，各 16 次。三个输入分别是 16×4096 全可见、16×4096 每 64 项仅存活 1 项、1024×1 小 section；候选、atlas、容量相同。timestamp 范围含 DispatchGraph 与既有 UAV barrier，初始化 copy 在计时前，结果读回在 fence 完成后。每图先做一次不计时 warmup，报告保留每次原始值、最大值和中位数。计时材料保存在 `timings.csv`，20261115-161129 的新图在同次录制的 round7/14 出现规律性离群，原因尚未定位，应结合原始样本判断。游戏内总体速度、动态观感与其他 GPU 的波宽需分别确认。
+整层入口在 Resource Binding Tier 3 设备上用一次派发检查九页。测试在 GPU 上逐字核对各页 section 表，并继续执行生产间接参数终结器。读回各页可见计数和错误位，覆盖跨线程组的 section 尾部、单页溢出，以及同一深度金字塔下分别被遮挡和保留的两页。
+
+压缩页迁移检查用 `mcdr_dx12CopyBufferChecked` 把三个 20 B 顶点从默认堆源页的 340 B 偏移搬到目标页的 620 B 偏移。旧帧先录制并跨迁移保留对源页的引用，待迁移完成、源页请求释放以及新帧完成后提交。分别在各自的 encoder fence 完成后读回整页，校验新旧顶点和迁移范围两侧的哨兵数据；日志记录上传、迁移、新帧及旧帧的 fence 值。
+
+另外用独立的 64 线程 broadcasting WG 报告实际运行的 `WaveGetLaneCount()`。只给离线编译副本的 `MeshletRange` 增加 `WaveSize(32)`/`WaveSize(64)`，分别编译；不创建或派发这两份强制波宽变体。独立 Hi-Z 检查经生产 terrain ABI 创建 63×37 的 D32 附件，执行复制、逐级归约、SectionEntry、MeshletRange 和 Initialize/Finalize，再读回可见数和溢出位。场景覆盖完全遮挡、单像素洞、前方、等深、禁用、近裁面、越界及同层多批复用。测试不执行最终间接 mesh 绘制。
+
+计时复用真实 query pool ABI，在同一录制里交替旧新次序，各 16 次。三个输入分别是 16×4096 全可见、16×4096 每 64 项仅存活 1 项、1024×1 小 section；候选、atlas、容量相同。timestamp 范围含 DispatchGraph 与既有 UAV barrier，初始化 copy 在计时前，结果读回在 fence 完成后。每图先做一次不计时 warmup，报告保留每次原始值、最大值和中位数。每次原始计时保存在 `timings.csv`。游戏内总体速度、动态观感与其他 GPU 的波宽需分别确认。
 
 每次输出位于 `build/reports/workgraph/terrain-nodes/<时间>/`，包含构建与 GPU 日志、DLL/source SHA-256、实际送给 DXC 的 HLSL、DXIL 和原始计时。程序只在 fence 成功等待、context 销毁后释放查询池；等待失败交由进程退出保留资源。
 

@@ -159,6 +159,10 @@ SceneDisplay 在异步 FG 消费期间保持内容稳定，GUI 使用独立目�
 pipeline 编译时生成整数绑定槽和 root constants 布局，draw 热路径复用编码区，消除字符串查找与六组平行临时数组。
 批次必须覆盖实际 SPI 的各个 `multiDrawIndexed`/`multiDraw` 重载；不支持的布局在 pipeline 创建时拒绝，不能忽略 `pushConstants`。
 
+D3D12 CUTOUT 和 OIT 地形层可用同帧 Hi-Z。要求单采样单层 D32、完整视口、原方向管线、反向 Z 的 GREATER_THAN_OR_EQUAL，片段着色器不写深度。该层首次准备 WG 时解绑 DSV，复制当前深度，再恢复附件，用 GPU 取最小值构建金字塔。后续同层批次复用。section 和 meshlet 用保守投影和最远遮挡深度测试，近裁面、画面边界、单像素洞和等深保留。资源占用按尚在执行的提交退休，深度池达到预算时该批继续常规 WG 剔除。
+
+分页地形按层进入 mesh 绘制。每批 Work Graph prepare 后重新绑定 mesh PSO，同一管线沿用有效的普通描述符，单独更新该批几何和区段的 root 参数。退出该层时恢复 RenderPearl 管线，包括录制抛错的路径；后续普通 draw 按需重绑描述符。
+
 motion 不拆散原有批次：同一 PSO/布局的连续 draw 共享一次准备，逐项保留自己的参数与真实 sidecar slice，按原序一次跨 FFM；native 在批次内使用各项绑定录制 draw。中性 guide 沿用相同批量出口，不能通过关闭 motion 或复用第一项 baseVertex 恢复批量。普通 draw 的所有实际读取需要纳入资源 use manifest，attachment 父 token 不能代替 CBV/SRV/IA/indirect 输入声明。
 
 普通光栅输入采用 **native 实际绑定快照**：device 记录成功设置的完整 CBV/SRV、有效 VB 槽与 IB；纹理 view 保存创建时的真实 SRV 描述。`abi_draw` 在实际 direct/bulk/indirect 消费边界接入 vanilla 调度，复用所属 attachment token 冻结的资源版本。device 不反向导入 vanilla，JVM 不为每个 draw 重建资源列表或增加声明 downcall。正常与 motion 两种 `BindingPacket` 接收相同的来源更新和删除，reserved motion 参数仍逐 draw 覆盖。
@@ -250,54 +254,6 @@ native terrain owner 在 prepare/draw 内导入全部实际输入与私有 visib
 稠密整图卷积、全局归约、固定深度 mip 链、SDK 内部算法继续使用适合它们的 dispatch/SDK 接口。WG 用于数据决定工作量和分支的任务，不为了把所有 pass 都叫 node 而拆碎连续计算。
 
 程序按编译 generation 预热并一次发布：曝光 meter/reduce PSO、设备支持的 mask/VRS 工作图和显示域 `DisplayFrameGuides` 均在首次消费前创建，包括当前配置未启用、可以动态启用的图。当前配置的能力要求在预热入口校验；新产物全部成功后才替换旧 owner，失败保留旧 owner。消费缺少所需预热产物时报告错误，录制租约保留旧产物到 fence 完成。
-
-### 5.5 云与 OIT 的贡献输入
-
-26.3.0.95 的普通 OIT 写原 `depthBounds`，云写 `depthBoundsCulled`，最终 composite 从原 bounds 的 `.b` 写 main depth。云颜色因此可能参与合成而 main depth 仍为零；当前 velocity 会把它当作无限远方向。云私有 DSV 在 DEPTH_BOUNDS 选最近实际云，ACCUMULATE 继续使用该 DSV。原 main color、main depth、透射和晚期效果的目标与顺序全部保留。
-
-云 producer 在真实 ACCUMULATE 存活片元输出独立候选，沿用原 shader 的 fog、discard、遮挡和真实 RGB/alpha 贡献。普通 OIT 的真实贡献标记与候选 resolve 作为同一工作包接入，覆盖 additive 与零 alpha 的非零 RGB；`raw=-4`、原 bounds 为零或没有普通 nearest 均不能作为“只有云”的判据。逐像素来源、同源 previous 与贡献冲突由 OIT 业务拥有，device 只执行附件、绑定和资源命令。
-
-来源从 `executeOit` 的实际 terrain、feature、border、weather、cloud 和扩展回调采集；每次 draw 对应真实 stage、颜色附件、DSV、Coeff、DepthBounds 与同帧身份。shader 认证与来源认证分别检查，复用原版云 shader 的第三方绘制不能自动获得云身份。pass 创建或绑定本身不产生贡献，空调用保持无贡献，实际未知 draw 才标记来源缺失。来源作用域和 pass 的异常、关闭、帧取消都由 OIT 业务统一退休，mixin 只转交调用与资源事实。
-
-`ReconstructionFrameInputs` 拥有一份按 frame 封闭的 SR depth/motion pair；一次 resolve 选择同源 depth 与 motion，输出 D32_FLOAT DSV 和 RG16_FLOAT motion RTV，统一供 world-output 与 provider masks 使用。原 capturedDepth、普通 velocity 和 coverage 保持原角色，显示/FG 消费自己的层输入。云几何有有效 motion 时，混合颜色仍可能存在未覆盖来源；coverage 必须保留该冲突，不能因单个 producer 成功而声明整像素或整帧完整。完整多贡献记录包含来源、稳定 owner、current depth/previous clip、实际可见权重与 motion/遮挡冲突；新增公共消费者时版本化契约，不借现有 coverage 编码偷换语义。
-
-云 previous position 使用真实 prepare 的 ticks/partialTick、纹理 generation 和连续滚动量，按纹理宽度对应的 400-tick 周期处理折返；不以模 12 的 CloudOffset 差或跨帧 face 出现次序配对。world/resource/history 变化撤销对应 previous。候选、resolve pair、原 SR 输入和 provider-mask 历史都绑定同一真实帧身份与录制租约，来源切换不得把旧表面历史套到新表面。
-
-完整透明时域路径独立维护 opaque 与透明贡献的历史。OIT 之前冻结 opaque 的 color/depth/motion 供 SR 使用；透明记录保存原 fragment 最终写入 accumulate 的贡献 `q`，同时显式保存未加权材质、原 alpha、实际透射 `t`、当前 fog/chunk 参数、稳定 owner、previous clip/预期前深度及材质相位。`q/t` 在零透射、下溢和舍入时不可逆，禁止据此还原材质。地形的真实顺序是 chunkVisibility 混色 → accumulation sample → fog；fog 只改 RGB。additive 的累积 alpha 为零，原材质 alpha 和非零 RGB 贡献仍须保存。
-
-逐 surface 历史稳定未加权材质，再用当前 alpha、透射、fog 和 chunk 参数重组贡献，禁止重投影上帧已加权颜色来继承旧遮挡。全部贡献使用原版全局透射与归一化系数，加法汇合后只对 opaque 合成一次；按类别分别执行 source-over 会改变原版颜色，禁止采用。透明轮廓 AA 还要求独立采集 TRANSMITTANCE 的真实 alpha/coverage 与 footprint，并从解析后的覆盖重建系数和透射；仅稳定 ACCUMULATE 的 RGB 不记为完整透明 AA。没有当帧贡献时不延续该贡献的历史，未知来源或记录溢出只拒绝相关历史，保留完整当帧颜色。SDK 的单 depth/MV 与掩码继续使用各自公开契约，多贡献历史不能压成平均或最近运动后宣称完整；这项输入能力与 SDK FG 的覆盖状态分别记录。
-
-native 拥有有界 GPU records、逐像素索引、容量/overflow、资源租约与唯一 HLSL 布局；JVM 经 MCDR_ABI 提交不可变来源/primitive/previous 旁表，不计算 record stride 或上传 GPU 内部布局。capture 使用独立 `space2`，保留现有 `space0` 普通绑定与 `space1` push constants；普通、宽线、mesh/WG 的 PSO、root、预热和缓存同步版本化。逐像素记录阶段强制 1×1 着色率并恢复原 VRS 状态；仅在真实只读 DSV、固定覆盖规则、无自定义深度且保留原 discard 的认证路径使用 early depth。records 的写入和 resolve 通过现有 scheduler 声明 UAV 依赖；生产历史解析留在 GPU，不同步读回全图或逐帧写盘。容量预算覆盖当前记录、上一已呈现帧历史和所有在途租约，溢出不能覆盖旧记录或丢当前透明颜色。
-
-opaque 与 final 运动复用 `D3D12Velocity` 的同一份投影数学，以显式阶段区分缓存和独立目标；早期 opaque 结果不能占用 final 的一次录制标记。世界输出 schema 3 用 `sourceStage` 区分完整世界与 Composite 前的 opaque；SeeThrough、AlwaysOnTop、AfterLevel 继续按真实顺序执行，禁止通过 final-minus-opaque 差色伪造晚期贡献。完整世界仍使用 COMPLETE_WORLD，OPAQUE_BEFORE_COMPOSITE 成功后才允许继续向 SceneDisplay 绘制透明和晚期内容。
-
-主循环的接线位置按实际 26.3.0.95 固定：`LevelRenderer.executeOit` HEAD 位于 Solid pass 关闭之后，执行 `captureOpaque → Begin`；全部 producer 关闭后、原 Composite 创建前执行 `Seal → ResolveRecords → opaque AA/SR`。records 捕获作用域覆盖 terrain/features/weather/cloud/custom provider，不能在单个 provider 关闭时结束；cloud/weather/border 的 indexed draw、受支持 FEATURE 的 staged indexed draw 和 terrain Work Graph 已有认证捕获入口，其余实际 draw 写未记录覆盖。透明输入取原 Composite 实际绑定的 `targets.accumulate`，输出独立 RGBA16_FLOAT corrected transparency 与 R32_UINT status。原 Composite 保留完整 transmittance/normalization/additive 规则，按归一化坐标合成一次到 SceneDisplay。FrameGraph main 使用同一个借用附件的目标对象，切换后 Outline、SeeThrough、AlwaysOnTop 和 NeoForge AfterLevel 跟随 SceneDisplay；AlwaysOnTop 独立深度按显示尺寸创建。真正世界完成后在 `beforeDisplayScene` 生成 final depth/motion，不重复 AA/SR。
-
-terrain 复用真实静态 VBO 与几何上传 generation，CPU 每批只交付有界 section 表。MS 用冻结的已呈现前帧投影和 double 原点生成 previous clip；禁止每帧在 CPU 展开逐三角形 previous，也不创建第二套顶点 atlas。surface 身份包含 world、producer、section 和 layer；材质包含真实 texture/view/sampler、mip 范围和成功上传/写入版本，纹理动画不能用 tick 代替版本。几何替换清除 geometry/material previous，材质变化仅清 material previous。翻转、无深度、未知来源和旁表容量拒绝保留真实当前颜色与未记录覆盖；错误和共享预算不足按帧失败契约处理。
-
-实际 temporal 输出的 opaque depth 与透明 composite 从 display 采样 render 时使用 `(+jitterX,-jitterY)/renderExtent`；最终 display depth 回到 render 网格使用相反偏移。系数、bounds 与 corrected color 必须取同一个源 texel。晚期世界投影改用独立 uniform slice 中冻结的无抖 projection，世界完成或取消时恢复原 slice；首帧与 consumer 0 保留当前栅格投影和零偏移。VRS 在 SceneDisplay 切换前采集原 render 深度，不把显示网格冒充原 jittered raster。
-
-雨雪 previous 使用实际 column 四角和真实随机返回值。纵向材质坐标为 `v(Y)=0.25*(bottomY+topY-Y)+vOffset`；反解前帧材质点时保留这个方向。131072 tick 折返会产生真实材质跳变，保留几何 previous 并拒绝材质历史；rain 的 `%32` 和 snow 的 512 tick 整数周期只有在实际 sampler 为 repeat 时才允许展开。云 owner 区分展开后的空间重复 cell、时间周期、face 与 inside/exterior 角色，纹理取模坐标或 draw 顺序不能充当稳定身份。
-
-FEATURE 复用现有 model Key/cube、item Slot/stack/quads/topology 和 particle Lifetime/role/topology 的真实来源，沿 BufferBuilder → MeshData → ExecuteInfo 保留来源、UV0 和原 previous rows，不建立另一套 positions 镜像。实际 draw 的 VB、IB/type、stride、slice/baseVertex、index 范围和 topology 全部相符才使用 records；previous rows 的所属帧必须等于上一真实成功 Present 的世界帧。材质历史还必须匹配真实顶点 Color/UV1/UV2/Normal、CPU 上传的 ColorModulator/方向光和辅助纹理写入版本；按 profile/defines 选择实际使用字段，缺失或变化只撤销材质 previous，保留已认证的几何 previous。FEATURE shader 同时认证 fragment 与包含 helper 的完整展开 vertex 源码；原版 sorted quad IB 已从成功上传的实际索引建立映射，按真实 primitive 顺序重排 metadata，surface 身份保持原 source ordinal/triangle role。TextureMat/glint/dissolve、任意 custom IB、未知来源和多实例尚无完整对应。失效来源在 Resolve 前撤销历史资格；重复消费不重发原 draw，也不发布对应 surface 历史。
-
-双面实体跨帧前后面翻转时，几何映射的有符号 Jacobian 必须保持正向且 quad 内 previous 完整，才允许复用材质颜色；相机绕面不能带入另一面的光照。UV0 跨帧变化时只在相关顶点着色均匀的三角形复用材质历史，避免 UV 反解改变 tint/lightmap 插值位置。
-
-BORDER 复用真实成功上传的 16 个顶点、mesh generation、dynamic ModelView/TextureMat/offset/color 和实际毫秒相位。原版集合出口逐项调用 backend.drawIndexed，按真实 firstIndex 选择 side，保留原排序。3 秒 UV 周期只有在 sampler 为 repeat 且实际变换认证通过时展开。
-
-ABI21 的真实 Present 历史回执、terrain records 与配套接线修正已进入生产循环；用户在 DLAA/M、FG 关闭、无采集的客户端确认固定残影消失。FEATURE/BORDER 的源码接线已完成，capture 缓存 schema 为 `/5`；JVM 完整构建和包检查已经通过。运行窗口仍保留此前 terrain 版本，因此新 `/5` capture、完整 vertex 闭包认证、terrain lightmap identity 和 legacy guide 延迟分配尚未获得实机动态确认。完整透明任务继续覆盖 TRANSMITTANCE alpha/coverage AA、未认证 FEATURE 来源和多贡献 FG guides。连续全图采集曾把帧率降到约 3 FPS，现有序列仅供离线分析，动态画质确认由用户在正常运行条件下完成。
-
-未产生 records 的真实 ACCUMULATE draw 必须写独立 R8/MAX 覆盖图，按原 discard/depth 后存活的片元标记，包含 q 为零和 additive alpha 为零的片元。Resolve V3 将非零覆盖像素标为 unknown，保留完整当前 accumulate；若实际 draw 无法生成覆盖，提交明确的 UNAVAILABLE，整帧保留 unknown。空 draw、仅 setPipeline 或失败的 draw 事务不登记缺失；EMPTY 与零覆盖不能抵消已声明的 unknown。覆盖图按帧清零，归 OIT 域与原 encoder 所有，不用当前颜色或“记录数为零”猜测完整性。ABI19 已接入正常循环、材质 RGB 历史与分阶段世界输出；TRANSMITTANCE alpha/coverage AA 和未认证 producer 的完整 records 继续列为确定的实施项。
-
-#### 5.5.1 四子样本 tile 流式覆盖
-
-完整 alpha/coverage AA 固定采用 tile 流式执行，详细执行契约见 [TRANSMITTANCE 四子样本 tile 执行契约](../docs/rendering/transmittance-tile-execution.md)。每 tile 的四个当前子样本分别保存 bounds、coeff 和 Q，按真实 producer 顺序完成 DEPTH_BOUNDS → TRANSMITTANCE → ACCUMULATE，再各自执行原版 normalization/composite 数学，平均四个已归一化的透明结果。tile 完成后复用临时存储，不把整屏四子样本 fragment 塞进全局 records 池。当前 262144 条 records 在 4K 单层四子样本下仅覆盖约 0.79%，其职责限定为有界稀疏材质历史，容量不限制当前完整覆盖或 overdraw。
-
-draw 输入由真实生产调用捕获：普通 IA 保留实际 VB/IB/instance，terrain 保留已生成的 WG visible/arguments、真实静态 VBO、globals/atlas 范围和 DISPATCH_MESH signature。packet 还保存原 producer/stage 序号、pipeline/root generation、绑定、push constants、viewport/scissor 和资源租约。原 draw 仍执行一次，tile 消费捕获的事实；不重新运行 Minecraft producer，不建第二套静态几何 atlas。
-
-packet 的不可变字段和 COM 租约只固定绑定事实与对象寿命。允许延后 tile 消费之前，必须固定相关资源内容：UPLOAD slice 沿原提交寿命保留，提交内可变的常量、纹理和 DEFAULT 范围需要实际内容版本及必要范围复制。原版合法 copy/map/write 继续执行，不能用禁止资源写入换取冻结。当前 packet 标记 `OriginalDrawOnly`；缺少内容冻结时，tile 消费通过明确的 unsupported 结果拒绝，原 draw 保持原行为。
-
-接线依赖固定为：实际 draw 状态与 packet → 内容冻结 → 三阶段 producer packet 与 tile 顺序 → 四子样本 opaque/water/cloud depth seed → tile bounds/coeff/Q 和逐阶段 UAV 依赖 → normalized transparency/composite。未知 shader、clip/depth/stencil 或 water-mask 规则只使受影响像素保留完整当帧结果；不丢片元、不降低四子样本数量，不用全局 records 溢出替代完整覆盖方案。当前已接入的 ACCUMULATE RGB 历史与这项 coverage 工程分别记录完成状态。
 
 ## 6. 生命周期、内存和同步
 

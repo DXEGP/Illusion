@@ -30,14 +30,23 @@ $sources = @(
     'src/main/kotlin/io/github/dxegp/d3d12/resource/SubmissionUploadArena.kt',
     'src/main/kotlin/io/github/dxegp/d3d12/resource/D3D12GpuBuffer.kt',
     'src/main/kotlin/io/github/dxegp/d3d12/resource/D3D12TransientMemory.kt',
+    'src/main/kotlin/io/github/dxegp/render/terrain/mesh/D3D12TerrainVertexPages.kt',
     'src/main/kotlin/io/github/dxegp/render/terrain/mesh/D3D12MeshletBuilder.kt',
+    'src/main/kotlin/io/github/dxegp/render/terrain/mesh/D3D12MeshDrawCapture.kt',
+    'src/main/kotlin/io/github/dxegp/render/terrain/mesh/TerrainGeometryAllocations.kt',
     'src/main/kotlin/io/github/dxegp/render/terrain/mesh/D3D12SectionGeometry.kt',
+    'src/main/kotlin/io/github/dxegp/render/terrain/mesh/D3D12TerrainVertexV1.kt',
+    'src/main/kotlin/io/github/dxegp/render/terrain/mesh/D3D12CompactTerrainVertex.kt',
+    'src/main/kotlin/io/github/dxegp/render/terrain/mesh/D3D12TerrainLayerSources.kt',
     'src/main/kotlin/io/github/dxegp/render/terrain/mesh/D3D12MeshletResidency.kt'
 )
 & $java -cp ($compilerJars -join ';') org.jetbrains.kotlin.cli.jvm.K2JVMCompiler @compilerFlags -d $production @sources
 if ($LASTEXITCODE -ne 0) { throw 'Atlas retirement production sources failed project ABI compilation' }
-$sources += 'src/probes/terrain_atlas/TerrainAtlasAbi.kt', 'src/probes/terrain_atlas/TerrainAtlasRetirementProbe.kt'
+$sources += 'src/probes/terrain_atlas/TerrainAtlasAbi.kt', 'src/probes/terrain_atlas/TerrainAtlasRetirementProbe.kt',
+    'src/probes/terrain_atlas/TerrainVertexContractProbe.kt'
 & $java -cp ($compilerJars -join ';') org.jetbrains.kotlin.cli.jvm.K2JVMCompiler @compilerFlags -d $classes @sources
 if ($LASTEXITCODE -ne 0) { throw 'Atlas retirement production sources failed isolated compilation' }
 & $java -cp "$classes;$projectClasspath" io.github.dxegp.render.terrain.mesh.TerrainAtlasRetirementProbeKt
 if ($LASTEXITCODE -ne 0) { throw 'Atlas retirement production-source probe failed' }
+& $java --enable-native-access=ALL-UNNAMED -cp "$classes;$projectClasspath" io.github.dxegp.render.terrain.mesh.TerrainVertexContractProbeKt
+if ($LASTEXITCODE -ne 0) { throw 'Terrain vertex contract failed' }

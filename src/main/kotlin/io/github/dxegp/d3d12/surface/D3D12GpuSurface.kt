@@ -35,7 +35,7 @@ class D3D12GpuSurface(hwnd: Long) : GpuSurfaceBackend {
     /** acquire 推迟到 blit 之前（[ensureAcquired]）：帧首 acquire 会阻塞等上一帧 Present。包装层的 hasImageAcquired 不受影响。 */
     private var acquireDeferred = false
     /** 推迟的 acquire 已失败：下一帧 acquireNextTexture 抛 SurfaceException 触发 MC 重建 surface。 */
-    private var acquireDeferredFailed = false
+    private var deferredAcquireError: String? = null
     /**
      * 本帧 blit 被跳过（推迟 acquire 失败）。vanilla 包装层的 hasBlittedTexture 无条件置 true，判断不了
      * "这帧到底画没画"；present() 必须依据本标志跳过，否则会 flip 一张本帧从未写过的 back buffer。
@@ -48,7 +48,7 @@ class D3D12GpuSurface(hwnd: Long) : GpuSurfaceBackend {
             throw IllegalStateException("dx12CreateSurface returned a null handle")
         }
         val modes = MCDR_ABI.D3D12SurfacePresentModes()
-        val all = GpuSurface.PresentMode.values()
+        val all = GpuSurface.PresentMode.entries.toTypedArray()
         for (mode in modes) {
             if (mode >= 0 && mode < all.size) {
                 this.presentModes.add(all[mode])
@@ -59,7 +59,7 @@ class D3D12GpuSurface(hwnd: Long) : GpuSurfaceBackend {
     @Throws(SurfaceException::class)
     override fun configure(config: GpuSurface.Configuration) {
         this.acquireDeferred = false
-        this.acquireDeferredFailed = false
+        deferredAcquireError = null
         this.blitSkipped = false
         val ok = MCDR_ABI.D3D12ConfigureSurface(this.handle, config.width(), config.height(),
             config.presentMode().ordinal)
@@ -77,9 +77,9 @@ class D3D12GpuSurface(hwnd: Long) : GpuSurfaceBackend {
 
     @Throws(SurfaceException::class)
     override fun acquireNextTexture() {
-        if (this.acquireDeferredFailed) {
-            this.acquireDeferredFailed = false
-            throw SurfaceException("Failed to acquire DX12 back buffer (deferred)")
+        deferredAcquireError?.let { detail ->
+            deferredAcquireError = null
+            throw SurfaceException("Failed to acquire DX12 back buffer (deferred): $detail")
         }
         this.acquireDeferred = true
     }
@@ -96,14 +96,15 @@ class D3D12GpuSurface(hwnd: Long) : GpuSurfaceBackend {
         if (MCDR_ABI.D3D12AcquireSurface(this.handle)) {
             return true
         }
-        IllusionLogger.warnMessage("deferred acquire failed — skipping blit this frame")
+        deferredAcquireError = MCDR_ABI.D3D12LastError().ifBlank { "No backend detail available" }
+        IllusionLogger.warnMessage("Deferred back buffer acquisition failed")
         System.err.flush()
-        this.acquireDeferredFailed = true
         return false
     }
 
     override fun blitFromTexture(commandEncoder: CommandEncoderBackend, textureView: GpuTextureView) {
         D3D12RenderProf.begin(D3D12RenderProf.BLIT)
+        VanillaFrameCoordinator.finishOverlappedPresentation()
         if (!ensureAcquired()) {
             this.blitSkipped = true
             D3D12RenderProf.end(D3D12RenderProf.BLIT)
@@ -129,13 +130,13 @@ class D3D12GpuSurface(hwnd: Long) : GpuSurfaceBackend {
     override fun present() {
         val skipped = this.blitSkipped
         try {
+            VanillaFrameCoordinator.finishOverlappedPresentation()
             presentFrame()
+            if (skipped) VanillaFrameCoordinator.retireUnpresentedFrame()
+            else VanillaFrameCoordinator.stageSubmittedDisplayFrame()
         } catch (failure: Throwable) {
             VanillaFrameCoordinator.abortWorldRender(failure)
             throw failure
-        } finally {
-            if (skipped) VanillaFrameCoordinator.retireUnpresentedFrame()
-            else VanillaFrameCoordinator.retireSubmittedDisplayFrame()
         }
     }
 

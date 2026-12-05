@@ -8,10 +8,12 @@ import com.mojang.renderpearl.api.pipeline.PrimitiveTopology
 import net.minecraft.client.renderer.chunk.ChunkSectionLayer
 import org.lwjgl.system.MemoryUtil
 import com.mojang.renderpearl.api.buffers.GpuBuffer
-import com.mojang.renderpearl.api.buffers.GpuBufferSlice
 import io.github.dxegp.d3d12.resource.D3D12GpuBuffer
 import net.minecraft.client.renderer.DynamicGpuData
+import net.minecraft.client.renderer.chunk.SectionMesh
+import net.minecraft.core.Direction
 import java.util.concurrent.locks.ReentrantLock
+import kotlin.concurrent.withLock
 
 fun main() {
     fun buildSection(quadCount: Int): D3D12SectionGeometry {
@@ -32,50 +34,152 @@ fun main() {
     oldSection.retire()
     check(oldSection.snapshot("SOLID") == null && retained.generation != edited.generation)
     check(retained.meshlets.map { it.quadCount } == listOf(16, 1) && edited.quadCount == 1)
-    val commands = D3D12GpuBuffer(GpuBuffer.USAGE_INDIRECT_PARAMETERS, 320)
-    val vertices = D3D12GpuBuffer(GpuBuffer.USAGE_VERTEX, 4096)
-    val unrelated = D3D12GpuBuffer(GpuBuffer.USAGE_INDIRECT_PARAMETERS, 320)
-    val allocator = TlsfAllocator(TlsfAllocator.Heap(4096))
+    val pages = List(2) { D3D12GpuBuffer(GpuBuffer.USAGE_VERTEX, 4096) }
+    val allocators = List(2) { TlsfAllocator(TlsfAllocator.Heap(4096)) }
     val owner = TerrainGeometryAllocations(ReentrantLock())
-    val sections = List(5) { DynamicGpuData.ChunkSectionInfo(it * 16, 0, 0, 1f) }
-    val draws = List(5) { index ->
-        val allocation = checkNotNull(allocator.allocate(112, 112))
-        val read = checkNotNull(owner.reserveUpload(allocator, allocation, vertices, 112))
-        val geometry = D3D12SectionGeometry.LayerUpload(index + 1L, "SOLID", 6, 112, 0,
+    val extraction = D3D12MeshDrawCapture.Extraction()
+    val layers = listOf(ChunkSectionLayer.SOLID, ChunkSectionLayer.CUTOUT)
+    D3D12MeshDrawCapture.clearExtractionReads()
+    D3D12MeshDrawCapture.beginExtraction()
+    check(runCatching { D3D12MeshDrawCapture.beginExtraction() }.isFailure)
+    val allocations = List(5) { index ->
+        val layer = layers[if (index == 4) 1 else 0]
+        val page = if (index == 1) 1 else 0
+        val allocator = allocators[page]
+        val allocation = checkNotNull(allocator.allocate(80, 20))
+        val read = checkNotNull(owner.reserveUpload(allocator, allocation, pages[page], 80))
+        val geometry = D3D12SectionGeometry.LayerUpload(index + 1L, layer.name, 6, 80, 0,
             listOf(D3D12MeshletBuilder.Meshlet(0, 1, 0, 0, 0, 255, 255, 255, 1)))
-        DynamicGpuData.IndexedDraw(6, 1, 0, (allocation.offsetFromHeap / 28).toInt(), index).also { draw ->
-            D3D12MeshDrawCapture.captureDraw(draw, geometry, sections,
-                TerrainGeometryAllocations.DrawReads(read, null, 0))
+        extraction.add(layer, index * 16, 0, 0, 1f, geometry, read)
+        allocation
+    }
+    val batches = extraction.batches()
+    val solid = batches.getValue(ChunkSectionLayer.SOLID)
+    val cutout = batches.getValue(ChunkSectionLayer.CUTOUT)
+    check(batches.keys == layers.toSet() && solid.size == 2 && cutout.size == 1)
+    for ((batch, expected) in listOf(solid[0] to listOf(0, 2, 3), solid[1] to listOf(1), cutout[0] to listOf(4))) {
+        check(batch.vertexBuffer === pages[if (expected == listOf(1)) 1 else 0])
+        check(batch.drawCount == expected.size)
+        check(batch.terrainDrawFacts.map { it.sectionX } == expected.map { it * 16 })
+        check(batch.terrainDrawFacts.map { it.geometryGeneration } == expected.map { it + 1L })
+        check(batch.terrainDrawFacts.map { it.primitiveBase } == expected.indices.map { it * 2 })
+        check(batch.commandSelections.map { it.baseInstance } == expected.indices.toList())
+    }
+    val repeated = D3D12MeshDrawCapture.Extraction(batches)
+    val modified = D3D12MeshDrawCapture.Extraction(batches)
+    for (draw in solid[0].draws) {
+        repeated.add(ChunkSectionLayer.SOLID, draw.section.x(), draw.section.y(), draw.section.z(),
+            draw.section.visibility(), draw.geometry, draw.vertexAllocation)
+        val section = if (draw === solid[0].draws.last())
+            DynamicGpuData.ChunkSectionInfo(draw.section.x(), draw.section.y(), draw.section.z(), 0.5f) else draw.section
+        modified.add(ChunkSectionLayer.SOLID, section.x(), section.y(), section.z(), section.visibility(),
+            draw.geometry, draw.vertexAllocation)
+    }
+    check(repeated.batches().getValue(ChunkSectionLayer.SOLID).single() === solid[0])
+    val changed = modified.batches().getValue(ChunkSectionLayer.SOLID).single()
+    check(changed !== solid[0] && changed.draws.last().section.visibility() == 0.5f)
+    D3D12MeshDrawCapture.finishExtraction()
+    owner.retireAll()
+    check(allocations.none { it.isFreed })
+    check(pages.all(owner::closeHeap) && pages.none { it.isClosed })
+    D3D12MeshDrawCapture.beginExtraction()
+    D3D12MeshDrawCapture.retainExtractionReads(solid[0].draws.map { it.vertexAllocation })
+    D3D12MeshDrawCapture.finishExtraction()
+    check(allocations.map { it.isFreed } == listOf(false, true, false, false, true))
+    check(pages[1].isClosed && !pages[0].isClosed)
+    D3D12MeshDrawCapture.beginExtraction()
+    val captured = solid[0].draws.first().vertexAllocation
+    D3D12MeshDrawCapture.retainExtractionReads(listOf(captured, captured))
+    D3D12MeshDrawCapture.clearExtractionReads()
+    D3D12MeshDrawCapture.finishExtraction()
+    check(allocations.all { it.isFreed } && pages.all { it.isClosed })
+    println("PASS terrain batches: per-layer and per-buffer ordering, section and primitive facts, frame leases")
+
+    val meshes = List(2) {
+        object : SectionMesh {
+            override fun facesCanSeeEachother(first: Direction, second: Direction): Boolean = true
         }
     }
-    D3D12MeshDrawCapture.captureBatches(arrayOf(commands.slice(40, 100)), listOf(draws))
-    val complete = checkNotNull(D3D12MeshDrawCapture.batch(commands.slice(40, 100)))
-    check(complete.drawCount == 5)
-    fun expectRange(offset: Long, count: Int, expectedIndices: List<Int>) {
-        val slice = commands.slice(offset, count * 20L)
-        val batch = checkNotNull(D3D12MeshDrawCapture.batch(slice))
-        check(batch.drawCount == count)
-        check(batch.draws.map { it.command.baseInstance() } == expectedIndices)
-        check(batch.commandSelections.map { it.baseInstance } == expectedIndices)
-        check(batch.terrainDrawFacts.map { it.geometryGeneration } == expectedIndices.map { it + 1L })
-        check(batch.terrainDrawFacts.map { it.primitiveBase } == List(count) { it * 2 })
-        check(D3D12MeshDrawCapture.batch(slice) === batch)
-    }
-    expectRange(40, 2, listOf(0, 1))
-    expectRange(60, 3, listOf(1, 2, 3))
-    expectRange(100, 2, listOf(3, 4))
-    expectRange(80, 1, listOf(2))
-    for ((offset, length) in listOf(40L to 0L, 40L to 19L, 41L to 20L,
-        20L to 40L, 120L to 40L, 140L to 20L)) {
-        check(D3D12MeshDrawCapture.batch(GpuBufferSlice(commands, offset, length)) == null)
-    }
-    check(D3D12MeshDrawCapture.batch(unrelated.slice(40, 100)) == null)
-    D3D12MeshDrawCapture.beginFrame()
-    check(D3D12MeshDrawCapture.batch(commands.slice(40, 100)) == null)
-    check(D3D12MeshDrawCapture.batch(commands.slice(60, 60)) == null)
-    owner.retireAll()
-    check(owner.closeHeap(vertices))
-    commands.close()
-    unrelated.close()
-    println("PASS actual capture/batch: 20-byte command subranges, original order, facts, cached identity, invalid ranges, owner separation, frame cleanup")
+    val copyLock = ReentrantLock()
+    val vertexPages = D3D12TerrainVertexPages(256, 28, copyLock)
+    val pageFactory = { capacity: Long -> D3D12GpuBuffer(GpuBuffer.USAGE_VERTEX, capacity) }
+    val first = meshes[0]
+    check(vertexPages.upload(first, 224, pageFactory) { check(vertexPages.allocation(first) == null) })
+    val oldAllocation = checkNotNull(vertexPages.allocation(first))
+    check(copyLock.withLock { !vertexPages.indexedBufferExposed(first) })
+    val oldPage = vertexPages.exposeIndexedBuffer(oldAllocation)
+    check(copyLock.withLock { vertexPages.indexedBufferExposed(first) })
+    val oldRead = vertexPages.leases.requireAllocation(oldAllocation).retainRead()
+    var failedRead: TerrainGeometryAllocations.ReadLease? = null
+    val copyFailure = IllegalStateException("Copy result unknown")
+    check(runCatching {
+        vertexPages.upload(first, 224, pageFactory) {
+            failedRead = it.retainRead()
+            throw copyFailure
+        }
+    }.exceptionOrNull() === copyFailure)
+    val failedPage = checkNotNull(failedRead).allocation.buffer
+    check(vertexPages.allocation(first) === oldAllocation && !failedPage.isClosed && !vertexPages.releaseEmptyPages())
+    checkNotNull(failedRead).close()
+    check(vertexPages.releaseEmptyPages() && failedPage.isClosed)
+
+    check(vertexPages.upload(first, 224, pageFactory) { check(vertexPages.allocation(first) === oldAllocation) })
+    val replacement = checkNotNull(vertexPages.allocation(first))
+    check(vertexPages.buffer(replacement) !== oldPage && !oldAllocation.isFreed)
+    check(copyLock.withLock { !vertexPages.indexedBufferExposed(first) })
+    vertexPages.retire(first)
+    check(vertexPages.allocation(first) == null && replacement.isFreed)
+    check(vertexPages.releaseEmptyPages())
+    val oversized = meshes[1]
+    check(vertexPages.upload(oversized, 336, pageFactory) { check(it.byteLength == 336L) })
+    val oversizedAllocation = checkNotNull(vertexPages.allocation(oversized))
+    val oversizedPage = vertexPages.buffer(oversizedAllocation)
+    vertexPages.retire(oversized)
+    check(oversizedAllocation.isFreed && vertexPages.releaseEmptyPages() && oversizedPage.isClosed)
+    vertexPages.close()
+    check(!oldPage.isClosed)
+    oldRead.close()
+    check(oldAllocation.isFreed && oldPage.isClosed)
+    val firstOversized = D3D12TerrainVertexPages(256, 20, ReentrantLock())
+    firstOversized.upload(first, 400, pageFactory) {}
+    val large = firstOversized.leases.requireAllocation(checkNotNull(firstOversized.allocation(first)))
+    check(runCatching { large.owner.retainGroup(listOf(large, oldRead.allocation)) }.isFailure)
+    val inFlight = large.owner.retainGroup(listOf(large, large))
+    firstOversized.retire(first)
+    check(!firstOversized.releaseEmptyPages() && !large.buffer.isClosed)
+    inFlight.close()
+    inFlight.close()
+    check(firstOversized.releaseEmptyPages() && large.buffer.isClosed)
+    firstOversized.close()
+    val movable = D3D12TerrainVertexPages(256, 20, copyLock)
+    movable.upload(first, 224, pageFactory) {}
+    val targetPage = movable.buffer(checkNotNull(movable.allocation(first)))
+    movable.upload(oversized, 40, pageFactory) {}
+    val oldCompact = copyLock.withLock { checkNotNull(movable.publishedAllocation(oversized)) }
+    val priorFrame = oldCompact.retainRead()
+    movable.retire(first)
+    check(runCatching {
+        movable.relocateSparsePage { source, destination ->
+            check(source === oldCompact && destination.buffer === targetPage)
+            throw copyFailure
+        }
+    }.exceptionOrNull() === copyFailure)
+    check(copyLock.withLock { movable.publishedAllocation(oversized) } === oldCompact)
+    val copying = mutableListOf<TerrainGeometryAllocations.ReadLease>()
+    var relocated: TerrainGeometryAllocations.Allocation? = null
+    check(movable.relocateSparsePage { source, destination ->
+        check(movable.publishedAllocation(oversized) === oldCompact && source.byteLength == destination.byteLength)
+        relocated = destination
+        copying += source.retainRead()
+        copying += destination.retainRead()
+    })
+    val current = copyLock.withLock { checkNotNull(movable.publishedAllocation(oversized)) }
+    check(current === relocated && current.buffer === targetPage)
+    copying.forEach { it.close() }
+    check(!movable.releaseEmptyPages() && !oldCompact.buffer.isClosed)
+    priorFrame.close()
+    check(movable.releaseEmptyPages() && oldCompact.buffer.isClosed)
+    movable.close()
+    println("PASS compact terrain relocation: failed copy, new mapping and previous frame retirement")
+    println("PASS terrain vertex pages: publish after copy, failed copy keeps old allocation, cross-page retirement")
 }

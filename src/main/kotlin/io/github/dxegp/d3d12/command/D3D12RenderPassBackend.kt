@@ -31,6 +31,8 @@ import java.nio.IntBuffer
 import java.util.*
 import java.util.function.Supplier
 
+private val terrainLayerSerial = java.util.concurrent.atomic.AtomicLong()
+
 /**
  * D3D12 render pass 后端（镜像官方 VulkanRenderPass）：uniform/texture 暂存在本类 map，core 之前按需
  * 推入原生瞬时描述符堆（[pushDescriptors]）；顶点/索引缓冲与 draw 直接下发 native。
@@ -65,12 +67,10 @@ class D3D12RenderPassBackend internal constructor(
     private var constantSnapshot: ByteBuffer? = null
     private val bindingPackets = IdentityHashMap<D3D12CompiledRenderPipeline, D3D12BindingPacket>()
     private val motionBindingPackets =
-        IdentityHashMap<D3D12CompiledRenderPipeline, MutableMap<String?, D3D12BindingPacket>>()
+        IdentityHashMap<D3D12CompiledRenderPipeline, D3D12BindingPacket>()
     private var motionBindings: D3D12MotionBindings? = null
-    private var additionalBindings: D3D12AdditionalRasterBindings? = null
     private enum class RasterTopology { PIPELINE, LINE_QUAD }
     private var rasterTopology = RasterTopology.PIPELINE
-    private val additionalBindingPackets = IdentityHashMap<D3D12CompiledRenderPipeline, D3D12BindingPacket>()
     private var route = D3D12RasterRoute.INDIRECT
 
     init {
@@ -185,10 +185,8 @@ class D3D12RenderPassBackend internal constructor(
         val pipelineHasDepth = compiled.info().depthStencilState != null
         val useDepth = this.hasDepth && pipelineHasDepth
         route = policy.selectPipeline(compiled)
-        additionalBindings = if (!flipY) policy.recordAdditionalBindings(compiled) else null
-        MCDR_ABI.D3D12SetAdditionalColorTarget(ctx, additionalBindings?.target ?: 0L)
         val ok = MCDR_ABI.D3D12SetPipeline(this.ctx,
-            additionalBindings?.pso ?: compiled.handle(), useDepth)
+            compiled.handle(), useDepth)
         if (!ok) {
             throw IllegalStateException("dx12SetPipeline failed for ${base.info().location}")
         }
@@ -220,8 +218,9 @@ class D3D12RenderPassBackend internal constructor(
         }
         when (value) {
             null -> {
-                this.textures.remove(name)
-                this.uniforms.remove(name)
+                val texture = this.textures.remove(name)
+                val uniform = this.uniforms.remove(name)
+                if (texture == null && uniform == null) return
                 updateBindingPackets { packet ->
                     packet.setUniform(name, null)
                     packet.setTexture(name, null)
@@ -254,11 +253,13 @@ class D3D12RenderPassBackend internal constructor(
             if (textureView != null || sampler != null) {
                 throw IllegalArgumentException("Both texture and sampler must be null or non-null")
             }
-            this.textures.remove(name)
+            if (this.textures.remove(name) == null) return
             updateBindingPackets { it.setTexture(name, null) }
             this.anyDescriptorDirty = true
             return
         }
+        val previous = textures[name]
+        if (previous?.view === textureView && previous.sampler === sampler && !textureView.isClosed) return
         this.textures[name] = TextureViewAndSampler(
             textureView as D3D12GpuTextureView, sampler as D3D12GpuSampler
         )
@@ -270,6 +271,9 @@ class D3D12RenderPassBackend internal constructor(
         if (this.hasDepth) {
             policy.captureUniform(name, value)
         }
+        val previous = uniforms[name]
+        if (previous != null && previous.buffer() === value.buffer() && previous.offset() == value.offset() &&
+            previous.length() == value.length() && !value.buffer().isClosed) return
         this.uniforms[name] = value
         updateBindingPackets { it.setUniform(name, value) }
         this.anyDescriptorDirty = true
@@ -277,10 +281,7 @@ class D3D12RenderPassBackend internal constructor(
 
     private inline fun updateBindingPackets(update: (D3D12BindingPacket) -> Unit) {
         for (packet in bindingPackets.values) update(packet)
-        for (packets in motionBindingPackets.values) {
-            for (packet in packets.values) update(packet)
-        }
-        for (packet in additionalBindingPackets.values) update(packet)
+        for (packet in motionBindingPackets.values) update(packet)
     }
 
     private fun packedMultiDrawParameters(size: Int): IntArray {
@@ -306,13 +307,13 @@ class D3D12RenderPassBackend internal constructor(
     }
 
     private fun rasterMotionPipeline(): Long = when (rasterTopology) {
-        RasterTopology.PIPELINE -> additionalBindings?.rasterMotionPso ?: pipeline?.rasterMotionPso ?: 0L
-        RasterTopology.LINE_QUAD -> additionalBindings?.rasterMotionLineQuadPso ?: pipeline?.rasterMotionLineQuadPso ?: 0L
+        RasterTopology.PIPELINE -> pipeline?.rasterMotionPso ?: 0L
+        RasterTopology.LINE_QUAD -> pipeline?.rasterMotionLineQuadPso ?: 0L
     }
 
     private fun activeRasterPipeline(): Long = when (rasterTopology) {
-        RasterTopology.PIPELINE -> additionalBindings?.pso ?: checkNotNull(pipeline).handle()
-        RasterTopology.LINE_QUAD -> additionalBindings?.lineQuadPso ?: checkNotNull(pipeline).lineQuadPipeline()
+        RasterTopology.PIPELINE -> checkNotNull(pipeline).handle()
+        RasterTopology.LINE_QUAD -> checkNotNull(pipeline).lineQuadPipeline()
     }
 
     private fun canRecordRasterMotion(): Boolean = rasterMotionTarget != 0L && rasterMotionPipeline() != 0L &&
@@ -375,29 +376,16 @@ class D3D12RenderPassBackend internal constructor(
             return null
         }
         val motion = motionBindings
-        val additional = additionalBindings
-        val additionalParameterName = additional
-            ?.takeIf { it.parameters != null }
-            ?.parameterName
         val packet = if (motion != null) {
-            val motionPackets = motionBindingPackets.getOrPut(pipeline) {
-                HashMap<String?, D3D12BindingPacket>()
-            }
-            motionPackets.getOrPut(additionalParameterName) {
-                D3D12BindingPacket(pipeline.motionBindingLayout(
-                    D3D12MotionBindings.PARAMETER_NAME, D3D12MotionBindings.HISTORY_NAME,
-                    additionalParameterName)).also { created ->
+            motionBindingPackets.getOrPut(pipeline) {
+                D3D12BindingPacket(pipeline.motionBindingLayout(D3D12MotionBindings.PARAMETER_NAME, D3D12MotionBindings.HISTORY_NAME)).also { created ->
                     for ((name, value) in uniforms) created.setUniform(name, value)
                     for ((name, value) in textures) created.setTexture(name, value.view)
                 }
             }
         } else {
-            val packets = if (additionalParameterName != null)
-                additionalBindingPackets else bindingPackets
-            packets.getOrPut(pipeline) {
-                val layout = if (additionalParameterName != null)
-                    pipeline.additionalBindingLayout(additionalParameterName) else pipeline.bindingLayout
-                D3D12BindingPacket(layout).also { created ->
+            bindingPackets.getOrPut(pipeline) {
+                D3D12BindingPacket(pipeline.bindingLayout).also { created ->
                     for ((name, value) in uniforms) created.setUniform(name, value)
                     for ((name, value) in textures) created.setTexture(name, value.view)
                 }
@@ -407,7 +395,6 @@ class D3D12RenderPassBackend internal constructor(
             packet.setUniform(D3D12MotionBindings.PARAMETER_NAME, motion.parameters)
             packet.setUniform(D3D12MotionBindings.HISTORY_NAME, motion.history)
         }
-        if (additional?.parameters != null) packet.setUniform(additional.parameterName, additional.parameters)
         val bindings = packet.entries
         val count = bindings.size
         if (count == 0) {
@@ -603,32 +590,6 @@ class D3D12RenderPassBackend internal constructor(
         val profT0 = if (RenderProfiling.enabled) System.nanoTime() else 0L
         if (indexCount > 0 && instanceCount > 0) {
             policy.retainIndexedGeometryReads(lastVertexBuffer, currentIndexBuffer)
-            val capture = (if (!flipY) policy.drawCapture else null)?.let { drawCapture ->
-                val vertexBuffer = lastVertexBuffer
-                val indexBuffer = currentIndexBuffer
-                val indexType = currentIndexType
-                val material = textures["Sampler0"]
-                val source = if (vertexBuffer != null && indexBuffer != null && indexType != null &&
-                    lastVertexSliceOffset >= 0L && lastVertexStride > 0) {
-                    D3D12IndexedRasterSource(vertexBuffer, lastVertexSliceOffset, lastVertexStride,
-                        indexBuffer, indexType, material?.view, material?.sampler,
-                        Collections.unmodifiableMap(HashMap(uniforms)),
-                        Collections.unmodifiableMap(textures.mapValues { (_, sampled) ->
-                            D3D12RasterSampledView(sampled.view, sampled.sampler)
-                        }))
-                } else null
-                drawCapture.prepareIndexed(checkNotNull(pipeline),
-                    D3D12IndexedRasterDraw(indexCount, instanceCount, firstIndex, vertexOffset, firstInstance, source))
-            }
-            if (capture != null) {
-                recordCapturedDraw(capture) {
-                    check(MCDR_ABI.D3D12DrawIndexed(ctx, indexCount, instanceCount, firstIndex, vertexOffset, firstInstance)) {
-                        "Captured indexed draw failed: ${MCDR_ABI.D3D12LastError()}"
-                    }
-                }
-                D3D12RenderProf.recordIndexedDraw(profT0)
-                return
-            }
         }
         withLineQuad {
             withRasterMotion({ policy.prepareMotionBindings(vertexOffset, instanceCount) }) {
@@ -637,7 +598,6 @@ class D3D12RenderPassBackend internal constructor(
                     firstIndex, vertexOffset, firstInstance)) {
                     throw IllegalStateException("dx12DrawIndexed failed")
                 }
-                if (indexCount > 0 && instanceCount > 0) recordRasterDraw(additionalBindings?.target ?: 0L)
             }
         }
         D3D12RenderProf.recordIndexedDraw(profT0)
@@ -672,53 +632,11 @@ class D3D12RenderPassBackend internal constructor(
         }
     }
 
-    private fun <Result> recordCapturedDraw(capture: D3D12PreparedRasterCapture, action: () -> Result): Result {
-        val selected = checkNotNull(pipeline)
-        val previousAdditional = additionalBindings
-        val useDepth = hasDepth && selected.info().depthStencilState != null
-        check(motionBindings == null) { "OIT capture cannot replace an active motion draw" }
-        var failure: Throwable? = null
-        try {
-            MCDR_ABI.D3D12SetAdditionalColorTarget(ctx, 0L)
-            additionalBindings = null
-            check(MCDR_ABI.D3D12SetPipeline(ctx, capture.pipeline, useDepth)) {
-                "OIT capture pipeline bind failed: ${MCDR_ABI.D3D12LastError()}"
-            }
-            anyDescriptorDirty = true
-            return capture.recordDraw {
-                pushDescriptors()
-                action()
-            }
-        } catch (drawFailure: Throwable) {
-            failure = drawFailure
-            throw drawFailure
-        } finally {
-            additionalBindings = previousAdditional
-            anyDescriptorDirty = true
-            try {
-                MCDR_ABI.D3D12SetAdditionalColorTarget(ctx, previousAdditional?.target ?: 0L)
-                check(MCDR_ABI.D3D12SetPipeline(ctx,
-                    previousAdditional?.pso ?: selected.handle(), useDepth)) {
-                    "OIT capture pipeline restore failed: ${MCDR_ABI.D3D12LastError()}"
-                }
-            } catch (cleanup: Throwable) {
-                if (failure == null) throw cleanup else failure.addSuppressed(cleanup)
-            }
-        }
-    }
-
-    private fun recordRasterDraw(additionalTarget: Long) {
-        policy.recordColorWrite(colorTargetHandle)
-        policy.recordDraw(additionalTarget)
-        policy.drawCapture?.recordUncapturedDraw(checkNotNull(pipeline),
-            additionalBindings?.attachment?.takeIf { it.target == additionalTarget })
-    }
 
     /** DispatchMesh 入口：先推描述符再下发；没有 IA 状态、没有顶点/索引缓冲。 */
     fun dispatchMesh(x: Int, y: Int, z: Int) {
         this.pushDescriptors()
         if (!MCDR_ABI.D3D12DispatchMesh(this.ctx, x, y, z)) throw IllegalStateException("dx12DispatchMesh(${x}, ${y}, ${z}) failed")
-        if (x > 0 && y > 0 && z > 0) recordRasterDraw(0L)
     }
 
     override fun multiDrawIndexed(drawParameters: IntBuffer, instanceCount: Int,
@@ -743,7 +661,6 @@ class D3D12RenderPassBackend internal constructor(
                     throw IllegalStateException("dx12MultiDrawIndexedPacked failed: ${MCDR_ABI.D3D12LastError()}")
                 }
             }
-            if (instanceCount > 0) recordRasterDraw(additionalBindings?.target ?: 0L)
         }
         D3D12RenderProf.recordMultiDraw(drawCount, profT0)
     }
@@ -789,7 +706,6 @@ class D3D12RenderPassBackend internal constructor(
                     throw IllegalStateException("dx12MultiDrawIndexedSeparate failed: ${MCDR_ABI.D3D12LastError()}")
                 }
             }
-            recordRasterDraw(additionalBindings?.target ?: 0L)
         }
         D3D12RenderProf.recordMultiDraw(drawCount, profT0)
     }
@@ -797,10 +713,6 @@ class D3D12RenderPassBackend internal constructor(
     override fun drawIndexedIndirect(commands: GpuBufferSlice, drawCount: Int) {
         require(drawCount >= 0) { "Draw count must be non-negative" }
         if (drawCount == 0) return
-        if (route == D3D12RasterRoute.TERRAIN_WORK_GRAPH) {
-            tryMeshletDraw(commands, drawCount)
-            return
-        }
         policy.retainIndexedGeometryReads(lastVertexBuffer, currentIndexBuffer)
         withRasterMotion({ policy.prepareIndirectMotionBindings() }) {
             this.pushDescriptors()
@@ -808,55 +720,45 @@ class D3D12RenderPassBackend internal constructor(
                 (commands.buffer() as D3D12GpuBuffer).handle(), commands.offset(), drawCount)) {
                 "dx12DrawIndexedIndirect failed: ${MCDR_ABI.D3D12LastError()}"
             }
-            recordRasterDraw(additionalBindings?.target ?: 0L)
         }
     }
 
-    private fun tryMeshletDraw(commands: GpuBufferSlice, drawCount: Int) {
-        val compiled = checkNotNull(this.pipeline) { "No terrain pipeline bound" }
-        val vertexBuffer = checkNotNull(this.lastVertexBuffer as? D3D12GpuBuffer) { "No terrain vertex buffer" }
+    internal fun withTerrainLayer(batches: List<D3D12TerrainBatch>, record: (() -> Unit) -> Unit) {
+        if (batches.isEmpty()) return
+        check(route == D3D12RasterRoute.TERRAIN_WORK_GRAPH) { "No Work Graph terrain pipeline bound" }
+        val compiled = checkNotNull(pipeline) { "No terrain pipeline bound" }
+        val useDepth = hasDepth && compiled.info().depthStencilState != null
         val motionTarget = if (!flipY && hasDepth) rasterMotionTarget else 0L
-        val draw = D3D12TerrainDraw(compiled, commands, drawCount, vertexBuffer,
-            lastVertexSliceOffset, motionTarget, additionalBindings?.attachment, uniforms,
-            textures["Sampler0"]?.view?.takeIf { !flipY && hasDepth }, textures["Sampler0"]?.sampler,
-            textures["Sampler2"]?.let { D3D12RasterSampledView(it.view, it.sampler) },
-            textures["Sampler0"]?.view, textures["Sampler0"]?.sampler,
-        )
-        val useDepth = this.hasDepth && compiled.info().depthStencilState != null
-        policy.recordTerrain(draw) { prepared ->
-            val capture = prepared.capture
-            if (capture != null) {
-                recordCapturedDraw(capture) {
-                    check(prepared.draw(this.ctx, vertexBuffer, this.lastVertexSliceOffset)) {
-                        "Terrain capture draw failed: ${MCDR_ABI.D3D12LastError()}"
+        val scope = terrainLayerSerial.incrementAndGet()
+        var meshPipeline = 0L
+        var failure: Throwable? = null
+        try {
+            val layer = D3D12TerrainLayer(compiled, batches, scope, motionTarget, uniforms)
+            policy.recordTerrain(layer) { batch, pipeline, prepared ->
+                record {
+                    val vertex = batch.vertexBuffer as D3D12GpuBuffer
+                    if (meshPipeline != pipeline) anyDescriptorDirty = true
+                    meshPipeline = pipeline
+                    check(MCDR_ABI.D3D12SetPipeline(ctx, pipeline, useDepth)) {
+                        "Terrain pipeline bind failed: ${MCDR_ABI.D3D12LastError()}"
+                    }
+                    pushDescriptors()
+                    check(prepared.draw(ctx, vertex, 0L)) {
+                        "Terrain indirect draw failed: ${MCDR_ABI.D3D12LastError()}"
                     }
                 }
-                policy.recordDraw(0L)
-                return@recordTerrain
             }
-            var failure: Throwable? = null
+        } catch (drawFailure: Throwable) {
+            failure = drawFailure
+            throw drawFailure
+        } finally {
+            anyDescriptorDirty = true
             try {
-                check(MCDR_ABI.D3D12SetPipeline(this.ctx, prepared.pipeline, useDepth)) {
-                    "Terrain pipeline bind failed: ${MCDR_ABI.D3D12LastError()}"
+                check(MCDR_ABI.D3D12SetPipeline(ctx, compiled.handle(), useDepth)) {
+                    "Terrain pipeline restore failed: ${MCDR_ABI.D3D12LastError()}"
                 }
-                this.anyDescriptorDirty = true
-                this.pushDescriptors()
-                check(prepared.draw(this.ctx, vertexBuffer, this.lastVertexSliceOffset)) {
-                    "Terrain indirect draw failed: ${MCDR_ABI.D3D12LastError()}"
-                }
-                recordRasterDraw(additionalBindings?.target ?: 0L)
-            } catch (drawFailure: Throwable) {
-                failure = drawFailure
-                throw drawFailure
-            } finally {
-                this.anyDescriptorDirty = true
-                try {
-                    check(MCDR_ABI.D3D12SetPipeline(ctx, additionalBindings?.pso ?: compiled.handle(), useDepth)) {
-                        "Terrain pipeline restore failed: ${MCDR_ABI.D3D12LastError()}"
-                    }
-                } catch (cleanup: Throwable) {
-                    if (failure == null) throw cleanup else failure.addSuppressed(cleanup)
-                }
+            } catch (cleanup: Throwable) {
+                if (failure == null) throw cleanup else failure.addSuppressed(cleanup)
             }
         }
     }
@@ -867,7 +769,6 @@ class D3D12RenderPassBackend internal constructor(
             if (!MCDR_ABI.D3D12Draw(this.ctx, vertexCount, instanceCount, firstVertex, firstInstance)) {
                 throw IllegalStateException("dx12Draw failed")
             }
-            if (vertexCount > 0 && instanceCount > 0) recordRasterDraw(additionalBindings?.target ?: 0L)
         }
     }
 
@@ -892,7 +793,6 @@ class D3D12RenderPassBackend internal constructor(
                 triples[index * 3 + 2] = 0
             }
             recordMotionBatch(false, triples, instanceCount, firstInstance, drawCount)
-            if (instanceCount > 0) recordRasterDraw(additionalBindings?.target ?: 0L)
             D3D12RenderProf.recordMultiDraw(drawCount, profT0)
             return
         }
@@ -900,7 +800,6 @@ class D3D12RenderPassBackend internal constructor(
         if (!MCDR_ABI.D3D12MultiDrawPacked(this.ctx, parameters, instanceCount, firstInstance, drawCount)) {
             throw IllegalStateException("dx12MultiDrawPacked failed: ${MCDR_ABI.D3D12LastError()}")
         }
-        if (instanceCount > 0) recordRasterDraw(additionalBindings?.target ?: 0L)
         D3D12RenderProf.recordMultiDraw(drawCount, profT0)
     }
 
@@ -924,7 +823,6 @@ class D3D12RenderPassBackend internal constructor(
                 parameters[index * 3 + 2] = 0
             }
             recordMotionBatch(false, parameters, 1, 0, drawCount)
-            recordRasterDraw(additionalBindings?.target ?: 0L)
             D3D12RenderProf.recordMultiDraw(drawCount, profT0)
             return
         }
@@ -932,7 +830,6 @@ class D3D12RenderPassBackend internal constructor(
         if (!MCDR_ABI.D3D12MultiDrawSeparate(this.ctx, first, counts, drawCount)) {
             throw IllegalStateException("dx12MultiDrawSeparate failed: ${MCDR_ABI.D3D12LastError()}")
         }
-        recordRasterDraw(additionalBindings?.target ?: 0L)
         D3D12RenderProf.recordMultiDraw(drawCount, profT0)
     }
 
@@ -945,7 +842,6 @@ class D3D12RenderPassBackend internal constructor(
                 (commands.buffer() as D3D12GpuBuffer).handle(), commands.offset(), drawCount)) {
                 "dx12DrawIndirect failed: ${MCDR_ABI.D3D12LastError()}"
             }
-            recordRasterDraw(additionalBindings?.target ?: 0L)
         }
     }
 }

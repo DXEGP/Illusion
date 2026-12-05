@@ -15,9 +15,9 @@ import io.github.dxegp.d3d12.resource.D3D12TransientMemory
 import io.github.dxegp.render.compilation.VanillaPipelineSemantics
 import io.github.dxegp.render.temporal.D3D12RasterMotion
 import io.github.dxegp.render.temporal.D3D12Temporal
-import io.github.dxegp.render.reconstruction.oit.OitFeatureUniforms
 import io.github.dxegp.render.terrain.D3D12TerrainSampler
 import io.github.dxegp.render.terrain.mesh.D3D12MeshletResidency
+import io.github.dxegp.render.terrain.mesh.OitTerrainVisibility
 import java.nio.ByteBuffer
 
 internal object VanillaCommandRecordingFactory : D3D12CommandRecordingFactory {
@@ -30,10 +30,22 @@ internal object VanillaCommandRecordingFactory : D3D12CommandRecordingFactory {
 
 private class VanillaCommandRecording(private val scope: D3D12CommandScope) : D3D12CommandRecording {
     private var meshletResidency: D3D12MeshletResidency? = null
+    private val oitTerrainVisibility = OitTerrainVisibility()
     private val rasterSemantics = VanillaPipelineSemantics()
 
+    override fun retireSubmittedDisplayFrame(context: Long, commandFence: Long) {
+        oitTerrainVisibility.retireSubmitted()
+        if (scope == D3D12CommandScope.FRAME) {
+            VanillaFrameCoordinator.retireSubmittedDisplayFrame(context, commandFence)
+        }
+    }
+
+    override fun discardRejectedDisplayFrame(context: Long) {
+        oitTerrainVisibility.close()
+        if (scope == D3D12CommandScope.FRAME) VanillaFrameCoordinator.discardRejectedDisplayFrame()
+    }
+
     override fun prepareBufferUpload(destination: GpuBufferSlice, data: ByteBuffer): D3D12PreparedBufferUpload? {
-        OitFeatureUniforms.prepareLightingUpload(destination, data)?.let { return it }
         if (!D3D12Temporal.isLevelProjectionUpload(destination, data)) return null
         try {
             val payload = checkNotNull(D3D12Temporal.interceptWrite(destination, data)) {
@@ -99,12 +111,13 @@ private class VanillaCommandRecording(private val scope: D3D12CommandScope) : D3
         return D3D12RenderPassBackend(
             device, context, area, area.width(), area.height(), hasDepth, colorHandle,
             hasDepth && firstColor?.usage() == 13,
-            VanillaRasterPassPolicy(context, transientMemory, residency, rasterSemantics),
+            VanillaRasterPassPolicy(context, transientMemory, residency, rasterSemantics, oitTerrainVisibility),
             if (colors.size == 1) D3D12RasterMotion.attachment(colorHandle, depthHandle) else 0L,
         )
     }
 
     override fun close() {
+        oitTerrainVisibility.close()
         rasterSemantics.clear()
         meshletResidency?.close()
         meshletResidency = null

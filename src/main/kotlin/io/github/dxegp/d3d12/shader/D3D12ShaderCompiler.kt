@@ -7,7 +7,6 @@ import com.mojang.renderpearl.api.pipeline.ShaderType
 import com.mojang.renderpearl.api.pipeline.UniformType
 import com.mojang.renderpearl.util.ShaderCompileException
 import io.github.dxegp.d3d12.backend.D3D12BindGroupEntry
-import io.github.dxegp.d3d12.ffi.MCDR_ABI
 import net.minecraft.client.renderer.ShaderDefines
 import net.minecraft.resources.Identifier
 
@@ -69,49 +68,8 @@ class D3D12ShaderCompiler internal constructor(private val output: D3D12ShaderOu
                 throw ShaderCompileException("Vertex input ${input.name} is absent from ${pipeline.location}")
             }
         }
-        var compiled = D3D12CompiledShader(vertexResult.hlsl, fragmentResult.hlsl, java.util.List.copyOf(entries),
+        val compiled = D3D12CompiledShader(vertexResult.hlsl, fragmentResult.hlsl, java.util.List.copyOf(entries),
             inputs, rootConstants, vertexResult.manifest.stageIo.outputs)
-        compiled = compiled.copy(
-            oitNormalization = D3D12OitNormalizationSource.certify(
-                pipeline, globalDefines, vertex.source, fragment.source, compiled, expected, flipY,
-            ),
-            oitLaneOperation = D3D12OitLaneOperationSource.certify(
-                pipeline, globalDefines, vertex.source, fragment.source, compiled, expected, flipY,
-            ),
-        )
-        val tileCertification = D3D12OitCaptureSource.certifyReplayStage(fragment.source, pipeline,
-            globalDefines, vertex.source)
-        val tileCaptureIdentity = tileCertification?.let {
-            val prelude = MCDR_ABI.D3D12OitShaderPreludeV1()
-            check(prelude.abi == D3D12OitCaptureSource.SHADER_ABI_VERSION && prelude.hash != 0L) {
-                "Native OIT capture shader contract is unavailable"
-            }
-            D3D12OitCaptureIdentity(prelude.abi, prelude.hash, expected, it.profile)
-        }
-        compiled = compiled.copy(oitTile = when {
-            tileCertification != null -> D3D12OitTileShader.build(compiled, pipeline, tileCertification,
-                expected, flipY)
-            "OIT" in pipeline.shaderDefines.flags() -> D3D12OitTileCompilation.Unsupported(
-                D3D12OitTileUnsupported.SOURCE_CONTRACT)
-            else -> D3D12OitTileCompilation.NotApplicable
-        }, oitTileCaptureIdentity = tileCaptureIdentity)
-        val oitProfile = D3D12OitCaptureSource.certify(fragment.source, pipeline, globalDefines, vertex.source)
-        if (oitProfile != null) {
-            val prelude = MCDR_ABI.D3D12OitShaderPreludeV1()
-            check(prelude.abi == D3D12OitCaptureSource.SHADER_ABI_VERSION && prelude.hash != 0L) {
-                "Native OIT capture shader contract is unavailable"
-            }
-            val captureSource = D3D12OitCaptureSource.instrument(fragment.source, oitProfile)
-            val capture = conversions.convert(expected, ShaderConversionRequest(fragment.filename, captureSource,
-                fragment.stage, bindings = bindings, vertexOutputs = vertexResult.manifest.stageIo.outputs,
-                flipTexcoord = flipTexcoord, declaredRootConstantBytes = pipeline.pushConstantSize(),
-                rootConstantLayout = fragment.conversion?.manifest?.pushConstants,
-                variantContract = "${D3D12OitCaptureSource.SCHEMA}/${prelude.abi}/${prelude.hash}/$oitProfile/" +
-                    "${oitProfile.previousDomain}/perspective-barycentrics/primitive-1/$flipY"))
-            validateBindings(capture, bindings)
-            compiled = compiled.copy(oitCapture = D3D12RasterMotionShader.buildOitCapture(compiled, capture.hlsl,
-                D3D12OitCaptureContract(oitProfile, prelude, expected)))
-        }
         output.write(compiled)
         conversions.checkGeneration(expected)
         return compiled

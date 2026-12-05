@@ -13,13 +13,13 @@ import org.spongepowered.asm.mixin.injection.ModifyVariable;
  */
 @Mixin(ChunkSectionsToRender.class)
 public abstract class ChunkSectionsToRenderSamplerMixin {
-    @ModifyVariable(method = "renderGroup", at = @At("HEAD"), argsOnly = true)
+    @ModifyVariable(method = "renderGroup", at = @At("HEAD"), argsOnly = true, name = "sampler")
     private GpuSampler dxr_mc$biasGroupSampler(GpuSampler sampler) {
         GpuSampler biased = D3D12TerrainSampler.wrap(sampler);
         return biased != null ? biased : sampler;
     }
 
-    @ModifyVariable(method = "renderOit", at = @At("HEAD"), argsOnly = true)
+    @ModifyVariable(method = "renderOit", at = @At("HEAD"), argsOnly = true, name = "sampler")
     private GpuSampler dxr_mc$biasOitSampler(GpuSampler sampler) {
         GpuSampler biased = D3D12TerrainSampler.wrap(sampler);
         return biased != null ? biased : sampler;

@@ -21,8 +21,6 @@ import io.github.dxegp.render.reconstruction.dlss.DeepLearningSuperSampling
 import io.github.dxegp.render.antialiasing.D3D12AntiAliasing
 import io.github.dxegp.render.antialiasing.D3D12PostSharpen
 import io.github.dxegp.render.reconstruction.ReconstructionFrameInputs
-import io.github.dxegp.render.reconstruction.oit.OitReconstructionInputs
-import io.github.dxegp.render.reconstruction.oit.OitOriginalCompositeCall
 import io.github.dxegp.render.config.RenderConfiguration
 import io.github.dxegp.render.vrs.D3D12ShadingRateImage
 import io.github.dxegp.render.temporal.D3D12RasterMotion
@@ -37,11 +35,12 @@ import net.minecraft.client.renderer.LevelTargetBundle
 import net.minecraft.client.renderer.state.level.CameraRenderState
 import net.minecraft.client.renderer.state.GameRenderState
 import org.joml.Vector4f
-import com.mojang.blaze3d.pipeline.RenderTarget
 
 object VanillaFrameCoordinator {
-    private enum class DisplayFrameRetirement { SUBMITTED, ABORTED }
-    private data class PendingPresentedFrame(val frame: VanillaFrameInputs?, val commandFenceValue: Long)
+    private data class PendingPresentedFrame(
+        val frame: VanillaFrameInputs?,
+        val commandFenceValue: Long? = null,
+    )
 
     private const val SCHEMA_VERSION = 2
     private val phaseMachine = VanillaFramePhaseMachine()
@@ -64,15 +63,16 @@ object VanillaFrameCoordinator {
     private var recordedWorldFrame: VanillaFrameInputs? = null
     private var presentedWorldFrame: VanillaFrameInputs? = null
     private var pendingPresentedFrame: PendingPresentedFrame? = null
+    private var previousPresentationDeferred = false
     private var consumedPresentSerial = 0L
     private var commandOwner: D3D12CommandEncoderBackend? = null
     private val commandLifetime = AutoCloseable {
         pendingPresentedFrame = null
         recordedWorldFrame = null
         presentedWorldFrame = null
+        previousPresentationDeferred = false
         consumedPresentSerial = 0L
         commandOwner = null
-        OitReconstructionInputs.discardPresented()
         D3D12ViewmodelInputs.invalidate()
     }
     private var displayFrameStarted = false
@@ -104,7 +104,6 @@ object VanillaFrameCoordinator {
         internal fun publish() {
             resourceVersion = nextVersion
             presentedWorldFrame = null
-            OitReconstructionInputs.discardPresented()
             D3D12ViewmodelInputs.invalidate()
             resourceReload = null
         }
@@ -117,11 +116,19 @@ object VanillaFrameCoordinator {
     internal fun beginDisplayFrame(state: GameRenderState) {
         check(resourceReload == null) { "Display frame cannot begin during shader publication" }
         check(!displayFrameStarted) { "Display frame started before the previous frame retired" }
-        D3D12Device.sharedCommandEncoder()?.let(::settlePreviousDisplayFrame)
         val renderer = Minecraft.getInstance().gameRenderer
         val target = renderer.mainRenderTarget()
         val window = state.windowRenderState
-        if (target.width != window.width || target.height != window.height) {
+        val resizing = target.width != window.width || target.height != window.height
+        D3D12Device.sharedCommandEncoder()?.let { previousEncoder ->
+            val stable = !resizing && RenderConfiguration.canPrepareNextRecording()
+            if (stable) previousEncoder.nativeHandle()
+            val settings = RenderConfiguration.applied().settings
+            previousPresentationDeferred = stable && pendingPresentedFrame?.commandFenceValue != null &&
+                !settings.temporalEnabled && settings.antiAliasing != D3D12AntiAliasing.DLAA
+            if (!previousPresentationDeferred) settlePreviousDisplayFrame(previousEncoder)
+        }
+        if (resizing) {
             renderer.resize(window.width, window.height)
         }
         RenderConfiguration.applyPendingAtFrameStart()
@@ -133,7 +140,10 @@ object VanillaFrameCoordinator {
             commandOwner = encoder
         }
         val began = try {
-            encoder.recordCommands { MCDR_ABI.D3D12BeginDisplayFrame(it) == 1 }
+            encoder.recordCommands { ctx ->
+                if (previousPresentationDeferred) MCDR_ABI.D3D12BeginIndependentDisplayFrame(ctx) == 1
+                else MCDR_ABI.D3D12BeginDisplayFrame(ctx) == 1
+            }
         } catch (failure: Throwable) {
             abortFailedDisplayBegin(encoder, failure)
             throw failure
@@ -150,6 +160,7 @@ object VanillaFrameCoordinator {
 
     private fun abortFailedDisplayBegin(encoder: D3D12CommandEncoderBackend, failure: Throwable) {
         try {
+            finishOverlappedPresentation()
             check(encoder.abortDisplayFrame()) {
                 "Could not abort failed display frame: ${MCDR_ABI.D3D12LastError()}"
             }
@@ -306,6 +317,7 @@ object VanillaFrameCoordinator {
             cameraState.yRot, cameraState.xRot, cameraState.isPanoramicMode,
             receipt.jitterX, receipt.jitterY, perspective, receipt.projection(), receipt.rasterProjection(), view)
         val previousFrame = presentedWorldFrame?.takeIf {
+            !previousPresentationDeferred &&
             it.world === world && it.identity.realFrameId == identity.realFrameId - 1L &&
                 it.identity.worldEpoch == identity.worldEpoch && it.identity.configVersion == identity.configVersion &&
                 it.identity.resourceVersion == identity.resourceVersion && it.historyGeneration == receipt.historyGeneration &&
@@ -327,14 +339,10 @@ object VanillaFrameCoordinator {
             if (inputs.settings.reconstructionBackend == MCDR_ABI.SR_BACKEND_DLSS) {
                 DeepLearningSuperSampling.pclFrameBegin()
             }
-            recordNativeFrame { ctx ->
-                val begun = VanillaFrameWire.begin(ctx, inputs)
-                if (begun == 1) MCDR_ABI.D3D12VanillaRegisterWorldDepthV1(ctx, frameDepthHandle) else begun
-            }
+            recordNativeFrame { ctx -> VanillaFrameWire.begin(ctx, inputs) }
             D3D12ShadingRateImage.prepareFrame()
             val encoder = checkNotNull(D3D12Device.sharedCommandEncoder())
             D3D12RasterMotion.begin(encoder, identity, frameColorHandle, frameDepthHandle)
-            OitReconstructionInputs.begin(encoder, inputs)
         } catch (failure: Throwable) {
             abortActiveFrame(failure)
             throw failure
@@ -393,29 +401,6 @@ object VanillaFrameCoordinator {
     }
 
     @JvmStatic
-    internal fun prepareOitComposite(compositeInput: OitOriginalCompositeCall): RenderTarget? {
-        val inputs = checkNotNull(frameInputs) { "OIT composite has no frozen frame" }
-        check(phaseMachine.phase == VanillaFramePhase.RECORDING) {
-            "OIT composite arrived out of order: ${phaseMachine.phase}"
-        }
-        try {
-            check(phaseMachine.opaqueReady(inputs.identity))
-            val scene = OitReconstructionInputs.prepareComposite(compositeInput)
-            if (scene == null) {
-                check(phaseMachine.opaquePreparationSkipped(inputs.identity))
-                return null
-            }
-            check(phaseMachine.opaquePostCompleted(inputs.identity))
-            D3D12ShadingRateImage.captureWorldDepth(checkNotNull(D3D12Device.sharedCommandEncoder()))
-            LateWorldTargets.activateSceneDisplay(inputs)
-            return scene
-        } catch (failure: Throwable) {
-            abortActiveFrame(failure)
-            throw failure
-        }
-    }
-
-    @JvmStatic
     fun worldPassCompleted(targets: LevelTargetBundle) {
         val frame = phaseMachine.identity ?: run {
             D3D12SrMask.invalidateCapture()
@@ -450,12 +435,8 @@ object VanillaFrameCoordinator {
             D3D12RasterMotion.end(encoder)
             recordNativeFrame { ctx -> VanillaFrameWire.worldReady(ctx, frame) }
             check(phaseMachine.worldReady(frame))
-            val lateTarget = LateWorldTargets.sceneTarget()
-            if (lateTarget == null) ReconstructionFrameInputs.capture(encoder, Minecraft.getInstance())
-            else {
-                ReconstructionFrameInputs.captureDisplayWorldDepth(encoder, inputs, lateTarget)
-                encoder.recordVelocityPass()
-            }
+            ReconstructionFrameInputs.capture(encoder, Minecraft.getInstance())
+            D3D12ShadingRateImage.captureWorldDepth(encoder)
             commitWorldRender()
             check(phaseMachine.worldPostStarted(frame))
             D3D12SceneDisplay.prepareWorldOutput(inputs)
@@ -473,7 +454,7 @@ object VanillaFrameCoordinator {
 
     private fun abortActiveFrame(failure: Throwable?) {
         try {
-            retireDisplayFrame(DisplayFrameRetirement.ABORTED)
+            retireUnpresentedFrame()
         } catch (cleanup: Throwable) {
             if (failure == null) throw cleanup
             failure.addSuppressed(cleanup)
@@ -486,7 +467,6 @@ object VanillaFrameCoordinator {
             if (phaseMachine.phase == VanillaFramePhase.IDLE) {
                 D3D12RasterMotion.end(checkNotNull(D3D12Device.sharedCommandEncoder()))
                 D3D12RasterMotion.discard()
-                OitReconstructionInputs.invalidate()
                 recordedWorldFrame = null
                 presentedWorldFrame = null
                 frameInputs = null
@@ -529,82 +509,91 @@ object VanillaFrameCoordinator {
             }
             D3D12GUISplit.composeDisplay()
             D3D12GUISplit.saveScreenshots()
+            D3D12RasterMotion.end(checkNotNull(D3D12Device.sharedCommandEncoder()))
         } catch (failure: Throwable) {
             abortActiveFrame(failure)
             throw failure
         }
     }
 
-    @JvmStatic
-    fun retireSubmittedDisplayFrame() {
-        retireDisplayFrame(DisplayFrameRetirement.SUBMITTED)
+    internal fun finishOverlappedPresentation() {
+        if (!previousPresentationDeferred) return
+        val encoder = checkNotNull(commandOwner)
+        settlePreviousDisplayFrame(encoder)
+    }
+
+    internal fun stageSubmittedDisplayFrame() {
+        if (!displayFrameStarted) return
+        check(pendingPresentedFrame == null) { "Previous display presentation has not settled" }
+        val frame = frameInputs
+        pendingPresentedFrame = PendingPresentedFrame(frame)
+        displayFrameStarted = false
+        D3D12Temporal.onDisplayFrameRetired()
+        clearDisplayRecording()
+    }
+
+    internal fun retireSubmittedDisplayFrame(context: Long, commandFence: Long) {
+        val pending = pendingPresentedFrame ?: return
+        if (pending.commandFenceValue != null) return
+        check(commandFence > 0L) { "Display retirement has no submitted fence" }
+        check(MCDR_ABI.D3D12VanillaResetFrame(context) == 1) {
+            "Could not retire submitted display frame: ${MCDR_ABI.D3D12LastError()}"
+        }
+        pendingPresentedFrame = pending.copy(commandFenceValue = commandFence)
+    }
+
+    internal fun discardRejectedDisplayFrame() {
+        val pending = pendingPresentedFrame ?: return
+        if (pending.commandFenceValue != null) return
+        pendingPresentedFrame = null
     }
 
     internal fun retireUnpresentedFrame() {
-        retireDisplayFrame(DisplayFrameRetirement.ABORTED)
-    }
-
-    private fun retireDisplayFrame(retirement: DisplayFrameRetirement) {
         if (!displayFrameStarted) return
-        if (retirement == DisplayFrameRetirement.ABORTED) {
-            recordedWorldFrame = null
-            presentedWorldFrame = null
-            hadWorldFrame = false
-        }
+        recordedWorldFrame = null
+        presentedWorldFrame = null
+        hadWorldFrame = false
         try {
             val encoder = checkNotNull(D3D12Device.sharedCommandEncoder()) { "Display retirement has no command encoder" }
-            if (retirement == DisplayFrameRetirement.ABORTED) {
-                encoder.abortWorldRenderPassState()
-                D3D12ViewmodelInputs.invalidate()
-            }
+            encoder.abortWorldRenderPassState()
+            D3D12ViewmodelInputs.invalidate()
             D3D12RasterMotion.end(encoder)
-            OitReconstructionInputs.retireRecords()
-            if (retirement == DisplayFrameRetirement.ABORTED) OitReconstructionInputs.invalidate()
-            val retired = when (retirement) {
-                DisplayFrameRetirement.SUBMITTED -> encoder.contextControl { ctx -> MCDR_ABI.D3D12VanillaResetFrame(ctx) == 1 }
-                DisplayFrameRetirement.ABORTED -> encoder.abortDisplayFrame()
-            }
-            check(retired) {
-                "Could not retire display frame: $retirement; ${MCDR_ABI.D3D12LastError()}"
+            finishOverlappedPresentation()
+            check(encoder.abortDisplayFrame()) {
+                "Could not abort display frame: ${MCDR_ABI.D3D12LastError()}"
             }
             displayFrameStarted = false
             D3D12Temporal.onDisplayFrameRetired()
             check(pendingPresentedFrame == null) { "Previous display presentation has not settled" }
-            val fence = encoder.contextControl(MCDR_ABI::D3D12GetFenceValue)
-            if (retirement == DisplayFrameRetirement.SUBMITTED) {
-                frameInputs?.let(OitReconstructionInputs::stagePresented)
-                pendingPresentedFrame = PendingPresentedFrame(frameInputs, fence)
-            } else {
-                pendingPresentedFrame = PendingPresentedFrame(null, fence)
-                settlePreviousDisplayFrame(encoder)
+            val outcome = settlePreviousDisplayFrame(encoder)
+            check(outcome == DisplayPresentOutcome.CANCELLED || outcome == DisplayPresentOutcome.NOT_CALLED) {
+                "Unexpected receipt for unpresented frame: $outcome"
             }
-        } catch (failure: Throwable) {
-            recordedWorldFrame = null
-            presentedWorldFrame = null
-            try { OitReconstructionInputs.invalidate() } catch (cleanup: Throwable) {
-                failure.addSuppressed(cleanup)
-            }
-            throw failure
         } finally {
-            D3D12SrMask.invalidateCapture()
-            D3D12GUISplit.discardFrame()
-            D3D12SceneDisplay.discardFrame()
-            LateWorldTargets.discardFrame()
-            DisplayFrameSubmission.discardFrame()
-            WorldTransparencyCapture.discard()
-            frameColorHandle = 0L
-            frameDepthHandle = 0L
-            frameInputs = null
-            ReconstructionFrameInputs.invalidate()
-            phaseMachine.finish()
-            D3D12RasterMotion.discard()
+            clearDisplayRecording()
         }
     }
 
-    private fun settlePreviousDisplayFrame(encoder: D3D12CommandEncoderBackend) {
-        when (val settled = encoder.settleDisplayPresentation(2_000L)) {
-            DisplayFrameSettlement.Empty -> check(pendingPresentedFrame == null) {
-                "Display candidate has no native presentation result"
+    private fun clearDisplayRecording() {
+        D3D12SrMask.invalidateCapture()
+        D3D12GUISplit.discardFrame()
+        D3D12SceneDisplay.discardFrame()
+        LateWorldTargets.discardFrame()
+        DisplayFrameSubmission.discardFrame()
+        WorldTransparencyCapture.discard()
+        frameColorHandle = 0L
+        frameDepthHandle = 0L
+        frameInputs = null
+        ReconstructionFrameInputs.invalidate()
+        phaseMachine.finish()
+        D3D12RasterMotion.discard()
+    }
+
+    private fun settlePreviousDisplayFrame(encoder: D3D12CommandEncoderBackend): DisplayPresentOutcome? {
+        return when (val settled = encoder.settleDisplayPresentation(2_000L)) {
+            DisplayFrameSettlement.Empty -> {
+                check(pendingPresentedFrame == null) { "Display candidate has no native presentation result" }
+                null
             }
             is DisplayFrameSettlement.TimedOut -> error(
                 "Display presentation remains pending: serial=${settled.receipt.serial}")
@@ -615,7 +604,12 @@ object VanillaFrameCoordinator {
                 check(receipt.serial > consumedPresentSerial) { "Display presentation result was already consumed" }
                 consumedPresentSerial = receipt.serial
                 val pending = pendingPresentedFrame
+                val deferred = previousPresentationDeferred
                 pendingPresentedFrame = null
+                previousPresentationDeferred = false
+                if (receipt.submission == DisplaySubmissionState.SUBMITTED && pending?.commandFenceValue != null) {
+                    check(receipt.commandFenceValue == pending.commandFenceValue) { "Display command fence changed" }
+                }
                 val frame = pending?.frame
                 val matches = pending != null && frame != null && frame.world === Minecraft.getInstance().level &&
                     receipt.worldEpoch == frame.identity.worldEpoch && receipt.realFrameId == frame.identity.realFrameId &&
@@ -629,16 +623,18 @@ object VanillaFrameCoordinator {
                         receipt.submission == DisplaySubmissionState.SUBMITTED) { "Invalid successful display receipt" }
                     D3D12FrameStats.onFramePresented(receipt.outputFrameCount)
                 }
+                check(receipt.outcome != DisplayPresentOutcome.FAILED && receipt.outcome != DisplayPresentOutcome.UNKNOWN) {
+                    "Display presentation failed: serial=${receipt.serial} status=${receipt.dxgiStatus}"
+                }
+                if (deferred) return receipt.outcome
                 if (matches && receipt.outcome == DisplayPresentOutcome.SUCCEEDED) {
                     presentedWorldFrame = frame
-                    if (receipt.oitHistoryPublished) OitReconstructionInputs.publishPresented(checkNotNull(frame))
-                    else OitReconstructionInputs.discardPresented()
                     D3D12ViewmodelInputs.publishPresented(checkNotNull(frame))
                 } else {
                     presentedWorldFrame = null
-                    OitReconstructionInputs.discardPresented()
                     D3D12ViewmodelInputs.invalidate()
                 }
+                receipt.outcome
             }
         }
     }
@@ -649,7 +645,6 @@ object VanillaFrameCoordinator {
         D3D12Device.sharedCommandEncoder()?.let(::settlePreviousDisplayFrame)
         recordedWorldFrame = null
         presentedWorldFrame = null
-        OitReconstructionInputs.discardPresented()
         D3D12ViewmodelInputs.invalidate()
     }
 
@@ -661,7 +656,6 @@ object VanillaFrameCoordinator {
     }
 
     private fun invalidateReconstructionInputs() {
-        OitReconstructionInputs.invalidate()
         val encoder = checkNotNull(D3D12Device.sharedCommandEncoder())
         check(encoder.contextControl(MCDR_ABI::D3D12InvalidateReconstructionInputs)) {
             "Reconstruction inputs remain active: ${MCDR_ABI.D3D12LastError()}"

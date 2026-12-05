@@ -45,7 +45,6 @@ MCDR 的 DXC/Agility 运行库继续按既有资源清单打包。先构建相�
 展开最多 16 层、累计源码预算 8 MiB；未找到 include 或越界均报告编译错误。
 宿主文本展开不分析条件宏，原版 include 使用自己的防重守卫。社区包的 VFS/条件 include 运行时尚未实现，不把此原版适配当作整包解析器。
 
-OIT FEATURE 的 capture 同时认证原版 fragment 和完整展开的 ENTITY、ITEM、PARTICLE vertex 源码，包含光照等 helper 函数；规范化时只移除已核对的 compiler/pipeline define 前缀。vertex 与 fragment 的 profile 必须一致，helper 或额外 uniform 改变后停止该管线的 FEATURE records capture，仍保留实际颜色与未记录覆盖。capture 缓存 schema 为 `/5`，普通 raster motion 的顶点认证规则保持原契约。draw 还需匹配 ExecuteInfo 的真实拓扑、索引和来源事实，源码认证不代替 draw 身份校验。
 
 ## 4. 资源绑定
 
@@ -94,9 +93,15 @@ VS/PS 和生成的 MS/AS 均由 DXC 产生 SM6.9 DXIL，具体地形执行约束
 
 `VanillaPipelineCompiler` 的 source cache 按真实 source identity、generation、id/stage/defines 保存模块，pipeline cache 保存普通与 flipY 变体。重载 token 校验所属 compiler，新代际撤销旧 pending；缓存与 frontend 各持独立租约，成功发布才更换活动缓存。设备只通过中立 compiler 接口转交 SPI 调用。
 
-启动时，安装原版 fallback cache 前先提交 GUI 与 GUI_TEXTURED 两种方向的编译，有 Tracy 时也提交 TRACY_BLIT。已发布资源上的新管线在原版前端反射开始前提交 normal 与 flipY。其它缓存未命中进入 `illusion-pipeline-compile`。按管线、方向和实际源码的身份合并同一请求。原版 `PipelineCache.get` 或 `setPipeline` 立即需要一个尚未完成的 PSO 时，可以在锁外等待该任务。关闭原版缓存时，最后一个编译任务读完才会释放源码的 include 缓冲。
+启动时，安装原版 fallback cache 前先提交 GUI 与 GUI_TEXTURED 两种方向的编译，有 Tracy 时也提交 TRACY_BLIT。已发布资源上的新管线在原版前端反射开始前提交 normal 与 flipY。其它缓存未命中进入 `illusion-pipeline-compile`。按管线、方向和实际源码的身份合并同一请求。原版 `PipelineCache.get` 或 `setPipeline` 立即需要一个尚未完成的 PSO 时，可以在锁外等待该任务。
 
-`beginPipelineReload` 在渲染线程登记事务和收集清单。`illusion-pipeline-prewarm` 把两种方向的管线交给 2 个 worker。后台完成后，原版 `finishCompile` 取已准备好的结果，`publishPipelineReload` 在渲染线程一次性安装。准备期间绘制继续使用已发布缓存。撤销后关闭已建的管线，后台准备与原版前端都退出后才关闭源码。设备关闭须等编译线程退出后才能销毁 native 设备。
+`beginPipelineReload` 在渲染线程收集清单。GUI、字体和标题全景管线的两种方向交给 2 个 worker，Tracy 可用时还编译 `TRACY_BLIT`。原版重载只等待这份前端清单，`finishCompile` 取已准备好的结果，必需管线失败沿用原版报告。`publishPipelineReload` 在渲染线程一次性安装。准备期间绘制继续使用已发布缓存，撤销后关闭已建的管线，后台准备与原版前端都退出后才关闭源码。
+
+新缓存发布后，世界、模组和其它管线逐条在 `illusion-pipeline-prewarm-worker` 上预热。按需编译用独立线程池，同一管线、方向和源码共享在途任务。后台失败写日志，实际绘制仍可按需请求该管线。`warmupProgress()` 返回当前预热已处理和总管线数，两种方向都处理后才计一条。开始新重载、关闭源码或完成预热时清空进度。设备关闭须等编译线程退出后才能销毁 native 设备。
+
+D3D12 在世界加载界面预热期间继续提取区块、安排编译、上传并更新遮挡图，玩家所在区块可照常报告 ready。该帧只绘制 GUI；预热完成后恢复世界绘制。
+
+关闭原版缓存会撤销该源码的待编译任务，移除按源码缓存的模块与管线。前端反射与后台编译结束后释放 include 缓冲。D3D12 提取完前端参数就释放临时 SPIR-V 模块。重载执行器拒绝派发时，源码加载完成后直接释放。
 `CompletedCompilationCache` 对同一 fingerprint 的在途转换只执行一次，等待者共享同一个 future；`invalidate()`/`close()` 以 `CompilationRevokedException` 终止在途任务。`NagaShaderProcessor.convert` 不再串行化：库按无共享状态的可重入调用实现，worker 可并行进入。
 库不保存跨调用 IR；每次转换独立持有数据，原模块不会因另一条管线重绑定而被修改。
 native DXIL 缓存拥有最终 DXC 产物；生成源码变化自然改变其内容键。

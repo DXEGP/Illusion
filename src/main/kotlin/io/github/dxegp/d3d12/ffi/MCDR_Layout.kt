@@ -1,6 +1,7 @@
 package io.github.dxegp.d3d12.ffi
 
 import java.lang.foreign.AddressLayout
+import java.lang.foreign.FunctionDescriptor
 import java.lang.foreign.GroupLayout
 import java.lang.foreign.MemoryLayout
 import java.lang.foreign.MemoryLayout.PathElement
@@ -33,6 +34,11 @@ object MCDRLayout {
 
     @JvmField
     val PTR: AddressLayout = ValueLayout.ADDRESS
+
+    internal val PREPARE_TERRAIN_WORK_GRAPH_BATCHES: FunctionDescriptor = FunctionDescriptor.of(
+        I32, PTR, PTR, PTR, PTR, PTR, I32, PTR, PTR, I32, I64, PTR,
+    )
+    internal val TERRAIN_OCCLUSION_EPOCH: FunctionDescriptor = FunctionDescriptor.of(I64, PTR)
 
     @JvmField
     val SR_DISPATCH: MemoryLayout = MemoryLayout.structLayout(
@@ -73,13 +79,6 @@ object MCDRLayout {
         I32.withName("submissionState"), I32.withName("presentOutcome"), I32.withName("dxgiStatus"),
         I32.withName("flags"), I32.withName("outputFrameCount"), I32.withName("retirementState"),
     ).withName("mcdr_present_receipt_v1")
-
-    @JvmField
-    val OIT_CAPTURE_PIPELINE: MemoryLayout = MemoryLayout.structLayout(
-        I32.withName("schemaVersion"), I32.withName("structSize"),
-        I32.withName("shaderAbiVersion"), I32.withName("flags"),
-        I64.withName("shaderContractHash"), I64.withName("programGeneration"),
-    ).withName("mcdr_oit_capture_pipeline_v1")
 
     @JvmField
     val RASTER_CAMERA: MemoryLayout = MemoryLayout.structLayout(
@@ -130,169 +129,6 @@ object MCDRLayout {
     val PREPARED_BINDING: MemoryLayout = MemoryLayout.structLayout(
         PTR.withName("object"), I32.withName("firstSubresource"), I32.withName("subresourceCount")
     ).withName("mcdr_prepared_binding")
-
-    @JvmField
-    val OIT_BEGIN: MemoryLayout = MemoryLayout.structLayout(
-        I32.withName("schemaVersion"), I32.withName("structSize"), FRAME_IDENTITY.withName("identity"),
-        I64.withName("historyGeneration"), I64.withName("previousRealFrameId"),
-        I64.withName("programGeneration"), I64.withName("totalBudgetBytes"),
-        I32.withName("maxRecords"), I32.withName("maxRecordsPerPixel"),
-        I32.withName("width"), I32.withName("height"), I32.withName("colorEncoding"), I32.withName("flags"),
-        F32.withName("preExposure"), I32.withName("reserved"),
-        I32.withName("maxSourceRows"), I32.withName("maxPrimitiveRows"),
-        I32.withName("maxPreviousRows"), I32.withName("reservedMetadata"),
-        PREPARED_BINDING.withName("opaqueColor"), PREPARED_BINDING.withName("opaqueDepth"),
-        PREPARED_BINDING.withName("opaqueMotion"),
-    ).withName("mcdr_oit_begin_v1")
-
-    @JvmField
-    val OIT_BEGIN_V2: MemoryLayout = MemoryLayout.structLayout(
-        OIT_BEGIN.withName("base"),
-        I32.withName("maxTerrainSectionRows"), I32.withName("maxTerrainPrimitives"),
-        MemoryLayout.sequenceLayout(16, F32).withName("previousViewProjection"),
-        MemoryLayout.sequenceLayout(3, F64).withName("previousOrigin"),
-        I32.withName("previousCameraValid"), I32.withName("reserved"),
-    ).withName("mcdr_oit_begin_v2")
-
-    @JvmField
-    val OIT_SOURCE: MemoryLayout = MemoryLayout.structLayout(
-        I64.withName("producerId"), I64.withName("producerGeneration"), I64.withName("shaderGeneration"),
-        I32.withName("producerKind"), I32.withName("validity"),
-    ).withName("mcdr_oit_source_v1")
-
-    @JvmField
-    val OIT_PRIMITIVE: MemoryLayout = MemoryLayout.structLayout(
-        I64.withName("surfaceId"), I64.withName("geometryGeneration"), I64.withName("materialId"),
-        I64.withName("materialGeneration"), I64.withName("textureGeneration"),
-        I32.withName("sourceIndex"), I32.withName("previousIndex"),
-        I32.withName("flags"), I32.withName("reserved"),
-    ).withName("mcdr_oit_primitive_v1")
-
-    @JvmField
-    val OIT_PREVIOUS_TRIANGLE: MemoryLayout = MemoryLayout.structLayout(
-        MemoryLayout.sequenceLayout(12, F32).withName("clip"),
-        MemoryLayout.sequenceLayout(6, F32).withName("materialUv"),
-        I32.withName("flags"), I32.withName("reserved"),
-    ).withName("mcdr_oit_previous_triangle_v1")
-
-    @JvmField
-    val OIT_METADATA: MemoryLayout = MemoryLayout.structLayout(
-        I32.withName("schemaVersion"), I32.withName("structSize"),
-        I32.withName("sourceCount"), I32.withName("primitiveCount"),
-        I32.withName("previousCount"), I32.withName("sectionCount"),
-        PTR.withName("sources"), PTR.withName("primitives"), PTR.withName("previous"),
-        PTR.withName("sectionPrimitiveBases"),
-    ).withName("mcdr_oit_metadata_v1")
-
-    @JvmField
-    val OIT_DRAW: MemoryLayout = MemoryLayout.structLayout(
-        I32.withName("schemaVersion"), I32.withName("structSize"),
-        I32.withName("sourceIndex"), I32.withName("primitiveBase"),
-        I32.withName("primitiveCount"), I32.withName("flags"), I64.withName("producerScopeSerial"),
-        I32.withName("primitivesPerInstance"), I32.withName("instanceCount"),
-        I32.withName("firstInstance"), I32.withName("reserved"),
-    ).withName("mcdr_oit_draw_v1")
-
-    @JvmField
-    val OIT_TERRAIN_SECTION: MemoryLayout = MemoryLayout.structLayout(
-        I64.withName("surfaceId"), I64.withName("geometryGeneration"),
-        I64.withName("materialId"), I64.withName("materialGeneration"), I64.withName("textureGeneration"),
-        I32.withName("primitiveBase"), I32.withName("primitiveCount"),
-        I32.withName("sectionX"), I32.withName("sectionY"), I32.withName("sectionZ"), I32.withName("flags"),
-        I32.withName("vertexBase"), I32.withName("vertexCount"),
-    ).withName("mcdr_oit_terrain_section_v2")
-
-    @JvmField
-    val OIT_TERRAIN_METADATA: MemoryLayout = MemoryLayout.structLayout(
-        I32.withName("schemaVersion"), I32.withName("structSize"), OIT_SOURCE.withName("source"),
-        I32.withName("sectionCount"), I32.withName("primitiveCount"),
-        PTR.withName("sections"), PTR.withName("vertexBuffer"),
-        I64.withName("vertexOffset"), I64.withName("vertexBytes"),
-    ).withName("mcdr_oit_terrain_metadata_v2")
-
-    @JvmField
-    val OIT_TERRAIN_DRAW: MemoryLayout = MemoryLayout.structLayout(
-        I32.withName("schemaVersion"), I32.withName("structSize"), I64.withName("producerScopeSerial"),
-    ).withName("mcdr_oit_terrain_draw_v2")
-
-    @JvmField
-    val TERRAIN_TILE_RESOURCE_REF: MemoryLayout = MemoryLayout.structLayout(
-        PTR.withName("object"), I64.withName("offset"), I64.withName("bytes"),
-    ).withName("mcdr_terrain_tile_resource_ref")
-
-    @JvmField
-    val TERRAIN_TILE: MemoryLayout = MemoryLayout.structLayout(
-        I32.withName("originX"), I32.withName("originY"),
-        I32.withName("effectiveWidth"), I32.withName("effectiveHeight"),
-    ).withName("mcdr_terrain_tile")
-
-    @JvmField
-    val TERRAIN_TILE_STAGE_V2: MemoryLayout = MemoryLayout.structLayout(
-        I32.withName("schemaVersion"), I32.withName("structSize"),
-        I32.withName("shaderAbiVersion"), I32.withName("stage"),
-        I32.withName("quadsPerMeshlet"), I32.withName("addressingVersion"),
-        I64.withName("shaderContractHash"), I64.withName("programGeneration"),
-    ).withName("mcdr_terrain_tile_stage_v2")
-
-    @JvmField val TERRAIN_TILE_STAGE_SCHEMA: Long = TERRAIN_TILE_STAGE_V2.byteOffset(MemoryLayout.PathElement.groupElement("schemaVersion"))
-    @JvmField val TERRAIN_TILE_STAGE_SIZE: Long = TERRAIN_TILE_STAGE_V2.byteOffset(MemoryLayout.PathElement.groupElement("structSize"))
-    @JvmField val TERRAIN_TILE_STAGE_SHADER_ABI: Long = TERRAIN_TILE_STAGE_V2.byteOffset(MemoryLayout.PathElement.groupElement("shaderAbiVersion"))
-    @JvmField val TERRAIN_TILE_STAGE_KIND: Long = TERRAIN_TILE_STAGE_V2.byteOffset(MemoryLayout.PathElement.groupElement("stage"))
-    @JvmField val TERRAIN_TILE_STAGE_QUADS: Long = TERRAIN_TILE_STAGE_V2.byteOffset(MemoryLayout.PathElement.groupElement("quadsPerMeshlet"))
-    @JvmField val TERRAIN_TILE_STAGE_ADDRESSING: Long = TERRAIN_TILE_STAGE_V2.byteOffset(MemoryLayout.PathElement.groupElement("addressingVersion"))
-    @JvmField val TERRAIN_TILE_STAGE_HASH: Long = TERRAIN_TILE_STAGE_V2.byteOffset(MemoryLayout.PathElement.groupElement("shaderContractHash"))
-    @JvmField val TERRAIN_TILE_STAGE_GENERATION: Long = TERRAIN_TILE_STAGE_V2.byteOffset(MemoryLayout.PathElement.groupElement("programGeneration"))
-
-    @JvmField
-    val TERRAIN_TILE_STAGE_BINDING_V2: MemoryLayout = MemoryLayout.structLayout(
-        I32.withName("stage"), I32.withName("flags"), I32.withName("renderTargetCount"),
-        I32.withName("reserved"), PTR.withName("pipeline"),
-        TERRAIN_TILE_RESOURCE_REF.withName("depth"),
-        MemoryLayout.sequenceLayout(5, TERRAIN_TILE_RESOURCE_REF).withName("renderTargets"),
-    ).withName("mcdr_terrain_tile_stage_binding_v2")
-
-    @JvmField
-    val TERRAIN_TILE_BATCH_V2: MemoryLayout = MemoryLayout.structLayout(
-        I32.withName("schemaVersion"), I32.withName("structSize"), I32.withName("residentTileCount"),
-        I32.withName("laneIndex"), I32.withName("flags"), I32.withName("reserved0"),
-        I64.withName("frameSerial"), I64.withName("worldEpoch"), I64.withName("programGeneration"),
-        I64.withName("resourceVersion"), MemoryLayout.sequenceLayout(4, F32).withName("sourceViewport"),
-        MemoryLayout.sequenceLayout(16, TERRAIN_TILE).withName("tiles"), I32.withName("primitiveCount"),
-        I32.withName("refCapacity"), I32.withName("commandKind"), I32.withName("commandStride"),
-        TERRAIN_TILE_RESOURCE_REF.withName("binningConstants"), TERRAIN_TILE_RESOURCE_REF.withName("envelopes"),
-        TERRAIN_TILE_RESOURCE_REF.withName("masks"), TERRAIN_TILE_RESOURCE_REF.withName("prefixes"),
-        TERRAIN_TILE_RESOURCE_REF.withName("commands"), TERRAIN_TILE_RESOURCE_REF.withName("control"),
-        TERRAIN_TILE_RESOURCE_REF.withName("bounds"), TERRAIN_TILE_RESOURCE_REF.withName("culledBounds"),
-        TERRAIN_TILE_RESOURCE_REF.withName("depthTerrain"), TERRAIN_TILE_RESOURCE_REF.withName("depthCloud"),
-        MemoryLayout.sequenceLayout(4, TERRAIN_TILE_RESOURCE_REF).withName("coefficients"),
-        TERRAIN_TILE_RESOURCE_REF.withName("q"), TERRAIN_TILE_RESOURCE_REF.withName("scratchColor"),
-        TERRAIN_TILE_RESOURCE_REF.withName("scratchDepth"), PTR.withName("binningWorkGraph"),
-        PTR.withName("binningInitializePipeline"), PTR.withName("binningPrefixPipeline"),
-        PTR.withName("binningScatterPipeline"),
-        MemoryLayout.sequenceLayout(3, TERRAIN_TILE_STAGE_BINDING_V2).withName("stages"),
-    ).withName("mcdr_terrain_tile_batch_v2")
-
-    @JvmField
-    val TERRAIN_TILE_BATCH_V3: MemoryLayout = MemoryLayout.structLayout(
-        I32.withName("schemaVersion"), I32.withName("structSize"),
-        I32.withName("packetOrdinal"), I32.withName("packetCount"),
-        TERRAIN_TILE_BATCH_V2.withName("payload"),
-    ).withName("mcdr_terrain_tile_batch_v3")
-
-    @JvmField
-    val OIT_RESOLVE: MemoryLayout = MemoryLayout.structLayout(
-        I32.withName("schemaVersion"), I32.withName("structSize"), FRAME_IDENTITY.withName("identity"),
-        PTR.withName("frame"), PREPARED_BINDING.withName("currentTransparency"),
-        PREPARED_BINDING.withName("unrecordedCoverage"), PREPARED_BINDING.withName("correctedTransparency"),
-        PREPARED_BINDING.withName("statusOutput"),
-        I32.withName("flags"), I32.withName("reserved"),
-    ).withName("mcdr_oit_resolve_v3")
-
-    @JvmField
-    val OIT_RESOLVE_V4: MemoryLayout = MemoryLayout.structLayout(
-        OIT_RESOLVE.withName("base"), PTR.withName("terrainBatches"), I32.withName("terrainBatchCount"),
-        I32.withName("reservedV4"),
-    ).withName("mcdr_oit_resolve_v4")
 
     @JvmField
     val WORLD_OUTPUT_INPUT: MemoryLayout = MemoryLayout.structLayout(
@@ -617,25 +453,6 @@ object MCDRLayout {
         arrayOf<Any>("mcdr_frame_settings", FRAME_SETTINGS, 56L),
         arrayOf<Any>("mcdr_vanilla_frame_input", VANILLA_FRAME_INPUT, 696L),
         arrayOf<Any>("mcdr_prepared_binding", PREPARED_BINDING, 16L),
-        arrayOf<Any>("mcdr_oit_capture_pipeline_v1", OIT_CAPTURE_PIPELINE, 32L),
-        arrayOf<Any>("mcdr_oit_begin_v1", OIT_BEGIN, 168L),
-        arrayOf<Any>("mcdr_oit_begin_v2", OIT_BEGIN_V2, 272L),
-        arrayOf<Any>("mcdr_oit_terrain_section_v2", OIT_TERRAIN_SECTION, 72L),
-        arrayOf<Any>("mcdr_oit_terrain_metadata_v2", OIT_TERRAIN_METADATA, 80L),
-        arrayOf<Any>("mcdr_oit_terrain_draw_v2", OIT_TERRAIN_DRAW, 16L),
-        arrayOf<Any>("mcdr_terrain_tile_resource_ref", TERRAIN_TILE_RESOURCE_REF, 24L),
-        arrayOf<Any>("mcdr_terrain_tile", TERRAIN_TILE, 16L),
-        arrayOf<Any>("mcdr_terrain_tile_stage_v2", TERRAIN_TILE_STAGE_V2, 40L),
-        arrayOf<Any>("mcdr_terrain_tile_stage_binding_v2", TERRAIN_TILE_STAGE_BINDING_V2, 168L),
-        arrayOf<Any>("mcdr_terrain_tile_batch_v2", TERRAIN_TILE_BATCH_V2, 1288L),
-        arrayOf<Any>("mcdr_terrain_tile_batch_v3", TERRAIN_TILE_BATCH_V3, 1304L),
-        arrayOf<Any>("mcdr_oit_source_v1", OIT_SOURCE, 32L),
-        arrayOf<Any>("mcdr_oit_primitive_v1", OIT_PRIMITIVE, 56L),
-        arrayOf<Any>("mcdr_oit_previous_triangle_v1", OIT_PREVIOUS_TRIANGLE, 80L),
-        arrayOf<Any>("mcdr_oit_metadata_v1", OIT_METADATA, 56L),
-        arrayOf<Any>("mcdr_oit_draw_v1", OIT_DRAW, 48L),
-        arrayOf<Any>("mcdr_oit_resolve_v3", OIT_RESOLVE, 120L),
-        arrayOf<Any>("mcdr_oit_resolve_v4", OIT_RESOLVE_V4, 136L),
         arrayOf<Any>("mcdr_prepared_frame", PREPARED_FRAME, 184L),
         arrayOf<Any>("mcdr_reconstruction_request", RECONSTRUCTION_REQUEST, 64L),
         arrayOf<Any>("mcdr_world_output_input", WORLD_OUTPUT_INPUT, 360L),
@@ -684,20 +501,6 @@ object MCDRLayout {
         STRUCTS["mcdr_frame_settings"] = FRAME_SETTINGS
         STRUCTS["mcdr_vanilla_frame_input"] = VANILLA_FRAME_INPUT
         STRUCTS["mcdr_prepared_binding"] = PREPARED_BINDING
-        STRUCTS["mcdr_oit_capture_pipeline_v1"] = OIT_CAPTURE_PIPELINE
-        STRUCTS["mcdr_oit_begin_v1"] = OIT_BEGIN
-        STRUCTS["mcdr_oit_begin_v2"] = OIT_BEGIN_V2
-        STRUCTS["mcdr_oit_terrain_section_v2"] = OIT_TERRAIN_SECTION
-        STRUCTS["mcdr_oit_terrain_metadata_v2"] = OIT_TERRAIN_METADATA
-        STRUCTS["mcdr_oit_terrain_draw_v2"] = OIT_TERRAIN_DRAW
-        STRUCTS["mcdr_terrain_tile_stage_v2"] = TERRAIN_TILE_STAGE_V2
-        STRUCTS["mcdr_oit_source_v1"] = OIT_SOURCE
-        STRUCTS["mcdr_oit_primitive_v1"] = OIT_PRIMITIVE
-        STRUCTS["mcdr_oit_previous_triangle_v1"] = OIT_PREVIOUS_TRIANGLE
-        STRUCTS["mcdr_oit_metadata_v1"] = OIT_METADATA
-        STRUCTS["mcdr_oit_draw_v1"] = OIT_DRAW
-        STRUCTS["mcdr_oit_resolve_v3"] = OIT_RESOLVE
-        STRUCTS["mcdr_oit_resolve_v4"] = OIT_RESOLVE_V4
         STRUCTS["mcdr_prepared_frame"] = PREPARED_FRAME
         STRUCTS["mcdr_reconstruction_request"] = RECONSTRUCTION_REQUEST
         STRUCTS["mcdr_world_output_input"] = WORLD_OUTPUT_INPUT

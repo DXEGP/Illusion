@@ -1,66 +1,104 @@
 package io.github.dxegp.mixin.terrain
 
-import com.llamalad7.mixinextras.injector.ModifyExpressionValue
+import com.llamalad7.mixinextras.injector.wrapmethod.WrapMethod
+import com.llamalad7.mixinextras.injector.wrapoperation.Operation
+import com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation
 import com.llamalad7.mixinextras.sugar.Local
-import io.github.dxegp.render.terrain.mesh.D3D12MeshDrawCapture
+import com.mojang.renderpearl.api.buffers.GpuBufferSlice
+import io.github.dxegp.config.D3D12Settings
 import io.github.dxegp.d3d12.device.isD3D12BackendActive
+import io.github.dxegp.render.terrain.mesh.D3D12MeshDrawCapture
 import io.github.dxegp.render.terrain.mesh.D3D12SectionGeometryOwner
-import io.github.dxegp.render.terrain.mesh.D3D12TerrainWorkGraph
 import io.github.dxegp.render.terrain.mesh.TerrainGeometryExtractionSource
 import net.minecraft.client.renderer.DynamicGpuData
 import net.minecraft.client.renderer.LevelRenderer
 import net.minecraft.client.renderer.chunk.ChunkSectionLayer
+import net.minecraft.client.renderer.chunk.ChunkSectionsToRender
 import net.minecraft.client.renderer.chunk.SectionMesh
 import net.minecraft.client.renderer.chunk.SectionRenderDispatcher
-import org.spongepowered.asm.mixin.Shadow
+import net.minecraft.client.renderer.state.level.LevelRenderState
+import net.minecraft.core.BlockPos
+import org.joml.Matrix4fc
+import org.spongepowered.asm.mixin.Final
 import org.spongepowered.asm.mixin.Mixin
+import org.spongepowered.asm.mixin.Shadow
+import org.spongepowered.asm.mixin.Unique
 import org.spongepowered.asm.mixin.injection.At
 import org.spongepowered.asm.mixin.injection.Inject
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo
-import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable
 
 @Mixin(LevelRenderer::class)
 abstract class LevelRendererMeshCaptureMixin {
-    @Shadow private var sectionRenderDispatcher: SectionRenderDispatcher? = null
-    @ModifyExpressionValue(method = ["render"],
-        at = [At(value = "FIELD", target = "Lnet/minecraft/client/renderer/LevelRenderer;multiDrawIndirectAvailable:Z")],
-        require = 1)
-    private fun D3D12RequireIndirectTerrain(available: Boolean): Boolean =
-        D3D12TerrainWorkGraph.requireIndirectAvailable(available)
+    @Shadow @Final private lateinit var levelRenderState: LevelRenderState
+    @Unique private var d3d12Extraction: D3D12MeshDrawCapture.Extraction? = null
+    @Unique private var d3d12PreviousBatches: Map<ChunkSectionLayer, List<D3D12MeshDrawCapture.Batch>> = emptyMap()
 
-    @ModifyExpressionValue(method = ["render"],
-        at = [At(value = "FIELD",
-            target = "Lnet/minecraft/client/renderer/state/level/LevelRenderState;shouldUseMultiDrawIndirectForTerrain:Z")],
-        require = 1)
-    private fun D3D12SelectIndirectTerrain(requested: Boolean): Boolean =
-        D3D12TerrainWorkGraph.useIndirectDraw(requested)
+    @WrapMethod(method = ["prepareChunkRenders", "prepareChunkRendersIndirect"])
+    private fun D3D12ExtractTerrain(modelView: Matrix4fc, respectTranslucentOrder: Boolean,
+        original: Operation<ChunkSectionsToRender>): ChunkSectionsToRender {
+        if (!isD3D12BackendActive()) return original.call(modelView, respectTranslucentOrder)
 
-    @Inject(method = ["extractSectionDrawGroups"], at = [At("HEAD")])
-    private fun D3D12BeginMeshCapture(callback: CallbackInfoReturnable<Int>) {
-        if (isD3D12BackendActive()) D3D12MeshDrawCapture.beginFrame()
+        D3D12MeshDrawCapture.beginExtraction()
+        val extraction = D3D12MeshDrawCapture.Extraction(d3d12PreviousBatches)
+        d3d12Extraction = extraction
+        try {
+            val result = original.call(modelView, respectTranslucentOrder)
+            d3d12PreviousBatches = extraction.batches()
+            (result as D3D12MeshDrawCapture.FrameTerrain).terrainBatches = d3d12PreviousBatches
+            return result
+        } catch (failure: Throwable) {
+            d3d12PreviousBatches = emptyMap()
+            D3D12MeshDrawCapture.clearExtractionReads()
+            throw failure
+        } finally {
+            D3D12MeshDrawCapture.finishExtraction()
+            d3d12Extraction = null
+        }
     }
 
-    @ModifyExpressionValue(method = ["extractSectionDrawGroups"],
-        at = [At(value = "NEW", target = "net/minecraft/client/renderer/DynamicGpuData\$IndexedDraw")],
-        require = 1)
-    private fun D3D12CaptureDraw(command: DynamicGpuData.IndexedDraw,
-                                @Local mesh: SectionMesh,
-                                @Local layer: ChunkSectionLayer,
-                                @Local slice: SectionRenderDispatcher.RenderSectionBufferSlice,
-                                @Local draw: SectionMesh.SectionDraw,
-                                @Local(argsOnly = true) sections: List<DynamicGpuData.ChunkSectionInfo>): DynamicGpuData.IndexedDraw {
-        if (!isD3D12BackendActive()) return command
+    @WrapOperation(method = ["extractSectionDrawGroups"], at = [At(value = "INVOKE",
+        target = "Lnet/minecraft/client/renderer/chunk/SectionRenderDispatcher;getRenderSectionSlice(Lnet/minecraft/client/renderer/chunk/SectionMesh;Lnet/minecraft/client/renderer/chunk/ChunkSectionLayer;)Lnet/minecraft/client/renderer/chunk/SectionRenderDispatcher\$RenderSectionBufferSlice;")])
+    private fun D3D12SelectTerrain(dispatcher: SectionRenderDispatcher, mesh: SectionMesh, layer: ChunkSectionLayer,
+        original: Operation<SectionRenderDispatcher.RenderSectionBufferSlice?>,
+        @Local draw: SectionMesh.SectionDraw?,
+        @Local section: SectionRenderDispatcher.RenderSection,
+        @Local renderOrigin: BlockPos,
+        @Local(index = 6) fadeDuration: Long,
+        @Local(index = 8) now: Long,
+        @Local(argsOnly = true) respectTranslucentOrder: Boolean): SectionRenderDispatcher.RenderSectionBufferSlice? {
+        val extraction = d3d12Extraction
+        if (extraction == null) return original.call(dispatcher, mesh, layer)
+        if (draw == null) return null
+        val allocations = checkNotNull((dispatcher as TerrainGeometryExtractionSource).terrainGeometryDispatcher)
+        val meshStage = !levelRenderState.renderWireframeTerrain && !(layer.translucent() && respectTranslucentOrder)
+        val geometry = if (D3D12Settings.meshTerrain && meshStage)
+            (mesh as? D3D12SectionGeometryOwner)?.d3d12Geometry?.snapshot(layer) else null
+        if (geometry != null && geometry.indexCount == draw.indexCount()) {
+            val vertex = allocations.compactAllocation(mesh, layer, draw)
+            if (vertex != null) {
+                extraction.add(layer, renderOrigin.x, renderOrigin.y, renderOrigin.z,
+                    section.getVisibility(now, fadeDuration), geometry, vertex)
+                return null
+            }
+        }
+
+        val slice = original.call(dispatcher, mesh, layer) ?: return null
+        if (draw.hasCustomIndexBuffer() && slice.indexBuffer() == null) return slice
         val customIndexBytes = if (draw.hasCustomIndexBuffer())
             Math.multiplyExact(draw.indexCount().toLong(), draw.indexType().bytes.toLong()) else 0L
-        val reads = (sectionRenderDispatcher as TerrainGeometryExtractionSource)
-            .captureTerrainGeometryReads(mesh, layer, slice, customIndexBytes)
-        D3D12MeshDrawCapture.captureDraw(command,
-            (mesh as? D3D12SectionGeometryOwner)?.d3d12Geometry?.snapshot(layer.name), sections, reads)
-        return command
+        allocations.captureReads(mesh, layer, slice, customIndexBytes)?.let(D3D12MeshDrawCapture::retainExtractionReads)
+        return slice
     }
+
+    @WrapOperation(method = ["prepareChunkRendersIndirect"], at = [At(value = "INVOKE",
+        target = "Lnet/minecraft/client/renderer/DynamicGpuData;writeChunkSectionCommands(Ljava/util/List;)[Lcom/mojang/renderpearl/api/buffers/GpuBufferSlice;")])
+    private fun D3D12WriteRemainingCommands(data: DynamicGpuData, groups: List<List<DynamicGpuData.IndexedDraw>>,
+        original: Operation<Array<GpuBufferSlice>>): Array<GpuBufferSlice> =
+        if (d3d12Extraction != null && groups.isEmpty()) emptyArray() else original.call(data, groups)
 
     @Inject(method = ["resetLevelRenderData"], at = [At("HEAD")])
     private fun D3D12ClearMeshCapture(callback: CallbackInfo) {
-        if (isD3D12BackendActive()) D3D12MeshDrawCapture.beginFrame()
+        d3d12PreviousBatches = emptyMap()
+        if (isD3D12BackendActive()) D3D12MeshDrawCapture.clearExtractionReads()
     }
 }

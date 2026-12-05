@@ -11,18 +11,26 @@ import java.util.TreeMap
  * D3D12 缓冲。heap 类型由 native 按 usage 选（MAP_WRITE→UPLOAD，MAP_READ→READBACK，其余 DEFAULT），
  * [map] 返回持久映射内存上的 direct ByteBuffer。
  */
-class D3D12GpuBuffer(private val usageFlags: Int, private val bufferSize: Long, private val label: String = "") :
-    BaseGpuBuffer(usageFlags, bufferSize) {
-    private val handle: Long
+class D3D12GpuBuffer private constructor(private val usageFlags: Int, private val bufferSize: Long,
+    private val label: String, private val handle: Long) : BaseGpuBuffer(usageFlags, bufferSize) {
+    constructor(usageFlags: Int, bufferSize: Long, label: String = "") :
+        this(usageFlags, bufferSize, label, MCDR_ABI.ID3D12CreateBuffer(usageFlags, bufferSize))
     @Volatile
     private var closed = false
     private var uploadRoot: D3D12UploadAllocation? = null
     private val uploadAllocations = TreeMap<Long, D3D12UploadAllocation>()
+    private var mappedUpload: ByteBuffer? = null
     private var uploadReadPins = 0
     private var destroyed = false
+    private val gpuWriteRevision = java.util.concurrent.atomic.AtomicLong()
+
+    internal val recordedWriteRevision: Long get() = gpuWriteRevision.get()
+
+    internal fun recordWrite() {
+        if (usageFlags and GpuBuffer.USAGE_UNIFORM != 0) gpuWriteRevision.incrementAndGet()
+    }
 
     init {
-        this.handle = MCDR_ABI.ID3D12CreateBuffer(usageFlags, bufferSize)
         if (this.handle == 0L) {
             throw IllegalStateException("dx12CreateBuffer returned a null handle")
         }
@@ -45,10 +53,18 @@ class D3D12GpuBuffer(private val usageFlags: Int, private val bufferSize: Long, 
     @Synchronized
     override fun map(offset: Long, length: Long, read: Boolean, write: Boolean): GpuBufferSlice.MappedView {
         check(!closed) { "Cannot map a closed buffer" }
+        require(!write || usageFlags and GpuBuffer.USAGE_MAP_WRITE != 0)
+        require(!read || usageFlags and GpuBuffer.USAGE_MAP_READ != 0)
         require(offset >= 0L && length >= 0L && offset <= bufferSize && length <= bufferSize - offset)
         require(length <= Int.MAX_VALUE) { "Mapping buffer slice larger than 2GB is not supported" }
-        val data: ByteBuffer = MCDR_ABI.D3D12MapBuffer(this.handle, offset, length, read, write)
-            ?: throw IllegalStateException(mapFailureMessage(offset, length, read, write))
+        val persistent = write && !read && usageFlags and GpuBuffer.USAGE_MAP_WRITE != 0 &&
+            usageFlags and GpuBuffer.USAGE_MAP_READ == 0 && bufferSize <= Int.MAX_VALUE
+        val data = if (persistent) {
+            val page = mappedUpload ?: MCDR_ABI.D3D12MapBuffer(handle, 0L, bufferSize, false, true)
+                ?.also { mappedUpload = it }
+            page?.slice(offset.toInt(), length.toInt())
+        } else MCDR_ABI.D3D12MapBuffer(handle, offset, length, read, write)
+        if (data == null) throw IllegalStateException(mapFailureMessage(offset, length, read, write))
         data.order(ByteOrder.LITTLE_ENDIAN)
         val writes = if (write && usageFlags and GpuBuffer.USAGE_MAP_WRITE != 0) {
             val root = checkNotNull(uploadRoot)
@@ -68,7 +84,7 @@ class D3D12GpuBuffer(private val usageFlags: Int, private val bufferSize: Long, 
             synchronized(this) {
                 if (!mappingClosed) {
                     mappingClosed = true
-                    MCDR_ABI.D3D12UnmapBuffer(this.handle)
+                    if (!persistent && mappedUpload == null) MCDR_ABI.D3D12UnmapBuffer(handle)
                     for (allocation in writes) allocation.completeWrite(offset, length)
                     if (writes.isNotEmpty()) {
                         var entry = uploadAllocations.floorEntry(offset) ?: uploadAllocations.ceilingEntry(offset)
@@ -84,6 +100,16 @@ class D3D12GpuBuffer(private val usageFlags: Int, private val bufferSize: Long, 
                 }
             }
         }
+    }
+
+    @Synchronized
+    internal fun writeUnpublishedVertices(offset: Long, vertices: ByteBuffer) {
+        check(!closed)
+        require(offset >= 0L && vertices.remaining() <= bufferSize - offset)
+        val page = mappedUpload ?: checkNotNull(MCDR_ABI.D3D12MapBuffer(handle, 0L, bufferSize, false, true)) {
+            mapFailureMessage(offset, vertices.remaining().toLong(), false, true)
+        }.also { mappedUpload = it }
+        page.put(Math.toIntExact(offset), vertices, vertices.position(), vertices.remaining())
     }
 
     @Synchronized
@@ -133,6 +159,10 @@ class D3D12GpuBuffer(private val usageFlags: Int, private val bufferSize: Long, 
     }
 
     companion object {
+        internal fun createCpuInitializedVertexPage(capacity: Long, label: String) = D3D12GpuBuffer(
+            GpuBuffer.USAGE_VERTEX or GpuBuffer.USAGE_COPY_SRC or GpuBuffer.USAGE_COPY_DST, capacity, label,
+            MCDR_ABI.D3D12CreateCpuInitializedVertexPage(capacity))
+
         internal const val USAGE_STORAGE = 1024
 
         /**
@@ -205,6 +235,7 @@ class D3D12GpuBuffer(private val usageFlags: Int, private val bufferSize: Long, 
             return
         }
         this.closed = true
+        mappedUpload = null
         uploadRoot?.close()
         for (allocation in uploadAllocations.values) allocation.close()
         if (uploadReadPins == 0) {

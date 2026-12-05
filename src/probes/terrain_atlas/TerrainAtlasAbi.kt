@@ -11,6 +11,8 @@ object MCDR_ABI {
     var failCopyAt = 0
     private var nextHandle = 0L
 
+    fun D3D12CreateCpuInitializedVertexPage(size: Long): Long = ID3D12CreateBuffer(32 or 8 or 16, size)
+
     fun ID3D12CreateBuffer(usage: Int, size: Long): Long {
         val handle = ++nextHandle
         buffers[handle] = BufferState(usage, ByteBuffer.allocate(Math.toIntExact(size)))

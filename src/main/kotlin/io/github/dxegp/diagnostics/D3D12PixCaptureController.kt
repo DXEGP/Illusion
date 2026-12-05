@@ -1,7 +1,6 @@
 package io.github.dxegp.diagnostics
 
 import com.mojang.blaze3d.platform.InputConstants
-import io.github.dxegp.Illusion.Companion.MODID
 import io.github.dxegp.config.IllusionConfig
 import io.github.dxegp.d3d12.ffi.MCDR_ABI
 import io.github.dxegp.config.D3D12Settings
@@ -10,7 +9,6 @@ import net.minecraft.client.KeyMapping
 import net.minecraft.client.Minecraft
 import net.minecraft.network.chat.Component
 import net.minecraft.network.chat.MutableComponent
-import net.minecraft.resources.Identifier
 import net.neoforged.bus.api.IEventBus
 import net.neoforged.fml.loading.FMLPaths
 import net.neoforged.neoforge.client.event.ClientTickEvent
@@ -31,14 +29,12 @@ internal object D3D12PixCaptureController {
     /** Translation key of the key binding; the label of its category lives under `key.category`. */
     const val KEY_NAME: String = "key.dxr_mc.pix_capture"
 
-    private val CATEGORY = KeyMapping.Category(Identifier.fromNamespaceAndPath(MODID, "debug"))
-
     /** `Ctrl`-free single key on purpose: captures are started while flying around, not in a menu. */
     private val KEY = KeyMapping(
         KEY_NAME,
         InputConstants.Type.KEYBOARD,
         InputConstants.KEY_F9,
-        CATEGORY,
+        D3D12_DEBUG_KEY_CATEGORY,
     )
 
     /** Highest index tried for `run/pix/dxrmc-capture-N.wpix` before giving up. */
@@ -72,7 +68,7 @@ internal object D3D12PixCaptureController {
     /** 注册按键绑定与每 tick 处理器：必须在模组加载期注册，否则「控制」界面里没有这一项。 */
     fun register(modEventBus: IEventBus) {
         modEventBus.addListener<RegisterKeyMappingsEvent> { event ->
-            event.registerCategory(CATEGORY)
+            event.registerCategory(D3D12_DEBUG_KEY_CATEGORY)
             event.register(KEY)
         }
         NeoForge.EVENT_BUS.addListener<ClientTickEvent.Post> { tick() }

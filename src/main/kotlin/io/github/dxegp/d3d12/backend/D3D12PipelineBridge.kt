@@ -96,7 +96,7 @@ object D3D12PipelineBridge {
 
     fun discard(source: ShaderSource) {
         synchronized(registrationLock) {
-            reloadSources[source]?.phase = RegistrationPhase.DISCARDED
+            reloadSources.getOrPut(source) { ReloadRegistration() }.phase = RegistrationPhase.DISCARDED
             entries.entries.removeIf { it.value.source === source }
         }
     }

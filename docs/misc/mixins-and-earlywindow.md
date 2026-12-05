@@ -102,7 +102,7 @@ file="META-INF/accesstransformer.cfg"
 | 帧内顺序与数据采集 | 6 | 超分 / 时域数据 / 地形上传在全帧的哪个时刻取 |
 | 视频设置与选项 | 10 | 追加后端枚举、追加设置项、持久化 |
 | 调试界面 | 4 | F3 的三个数据行，外加一个已停用的准星 mixin |
-| 限帧兼容 | 2 | 「永不」这个限帧档从哪来 |
+| 限帧兼容 | 3 | 「永不」的选项、存档和限帧逻辑 |
 | 阶段计时 | 10 | 每帧各段耗时 |
 
 ### 3.2 窗口创建与生命周期（1）
@@ -174,7 +174,7 @@ file="META-INF/accesstransformer.cfg"
 | --- | --- | --- | --- |
 | `options\PreferredGraphicsApiMixin` | `PreferredGraphicsApi`（`<clinit>` / `values` / `getBackendsToTry`） | `@Inject` TAIL + `@ModifyReturnValue` ×2 | 往原版枚举里追加 `D3D12` 常量、把 `CODEC` 重建为 `StringRepresentable.fromEnum(values)`、让后端尝试列表只含我们的条目 |
 | `options\PreferredGraphicsApiAccessor` | `PreferredGraphicsApi#<init>` | `@Invoker("<init>")`，方法体抛 `AssertionError` | 造枚举常量；AT 救不了枚举构造器，只能这样 |
-| `options\OptionsMixin` | `Options#<init>` | `@ModifyArg`（`OptionInstance` 七参构造 index=1）+ `@Inject` at INVOKE `Object.<init>` shift=AFTER + `@Inject` RETURN | 给图形后端选项换 tooltip；安装「永不」限帧档；最后再补一次 NEVER 的专用 tooltip |
+| `options\OptionsMixin` | `Options#<init>` | `@ModifyArg`（`OptionInstance` 七参构造 index=1） | 给图形后端选项换 tooltip |
 | `options\OptionsRenderOptionsMixin.kt` | `Options#load` / `#save`；`#isRestartRequiredToApplyVideoSettings` | `@WrapOperation` 收集原版读取的 `dxrMc` 行；`@Inject` TAIL ×2；`@Inject` RETURN cancellable | 单个 Kotlin mixin：loadSavedSettings 一次加载 AA 和其余渲染选项；save 读取各业务的可保存配置；HDR 待重启时返回 true |
 | `options\OptionsGraphicsPresetMixin` | `Options#applyGraphicsPreset` | `@Inject` INVOKE `GraphicsPreset#apply` shift=AFTER | 画质预设联动抗锯齿（fast=off、fancy=SMAA、fabulous=TAA、custom 不动） |
 | `options\OptionsScreenVideoMixin` | `OptionsScreen#openScreenButton` | `@Inject` HEAD, cancellable | 标题等于 `VIDEO` 且 HDR 可用时，换成自绘的视频设置界面 |
@@ -199,17 +199,15 @@ file="META-INF/accesstransformer.cfg"
 | `render\DebugEntryFpsMixin` | `DebugEntryFps#display` | `@WrapOperation`（INVOKE `addPriorityLine(String)`） | 帧率行改成 rendered / output 两个数值 |
 | `render\DebugCrosshairRendererMixin` | `DebugCrosshairRenderer` | 无（空 mixin） | 3D 准星接管已停用；保留空 mixin 是为了把「为什么停用、恢复条件」留在原位置（删掉不改变行为） |
 
-### 3.9 限帧兼容（2）
+### 3.9 限帧兼容（3）
 
 | Mixin | 目标（类#方法） | 注入点 | 目的 |
 | --- | --- | --- | --- |
-| `client\InactivityFpsLimitMixin` | `InactivityFpsLimit` 的 `CODEC` 与 `$VALUES` | `@Mutable @Final @Shadow` | 允许 `FpsLimitCompat` 往枚举里插一个 `NEVER` |
-| `client\FpsLimitTrackerMixin` | `FramerateLimitTracker#getFramerateLimit` | `@Inject` HEAD, cancellable | 失焦限帧档为 `NEVER` 时返回 `options.framerateLimit()`，即取消失焦降帧 |
+| `options\InactivityFpsOptionsMixin` | `Options#processDumpedOptions` / `#load` | `@ModifyExpressionValue` 选项字段、`@Inject` RETURN | 沿用 `options.txt` 的 `inactivityFpsLimit` 键，加载后同步原版选项 |
+| `options\VideoSettingsInactivityFpsMixin` | `VideoSettingsScreen#displayOptions` | `@WrapOperation` | 在原位置显示含「永不」的循环按钮 |
+| `client\FpsLimitTrackerMixin` | `FramerateLimitTracker#getFramerateLimit` / `#getThrottleReason` | `@Inject` HEAD | 「永不」返回无限帧率，降帧原因为 `NONE` |
 
-`FpsLimitCompat` 在 `io.github.dxegp.client.compat`（`compat` 包唯一文件），用 `privateLookupIn` 取 4 参构造器
-`(String,int,String,String)` 造 `("NEVER", ordinal, "never", "options.inactivityFpsLimit.never")`：描述符必须写满四个参数，
-javac 给枚举隐式加了 `name` / `ordinal`，少写就 `NoSuchMethodException`；写字段用普通反射而非 `VarHandle` ——
-`@Mutable` 已去掉 final，`VarHandle.set` 反而抛 `UnsupportedOperationException`。
+`FpsLimitCompat` 的 `OptionInstance` 支持 `minimized`、`afk` 和已有存档的 `never`，复用原版前两档的名称与提示。D3D12 下选「永不」会在所有界面和窗口状态下跳过游戏帧率上限，包括手动设置的上限。其它后端使用原版控件，存档里的 `never` 在该后端按 `afk` 生效，改选后按新值保存。
 
 ### 3.10 阶段计时（10）
 
@@ -429,7 +427,7 @@ mixin 侧：Java 路径相对 `src/main/java/io/github/dxegp/`，Kotlin 路径�
 | `mixin/options/OptionsMixin.java`、`mixin/options/OptionsRenderOptionsMixin.kt`、`mixin/options/OptionsGraphicsPresetMixin.java` | Options 构造/提示、统一加载保存和画质预设接线 |
 | `mixin/options/PreferredGraphicsApiMixin.java`、`mixin/options/PreferredGraphicsApiAccessor.java` | 往原版枚举里追加 D3D12 |
 | `mixin/options/OptionsScreenVideoMixin.java`、`mixin/options/VideoSettingsScreenOptionsAccessor.java` | 自绘视频设置界面 |
-| `mixin/client/InactivityFpsLimitMixin.java`、`mixin/client/FpsLimitTrackerMixin.java`、`mixin/backend/DebugCrosshairRendererMixin.java` | 「永不」限帧档；已停用的准星空壳 |
+| `mixin/options/InactivityFpsOptionsMixin.kt`、`mixin/options/VideoSettingsInactivityFpsMixin.kt`、`mixin/client/FpsLimitTrackerMixin.kt` | 「永不」的存档、视频设置控件和限帧逻辑 |
 
 早期窗口与兼容层：
 
@@ -438,7 +436,7 @@ mixin 侧：Java 路径相对 `src/main/java/io/github/dxegp/`，Kotlin 路径�
 | `Illusion/src/main/java/io/github/dxegp/bootstrap/earlywindow/service/DxrmcEarlyWindowProvider.java` | 独立 jar 里的 provider：SDL 窗口 + AWT 加载屏 + 交接 |
 | `Illusion/src/main/kotlin/io/github/dxegp/bootstrap/earlywindow/service/EarlyWindowLease.kt` | 一次性窗口租约、未领用窗口的幂等销毁 |
 | `Illusion/src/main/kotlin/io/github/dxegp/bootstrap/earlywindow/service/DxrmcGraphicsBootstrapper.kt` | 首次启动 provider 选择与旧服务冲突检查 |
-| `Illusion/src/main/java/io/github/dxegp/client/compat/FpsLimitCompat.java` | 反射安装 `InactivityFpsLimit.NEVER`（`compat` 包唯一文件） |
+| `Illusion/src/main/kotlin/io/github/dxegp/client/compat/FpsLimitCompat.kt` | D3D12 闲置限帧选项和兼容取值 |
 | `Illusion\src\main\resources\dxr_mc.mixins.json`、`...\META-INF\accesstransformer.cfg` | 44 条注册；两条 AT |
 | `Illusion\src\main\resources\META-INF\services\net.neoforged.neoforgespi.earlywindow.ImmediateWindowProvider`、`...\neoforge.mods.toml` | provider 的 service 声明；`[[mixins]]` 与 `[[accessTransformers]]` 登记 |
 | `Illusion\build.gradle.kts` | `earlyWindowJar` 任务、主 jar 的排除与嵌入、`jarALL` |

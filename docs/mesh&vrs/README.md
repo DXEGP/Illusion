@@ -18,7 +18,7 @@
 | 机制 | 需要什么 | 由谁判定 | 缺失时 |
 | --- | --- | --- | --- |
 | 地形 Work Graph | mesh 查询通过、Work Graph Tier ≥ 1.0、SM ≥ 6.9 | `D3D12TerrainWorkGraph.requireSupport()` | `[mesh] terrain=true` 时在设备创建阶段拒绝启动并报告缺项；关闭隔离开关时不检查 |
-| GPU 地形剔除 | `[mesh] terrainCull` + 可解析的相机与矩阵 uniform | `D3D12TerrainWorkGraph.source()`、五节点工作图 | 所需图或输入不可用时明确报错，不自动切换管线 |
+| GPU 地形剔除 | `[mesh] terrainCull` + 可解析的相机与矩阵 uniform | `D3D12TerrainWorkGraph.source()`、两节点工作图 | 所需图或输入不可用时明确报错，不自动切换管线 |
 | 逐图元距离档位 | 视频设置 VRS = AUTO 且 native 预检通过 | `D3D12VariableShadingRate.push()` | 恒 1X1 |
 | 屏幕空间着色率图（Tier 2） | 设备支持 SRI + `[vrs] sri` + 主深度可读 | `D3D12ShadingRateImage.prepareFrame()` | 退回逐图元距离档位 |
 | 渲染比例 | D3D12 后端正在驱动渲染 | `D3D12RenderScale.isAvailable()` | 比例只记录不生效，warn 一次 |
@@ -33,9 +33,19 @@
 
 ## 2. 网格着色器管线
 
-### 2.1 数据从哪来：段上传时采集
+### 2.1 区块编译与分页上传
 
-- `CompiledSectionGeometryMixin` 在非空 `CompiledSectionMesh` 构造末尾检查实际 RenderPearl 后端。D3D12 按编译结果逐层生成 meshlet 描述符，保存 generation、索引数和字节数。每个 mesh 独立持有结果；上传重试和透明索引重排均复用已有描述符。
+26.3 的 D3D12 区块编译按实际 builder 写入范围区分块模型、流体及 NeoForge 追加几何。`LayerUpload.sources` 按源顶点序号查询；相邻且同来源的范围合并。索引重排后先解析源顶点，再查来源。
+
+普通与强制不透明的模型输出都在实际目标层登记源 quad。`modelSurface(quad)` 返回该面的声明朝向和材质，包括图集与 sprite 资源键、染色索引、发光、AO 和着色朝向覆盖。没有对应模型面的序号返回 `null`。模型出面时只登记来源和材质。模组完成追加和修改后，区块编译线程按层从最终 `MeshData` 一次编码 20 B 顶点。
+
+D3D12 后台编译的普通不透明层与裁切层把原始 28 B 顶点直接写到 4 MiB 的 CPU 可见 CUSTOM 页，只把 20 B 顶点复制到 mesh/WG 设备页。原版切片保留 `VERTEX | COPY_SRC | COPY_DST`，上传完成后可在持有 dispatcher 锁的线程同步取得。页一旦通过原版接口交给调用方，该页的几何改走 indexed，以便后续绘制读到模组写入；后台也停止向该页写入新几何。透明层、自定义索引和同步构建继续使用常规设备页。
+
+每层每次处理上传最多从稀疏的压缩页迁移一个范围，限 1 MiB，目标取已有页中的空闲范围。复制命令持有两端的租约，先前已提取的帧保有旧范围。允许无序绘制的 mesh/WG 层在 dispatcher 的 `copyLock` 内读取当前页映射，直接按页分批。有序透明、线框及缺少压缩范围的层继续使用 indexed 绘制。
+
+相邻帧仍可见的分配沿用提取时持有的读取引用。离开可见集时释放提取引用，已提交的 GPU 命令按批次另行持有各分配，直到对应 fence 完成。
+
+- `SectionCompilerSourcesMixin` 在 D3D12 区块编译结束时按层生成 meshlet 和 20 B 顶点。编译结果在安装前持有这份几何，取消时随 `Results.release()` 释放。`CompiledSectionGeometryMixin` 在构造末尾接收产物并清空结果中的引用。上传重试和透明索引重排复用同一份描述符。
 - 原版只有在全部上传完成后才激活 mesh。绘制采集直接读取实际参与绘制的 mesh，见 §2.3；
   新旧网格、不同世界和取消的构建不共享图层状态，空层不会从旧版本继承。
 - `CompiledSectionMesh.close()` 调用 `retire()`：清空 owner 持有的图层并拒绝后续上传。
@@ -47,7 +57,7 @@
 
 纯 CPU 函数，不碰 GPU：输入一段顶点字节，输出 meshlet 描述符数组。
 
-- 顶点布局固定为 `DefaultVertexFormat.BLOCK`，`VERTEX_STRIDE = 28`：
+- 原版输入使用 `DefaultVertexFormat.BLOCK`，步长 28 B。WG 输入使用 20 B，位置、颜色、UV 和光照分别从偏移 0、8、12、16 读取。下列字段描述原版输入。
   - Position `RGB32_FLOAT` @0（12 B）
   - Color `RGBA8_UNORM` @12（4 B）
   - UV0 `RG32_FLOAT` @16（8 B）
@@ -74,48 +84,26 @@
   （按朝向分桶后，理论上大部分应为纯方向）。
 - `build()` 在 `stride < 28` 或四边形数为 0 时返回 null，调用方必须把它当「切不出」处理。
 
-### 2.3 绘制捕获：把 MDI 列表和段对上（`D3D12MeshDrawCapture`）
+### 2.3 按顶点页提交区块绘制（`D3D12MeshDrawCapture`）
 
-原版地形走的是多绘制间接（MDI）命令，参数缓冲在 UPLOAD 堆里，CPU 读不回来
-（实测报 `mapBuffer: buffer lacks MAP_READ`），所以只能在调用侧捕获。
+D3D12 在 `extractSectionDrawGroups` 请求原版切片前按层决定归属。匹配的 meshlet 几何按图层和压缩顶点页分组，保留页内偏移、section 原点、可见度与几何代。已接管层跳过原版 `IndexedDraw` 构造和 20 B 间接命令写入。
 
-- 每条间接参数是 `DynamicGpuData.IndexedDraw(indexCount, instanceCount, firstIndex, baseVertex, baseInstance)`，
-  20 B，对应 `D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED`。
-- 每个段附带 `ChunkSectionInfo(x, y, z, visibility)`，来自 slot 1 的 `CHUNK_DATA_INSTANCED`
-  实例流（16 B / 段，`stepRate = 1`）。
-- `LevelRendererMeshCaptureMixin` 在 `extractSectionDrawGroups` 创建 `IndexedDraw` 时，
-  取得同一作用域内实际使用的 `SectionMesh`、图层与 `ChunkSectionInfo`，冻结为 `DrawSnapshot`。
-  捕获阶段按 `IndexedDraw` **对象身份**关联，参数值完全相同的两条命令也不会混淆。
-- `DynamicGpuDataCaptureMixin` 在 `writeChunkSectionCommands` 返回后，把命令切片与快照列表关联。
-  批次键由 **buffer 对象身份、offset、length** 共同组成；仅比较 offset 会混淆不同参数缓冲。
-- 一次地形提取开始时清空上一轮捕获，建立批次后释放中间的 draw 身份映射；
-  `resetLevelRenderData` 清空帧缓存，`close` 同样经过此入口。批次仅持有不可变图层和段信息，不反向保留 mesh owner。
-- `buildTables()` 使用批次已经冻结的快照，不再次读取可变世界或按 section 坐标查询。
-  写入段表的 `chunkX/Y/Z` 保持方块坐标，`vertexBase` 保持该命令对应的顶点切片偏移。
-- 任一 draw 缺少快照、图层不匹配、indexCount 不匹配或 instanceCount 不为 1 时拒绝该批次。
-  派发入口报告错误；不得将新版本描述符与旧版本的 `baseVertex` 配对。
+`ChunkSectionsToRender` 持有本次提取的批次。`renderLayers` 在原版对应图层的 RenderPass 中绑定地形管线并提交给 Work Graph。线框、经典排序以及未接管的层保留原版提交，GL/VK 使用原版提取与绘制。
 
 ### 2.4 顶点解码代码生成（`D3D12MeshVertexDecode`）
 
 MS 的顶点属性来自最终 naga manifest，由 `NagaVertexAdapter` 生成稳定的 mesh 输入结构，再从顶点流读取。
 
 - 用 manifest 的原始属性名查找 VertexFormat；生成字段 `input<location>`，参数顺序由编译器适配层处理。
-- `parseGpuFormat()` 拆 `GpuFormat` 名字：分量数、位宽、种类。
-  - 分量数取「字母个数」和「`R8G8B8A8` 这类分组数」的较大者，再压到 4。
-    按字母数算是为了不把 `float3` 解析成 4 分量（会直接让 DXC 编译失败）。
-  - 位宽取名字里第一个数字，缺省 32；种类取最后一段（`_UNORM`、`_SINT`、`FLOAT`…）。
-- 支持的读取函数：FLOAT、UNORM 8/16/32、SNORM 8/16（**SNORM 32 不支持**）、
-  SINT 8/16/32、UINT 8/16/32。
-- 不支持的格式退化成 `vin.X = (type)0;` 并留一行注释，不让整条管线编译失败。
-- 生成的取址是 `vertexIndex * <stride>u + <offset>u`，即**逐顶点线性寻址**，
-  这正是「不需要索引缓冲」的前提。
+- `decodeField` 识别 R、RG、RGB、RGBA 的分量和位宽，支持 FLOAT32、UNORM/SNORM 8/16、SINT/UINT 8/16/32。
+- 步长取 `VertexFormat.vertexSize`，偏移来自对应元素。按 DWORD 对齐读取，每次读取都须落在该顶点内。无法读取的格式在管线准备时报告管线、属性和格式。
 - `ChunkPosition` / `ChunkVisibility` 不走这里：它们不在顶点流里，见下一节。
 
 ### 2.5 MS / AS 生成（`D3D12MeshletShader`）
 
-`build(compiledShader, format, stride = 28, cull = false, backfaceCull = true): String?`：返回 null 表示所请求的变体不可用。
+`build` 接收编译结果、顶点格式和管线名称；返回 null 表示所请求的变体不可用。
 默认档常量：`THREADS = 64`、`MAX_PRIMITIVES = 32`；32/64 quad 档使用 128 个线程，
-最大图元数分别为 64/128。`VERTEX_STRIDE = 28`、`DISPATCH_ROW_WIDTH = 256` 对各档相同。
+最大图元数分别为 64/128，各档的 `DISPATCH_ROW_WIDTH` 都是 256。
 
 前置要求：编译器适配层能将 VS 的 `main(... : LOCn)` 与最终 manifest 一一对应，
 生成 `D3D12VertexInput` / `D3D12VertexOutput` 和 `vs_main`；terrain 不解析编译器私有的结构名。
@@ -125,7 +113,7 @@ MS 的顶点属性来自最终 naga manifest，由 `NagaVertexAdapter` 生成稳
 1. 名字能在 `VertexFormat` 里找到 → 走顶点解码（2.4）。
 2. 名字为 `ChunkPosition` → `int3(s.chunkX, s.chunkY, s.chunkZ)`（来自实例流）。
 3. 名字为 `ChunkVisibility` → `s.visibility`（float，供原版着色用）。
-4. 都不匹配 → `(type)0`，并留注释。
+4. 都不匹配时终止管线准备，报告管线和缺失的属性名。
 
 #### 2.5.1 可独立生成的放大着色器（AS）
 
@@ -178,7 +166,7 @@ MS 的顶点属性来自最终 naga manifest，由 `NagaVertexAdapter` 生成稳
 
 | 名字 | 类型 | 内容 |
 | --- | --- | --- |
-| `t14` | `ByteAddressBuffer` | 顶点流，28 B / 顶点 |
+| `t14` | `ByteAddressBuffer` | 压缩地形顶点流，每顶点 20 B。位置占 8 B，颜色、UV、光照与保留字段各占 4 B。 |
 | `t15` | `ByteAddressBuffer` | 32 B GPU 表头，后接实例表 32 B / 段与可见 work 表 8 B / meshlet |
 | `t16` | `ByteAddressBuffer` | DEFAULT heap 静态 meshlet 表，16 B / 条 |
 | `b8` | cbuffer | `MeshletGlobals` |
@@ -210,19 +198,17 @@ MS 的顶点属性来自最终 naga manifest，由 `NagaVertexAdapter` 生成稳
 - 顶点格式取 `pipeline.vertexFormatBindings.firstOrNull()`。
 - 剔除开关：`pipeline.isCull && !flipY && !location.contains("animate_sprite")`
   （flipY 与精灵动画的绕序特殊，不能交给背面剔除）。
-- `compileTerrainWorkGraphVariants()` 将五节点库编为 `lib_6_9`，初始化/间接参数终结编为 `cs_6_9`。
+- `compileTerrainWorkGraphVariants()` 将两节点库编为 `lib_6_9`，初始化/间接参数终结编为 `cs_6_9`。
   像素着色器使用原版转换后的 HLSL，编为 `ps_6_9`；16/32/64 quad 的 visible MS 编为 `ms_6_9`。
 - 根签名 `D3D12CreateMeshRootSignature(bindings, 2, pushConstantSize)` 启用 visible-work 布局。
 - PSO 描述：`MCDRMeshPipelineDesc().shaders(ms, null, ps)`、逐 color target 描述、
   `depth(GpuFormat.D32_FLOAT.ordinal, writeDepth, depthTest)`、`topology(cull, polygonMode)`。
 
 - 每条生产地形管线缓存一个 `TerrainProgram` 和三个容量的 visible MS PSO。
-- 每批读取 `D3D12Settings.meshTerrainCull`，写入 b8；开关只改变工作图剔除，不重新编译或切换 AS。
-- 节点链为 `SectionEntry → SectionCull → MeshletRange → MeshletCull → EmitVisible`。
-  关闭剔除时仍由图生成可见记录和间接参数。
-- `EmitVisible` 使用 coalescing launch，每组接收最多 64 条存活记录，一个线程原子领取连续槽位，
-  其余线程并行写入；不足 64 条时按实际数量领取。容量溢出设置错误位，参数终结阶段禁用该批绘制。
-- 三节点融合只保留在独立候选 shader，该候选经过真实 GPU 验证；单列表连续派发的长尾尚未定位，生产继续使用五节点。
+- Resource Binding Tier 3 的同一地形层通过描述符页表一次派发。较低绑定等级每组最多四页。间接绘制按页执行。
+- OIT 的深度范围、透射率和颜色累积在可见性输入版本一致时共用同一份地形可见列表。视角、深度或区块页变化时重算。
+- 每组读取 `D3D12Settings.meshTerrainCull`，写入 b8；开关只改变工作图剔除，不重新编译或切换 AS。
+- `SectionEntry` 写出 32 B 区段记录，对可见区段派发 `MeshletRange`。后者读取静态描述符，执行 meshlet 剔除，每个有可见项的 wave 原子领取一次连续槽位，按 wave 前缀写入可见表。关闭剔除时仍生成间接参数，容量溢出时终结器将该批绘制数量清零。
 - 普通半透明及其它非 OIT 混合管线必须保持原版绘制顺序，沿有序 indexed indirect 路径执行；
   这是显式的排序契约，不是 Work Graph 失败后的自动回退。
 
@@ -267,7 +253,7 @@ MS 的顶点属性来自最终 naga manifest，由 `NagaVertexAdapter` 生成稳
 - **省掉索引缓冲带宽**：三角形由线程组 ID + 算术索引生成，顶点按 `vertexBase + localVertexOffset` 线性取。
 - **默认一个线程组最多 32 三角形**：64 线程负责最多 64 顶点，前 16 个线程各写 2 个三角形；其他档见组大小对照。
 - **GPU 图剔除视锥外的 MS 与光栅化**：代价是工作图节点、可见表和间接参数生成；
-  `slack = 64` 是为了不误剔，会牺牲一部分剔除率。
+  WG 先用整数计算区块与相机的坐标差，再用 AABB 对相机矩阵的四个侧平面和 `w` 平面求支撑距离，并保留随坐标量级变化的误差。固定 `slack = 64` 仅用于辅助 AS。
 - **动态表每批现传**：每个段 40 B；静态描述符首次使用上传 16 B/条，8 B/meshlet 的可见引用由 GPU 写出。
 - **组大小对照**：NeoForge `[mesh] quadsPerMeshlet` 可选 16（默认）、32、64。配置快照只影响新上传的几何；
   旧几何保留捕获尺寸。三组 visible MS PSO 同时编译，批次按实际最大 quadCount 选择容量。

@@ -1,8 +1,12 @@
 package io.github.dxegp.mixin.terrain
 
-import com.llamalad7.mixinextras.injector.ModifyExpressionValue
+import com.llamalad7.mixinextras.injector.wrapoperation.Operation
+import com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation
 import com.llamalad7.mixinextras.sugar.Local
+import com.mojang.blaze3d.vertex.StagingBuffer
 import com.mojang.blaze3d.vertex.UberGpuBuffer
+import com.mojang.renderpearl.api.buffers.GpuBuffer
+import io.github.dxegp.render.terrain.mesh.D3D12TerrainVertexBuffer
 import io.github.dxegp.render.terrain.mesh.TerrainGeometryAllocations
 import io.github.dxegp.d3d12.device.isD3D12BackendActive
 import io.github.dxegp.render.terrain.mesh.TerrainGeometryExtractionSource
@@ -21,18 +25,22 @@ abstract class SectionGeometryAllocationMixin : TerrainGeometryExtractionSource 
     @Shadow @Final private lateinit var copyLock: ReentrantLock
     @Unique private var illusionGeometryDispatcher: TerrainGeometryAllocations.Dispatcher? = null
 
-    @ModifyExpressionValue(method = ["lambda\$new\$0"],
+    @WrapOperation(method = ["lambda\$new\$0"],
         at = [At(value = "NEW", target = "com/mojang/blaze3d/vertex/UberGpuBuffer")], require = 2)
-    private fun illusionAttachGeometryHeap(buffer: UberGpuBuffer<SectionMesh>,
+    private fun illusionAttachGeometryHeap(name: String, usage: Int, size: Int, alignment: Int, staging: StagingBuffer,
+        original: Operation<UberGpuBuffer<SectionMesh>>,
         @Local(argsOnly = true) layer: ChunkSectionLayer): UberGpuBuffer<SectionMesh> {
-        if (!isD3D12BackendActive()) return buffer
+        if (!isD3D12BackendActive()) return original.call(name, usage, size, alignment, staging)
+        val buffer = if (usage == GpuBuffer.USAGE_VERTEX) {
+            D3D12TerrainVertexBuffer(name, layer, size, alignment, staging, copyLock) { uploader ->
+                (uploader as StagingUploaderGeometryAccessor).illusionGeometryEncoder()
+            }
+        } else original.call(name, usage, size, alignment, staging)
         val dispatcher = illusionGeometryDispatcher ?: TerrainGeometryAllocations.Dispatcher(copyLock)
             .also { illusionGeometryDispatcher = it }
         dispatcher.attachBuffer(layer, buffer)
         return buffer
     }
 
-    override fun captureTerrainGeometryReads(mesh: SectionMesh, layer: ChunkSectionLayer,
-        slice: SectionRenderDispatcher.RenderSectionBufferSlice, customIndexBytes: Long): TerrainGeometryAllocations.DrawReads? =
-        checkNotNull(illusionGeometryDispatcher).captureReads(mesh, layer, slice, customIndexBytes)
+    override val terrainGeometryDispatcher get() = illusionGeometryDispatcher
 }

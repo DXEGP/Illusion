@@ -23,6 +23,8 @@ internal interface D3D12PreparedBufferUpload {
 }
 
 internal interface D3D12CommandRecording : AutoCloseable {
+    fun retireSubmittedDisplayFrame(context: Long, commandFence: Long)
+    fun discardRejectedDisplayFrame(context: Long)
     fun prepareBufferUpload(destination: GpuBufferSlice, data: ByteBuffer): D3D12PreparedBufferUpload?
     fun beginRasterPass(context: Long): Long
     fun finishRasterPass(context: Long, token: Long)

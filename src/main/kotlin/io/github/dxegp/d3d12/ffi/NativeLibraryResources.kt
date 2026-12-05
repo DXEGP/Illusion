@@ -17,6 +17,7 @@ internal object NativeLibraryResources {
     private const val EXTRACT_DIR = "dxrmc"
     private const val VENDOR_MANIFEST = "/vendor/manifest.txt"
     private const val COMPARE_BUFFER_SIZE = 64 * 1024
+    private val dxcLibraries = setOf("vendor/dxcompiler.dll", "vendor/dxil.dll")
 
     private enum class Extraction { MISSING, CURRENT, EXTRACTED }
 
@@ -69,9 +70,20 @@ internal object NativeLibraryResources {
             return
         }
 
+        if (entries.any { it in dxcLibraries }) {
+            check(entries.containsAll(dxcLibraries)) { "Packaged DXC requires both dxcompiler.dll and dxil.dll" }
+        }
         var written = 0
         for (entry in entries) {
             val name = entry.substringAfterLast('/')
+            if (entry in dxcLibraries) {
+                when (extractResource("/$entry", directory.resolve(name))) {
+                    Extraction.EXTRACTED -> written++
+                    Extraction.CURRENT -> Unit
+                    Extraction.MISSING -> error("Required DXC library is not packaged: $name")
+                }
+                continue
+            }
             try {
                 when (extractResource("/$entry", directory.resolve(name))) {
                     Extraction.EXTRACTED -> written++

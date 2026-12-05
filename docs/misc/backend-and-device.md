@@ -154,7 +154,7 @@ blitFromTexture(tex)      ensureAcquired()（此处才 D3D12AcquireSurface，把
       │                   与本帧录制重叠）→ recordVelocityPass() → D3D12BlitSurface
       │
 encoder.submit()          同步：D3D12Submit → transientMemory.rotate() → 跑围栏回调
-      │                   异步：等 "recording ready" → 交棒渲染线程 → pendingSubmit（下帧结算）
+      │                   异步：标记 pendingSubmit → 通知渲染线程录制完成
       ▼
 surface.present()         D3D12Temporal.onFramePresented() → blitSkipped 时直接返回
                           → D3D12PresentSurface → 帧统计 → D3D12GUISplit.armUiComposition()
@@ -169,7 +169,7 @@ surface.present()         D3D12Temporal.onFramePresented() → blitSkipped 时�
 
 ### 3.3 一帧的两种提交模式
 
-同步模式（`asyncRenderThread` 关闭时，也是异步握手超时后的降级路径）：
+同步模式（`asyncRenderThread` 关闭，或异步线程未接收本次提交）：
 
 ```
 submit() → settlePendingSubmit() → D3D12BeginCommandList（幂等）→ D3D12Submit
@@ -179,9 +179,8 @@ submit() → settlePendingSubmit() → D3D12BeginCommandList（幂等）→ D3D1
 异步渲染线程模式（`asyncRenderThread = true`）：
 
 ```
-主线程 submit()  → D3D12AsyncRenderBeginFrame → 等渲染线程就绪（阻塞，5s 超时）
-                → D3D12AsyncSendCommandsReady → pendingSubmit = true（不阻塞，下一帧再结算）
-渲染线程        → Close + ExecuteCommandLists + Present
+主线程 submit()  → D3D12AsyncRenderBeginFrame → pendingSubmit = true → D3D12AsyncSendCommandsReady
+渲染线程        → 收到录制完成事件 → Close + ExecuteCommandLists + Present
 ```
 
 约束与降级（都在代码里明确写了）：
@@ -191,8 +190,10 @@ submit() → settlePendingSubmit() → D3D12BeginCommandList（幂等）→ D3D1
   围栏 token。所以 `submit()` 的判定是 `device != null && D3D12AsyncRenderBeginFrame(ctx)`。
 - **allocator Reset 与 begin 只能由主线程在帧开始做**，渲染线程只允许 Close + Execute + Present。
   反过来的话主线程已录制的整帧命令会被丢弃，back buffer 永不写入 → 窗口狂闪。
-- 握手超时（5s）或 `D3D12AsyncRenderBeginFrame` 失败 → 降级同步路径，并 `D3D12ClearAsyncRenderCtx()`
-  清掉渲染线程上的上下文，避免下一帧错位。
+- 工作线程开始等之前也可以收到录制完成事件，事件保留到工作线程取走。提交结果由 `settlePendingSubmit()` 结算。
+- `present()` 封存本帧显示历史候选，随后结束 JVM 侧录制。共享编码器再次使用或关闭前结算提交，
+  用实际提交 fence 退休 native 帧状态。下一帧的 CPU 提取可以先执行，绘制前仍需消费上一帧 Present 回执。
+  取消未呈现帧时仍消费一次该帧的回执。等待呈现时取消得到 `CANCELLED`；异步线程已经提交命令并跳过 Present 时得到 `NOT_CALLED`。显示提交的 fence 取自提交结果，同一 context 可能在取消期间提交清理命令并推进 fence。
 - `ensureListOpen()` **先结算 `pendingSubmit` 再读 `listOpen`**。顺序颠倒会在多帧飞行时读到渲染线程
   尚未 Close 的中间态，主线程于是往一条正在被关闭的列表里写命令（数据竞争）。
 
@@ -257,9 +258,8 @@ flushPendingDeletes()  →  对每条：requiredFence <= queueFence->GetComplete
 val token = MCDR_ABI.D3D12GetFenceValue(ctx) + 1
 ```
 
-`awaitCompletion(timeoutMs)` 转成 `D3D12WaitForFence(ctx, token, timeoutMs * 1_000_000L)`，
-溢出钳到 `Long.MAX_VALUE`；结果缓存，第二次调用不再等待。`close()` 只置 `completed = true`，
-不释放任何 native 对象。
+`awaitCompletion(timeoutNS)` 把原版传入的纳秒原样交给 `D3D12WaitForFence`。`0` 只查完成状态，
+`GpuFence.NO_TIMEOUT` 允许阻塞。成功后缓存完成状态。`close()` 只置 `completed = true`。
 
 为什么不能用设备级的 `queueFenceValue`：一次性编码器的提交也会推进全局序列，而
 `StagedVertexBuffer.endFrame` / `MappableRingBuffer.rotate` 这类调用是在帧**中间**取 token 的。
@@ -363,6 +363,8 @@ copyBufferToTexture(...)   // 必须先 ensureListOpen()：分配 staging 不录
     skipBytes = (sourceX + sourceY * sourceWidth) * dst.format.blockSize()
 ```
 
+D3D12 的标准纹理图集按 mip 合成静态 RGBA 图块。`D3D12AtlasUpload` 保留原图行序，复制边缘像素填满每级 padding，每级调用一次 `writeToTexture`。动画帧沿用原版的上传和绘制。自定义图集、静态图块类型或图集 blit 着色器仍走原版流程。
+
 `interceptWrite` 是 D3D12 后端独有的旁路：它按目标缓冲的 `label()` 与长度识别两个特定的 UBO
 （关卡投影矩阵 64 B、相机 56 B），把这一帧的原始字节复制一份给时间性抖动与相机追踪用。之所以必须
 在这里抓，是因为这两类 UBO 位于 `UNIFORM | COPY_DST` 堆、**不可 map**，而这是唯一能拿到「本帧新鲜
@@ -388,7 +390,7 @@ copyBufferToTexture(...)   // 必须先 ensureListOpen()：分配 staging 不录
 | DEFAULT 堆不可 map | 「持久映射」在 D3D12 里只对 UPLOAD 堆成立；DEFAULT 堆想写只能走 copy |
 | 长度上限 | `length <= Int.MAX_VALUE`（`MemorySegment` 的 size 是 long，但 map 出来的是 `ByteBuffer`） |
 | 字节序 | `map()` 内强制 `LITTLE_ENDIAN`。`NewDirectByteBuffer` 默认是 **BIG_ENDIAN**，不改的话所有 UBO 都是坏的（矩阵全垃圾、颜色目标全黑） |
-| 必须 unmap | `MappedView.close()` → `D3D12UnmapBuffer`；忘记关会在下次 `Map` 同一资源时撞上 D3D12 的限制 |
+| 关闭映射视图 | 每个 `MappedView` 用完都要关闭，以发布这段字节的写入。容量不超过 `Int.MAX_VALUE` 的只写上传缓冲复用首次映射，释放缓冲时解除映射；回读缓冲仍按视图映射和解除映射。 |
 | 关闭后不可用 | `map` 前 `check(!isClosed())`；ring 槽位被 close 时抛 `"allocateGpuMapped: ring buffer slot N is already closed"` |
 | 256 字节 CBV 对齐 | 任何作为 CBV 的偏移（含 meshlet 的 globals）必须 `% 256 == 0`，见 §5 |
 

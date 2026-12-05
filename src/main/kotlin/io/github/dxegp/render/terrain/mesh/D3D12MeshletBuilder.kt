@@ -1,25 +1,23 @@
 package io.github.dxegp.render.terrain.mesh
 
 import java.nio.ByteBuffer
-import java.nio.ByteOrder
-import kotlin.math.abs
 import kotlin.math.ceil
 import kotlin.math.floor
 
 /**
  * meshlet 生成器（CPU 纯函数，不碰 GPU）：切分 + 量化 AABB + 方向掩码。
- * 顶点是 `DefaultVertexFormat.BLOCK`（28 B，无法线），朝向只能由绕序现算后静态写进 [Meshlet.directionMask]。
+ * 从最终 20 B 顶点的 section 局部坐标和三角绕序生成 [Meshlet.directionMask]。
  * AABB 量化 `[0,16] -> [0,255]`（x15.9375）。
  */
 object D3D12MeshletBuilder {
 
-    const val VERTEX_STRIDE = 28
+    const val VERTEX_STRIDE = D3D12CompactTerrainVertex.STRIDE
 
     /** 1 meshlet = 16 Quad = 64 顶点 / 32 三角形。 */
     const val QUADS_PER_MESHLET = 16
 
     /** 一个 Quad 的顶点数：BufferBuilder 固定 4 顶点一个面。 */
-    const val VERTICES_PER_QUAD = 4
+    const val VERTICES_PER_QUAD = D3D12TerrainVertexV1.VERTICES_PER_QUAD
 
     /** 每条 `MeshletDescriptor` 的字节数（见 [Meshlet.pack]）。 */
     const val MESHLET_DESC_BYTES = 16
@@ -36,8 +34,6 @@ object D3D12MeshletBuilder {
 
     const val BOUNDS_OUTSIDE_SECTION = 1 shl 7
 
-    private const val AXIS_EPSILON = 1.0e-6f
-
     /** 量化系数：`[0,16] * 15.9375 = [0,255]`（16 -> 255 而非 256，正好装进 uint8）。 */
     private const val QUANTIZE = 15.9375f
 
@@ -52,6 +48,14 @@ object D3D12MeshletBuilder {
         val directionMask: Int,
     ) {
         val isPure: Boolean get() = Integer.bitCount(directionMask) == 1
+
+        internal fun overlapsSurface(other: Meshlet): Boolean {
+            if ((directionMask or other.directionMask) and BOUNDS_OUTSIDE_SECTION != 0) return true
+            val x = minOf(quantMaxX, other.quantMaxX) - maxOf(quantMinX, other.quantMinX)
+            val y = minOf(quantMaxY, other.quantMaxY) - maxOf(quantMinY, other.quantMinY)
+            val z = minOf(quantMaxZ, other.quantMaxZ) - maxOf(quantMinZ, other.quantMinZ)
+            return x >= 0 && y >= 0 && z >= 0 && ((x > 0 && y > 0) || (y > 0 && z > 0) || (z > 0 && x > 0))
+        }
 
         fun packedAabbMin(): Int =
             (quantMinX and 0xFF) or ((quantMinY and 0xFF) shl 8) or
@@ -70,108 +74,101 @@ object D3D12MeshletBuilder {
         }
     }
 
-    data class Result(
-        val quads: Int,
-        val vertices: Int,
-        val meshlets: List<Meshlet>,
-        /** 逐 Quad 的方向直方图，下标 = 方向位序号 0..6（顺序同 [DIR_POS_X]..[DIR_NON_AXIS]）。 */
-        val directionCounts: IntArray,
-    ) {
-        val meshletCount: Int get() = meshlets.size
-        val pureMeshlets: Int get() = meshlets.count { it.isPure }
-    }
+    internal enum class Partition { FIXED, DIRECTION_RUNS }
 
-    /**
-     * 切一段 `BLOCK` 顶点流；`stride < 28` 或不足一个 Quad 时返回 null（调用方按"切不出"处理）。
-     * `vertex` 的 `position..limit` 即有效数据。
-     */
-    fun build(vertex: ByteBuffer, stride: Int = VERTEX_STRIDE, quadsPerMeshlet: Int = QUADS_PER_MESHLET): Result? {
-        require(quadsPerMeshlet in listOf(16, 32, 64))
-        if (stride < VERTEX_STRIDE) return null
-        val bytes = vertex.remaining()
-        val vertices = bytes / stride
-        val quads = vertices / VERTICES_PER_QUAD
-        if (quads <= 0) return null
-
-        val buf = vertex.duplicate().order(ByteOrder.LITTLE_ENDIAN)
-        val base = buf.position()
-        val directionCounts = IntArray(7)
+    internal fun build(vertices: ByteBuffer, quadsPerMeshlet: Int, partition: Partition): List<Meshlet> {
+        require(quadsPerMeshlet == 16 || quadsPerMeshlet == 32 || quadsPerMeshlet == 64)
+        val quads = vertices.remaining() / (VERTEX_STRIDE * VERTICES_PER_QUAD)
         val meshlets = ArrayList<Meshlet>((quads + quadsPerMeshlet - 1) / quadsPerMeshlet)
-        var first = 0
-        while (first < quads) {
+        val positions = IntArray(quadsPerMeshlet * 12)
+        val directions = IntArray(quadsPerMeshlet)
+        for (first in 0 until quads step quadsPerMeshlet) {
             val count = minOf(quadsPerMeshlet, quads - first)
-            var mask = 0
-            var minX = Float.MAX_VALUE
-            var minY = Float.MAX_VALUE
-            var minZ = Float.MAX_VALUE
-            var maxX = -Float.MAX_VALUE
-            var maxY = -Float.MAX_VALUE
-            var maxZ = -Float.MAX_VALUE
-            for (quad in first until first + count) {
-                val v0 = base + quad * VERTICES_PER_QUAD * stride
-                val x0 = buf.getFloat(v0)
-                val y0 = buf.getFloat(v0 + 4)
-                val z0 = buf.getFloat(v0 + 8)
-                val v1 = v0 + stride
-                val v2 = v0 + 2 * stride
-                val ax = buf.getFloat(v1) - x0
-                val ay = buf.getFloat(v1 + 4) - y0
-                val az = buf.getFloat(v1 + 8) - z0
-                val bx = buf.getFloat(v2) - x0
-                val by = buf.getFloat(v2 + 4) - y0
-                val bz = buf.getFloat(v2 + 8) - z0
-                val nx = ay * bz - az * by
-                val ny = az * bx - ax * bz
-                val nz = ax * by - ay * bx
-
-                val direction = directionOf(nx, ny, nz)
-                mask = mask or direction
-                directionCounts[Integer.numberOfTrailingZeros(direction)]++
-                for (v in 0 until VERTICES_PER_QUAD) {
-                    val off = v0 + v * stride
-                    val x = buf.getFloat(off)
-                    val y = buf.getFloat(off + 4)
-                    val z = buf.getFloat(off + 8)
-                    if (x < minX) minX = x
-                    if (y < minY) minY = y
-                    if (z < minZ) minZ = z
-                    if (x > maxX) maxX = x
-                    if (y > maxY) maxY = y
-                    if (z > maxZ) maxZ = z
+            for (q in 0 until count) {
+                for (corner in 0..3) {
+                    val address = ((first + q) * 4 + corner) * VERTEX_STRIDE
+                    val high = vertices.getInt(address)
+                    val low = vertices.getInt(address + 4)
+                    for (axis in 0..2) {
+                        val shift = axis * 10
+                        positions[q * 12 + corner * 3 + axis] =
+                            (((high ushr shift and 1023) shl 10) or (low ushr shift and 1023)) - 8 * 32768
+                    }
+                }
+                directions[q] = quadDirection(positions, q * 12)
+            }
+            val firstDescriptor = meshlets.size
+            var start = 0
+            val minimumRun = quadsPerMeshlet / 4
+            var cursor = 0
+            while (partition == Partition.DIRECTION_RUNS && cursor < count) {
+                val direction = directions[cursor]
+                var end = cursor + 1
+                while (end < count && directions[end] == direction) end++
+                if (direction != DIR_NON_AXIS && end - cursor >= minimumRun) {
+                    if (start < cursor) meshlets.add(descriptor(first, start, cursor, positions, directions))
+                    meshlets.add(descriptor(first, cursor, end, positions, directions))
+                    start = end
+                }
+                cursor = end
+            }
+            if (start < count) meshlets.add(descriptor(first, start, count, positions, directions))
+            // DispatchGraph may schedule split descriptors in either order at equal depth.
+            for (i in firstDescriptor until meshlets.size) {
+                val a = meshlets[i]
+                if ((firstDescriptor until i).any { j -> a.overlapsSurface(meshlets[j]) }) {
+                    meshlets.subList(firstDescriptor, meshlets.size).clear()
+                    meshlets.add(descriptor(first, 0, count, positions, directions))
+                    break
                 }
             }
-            if (minX < 0f || minY < 0f || minZ < 0f || maxX > 16f || maxY > 16f || maxZ > 16f) {
-                mask = mask or BOUNDS_OUTSIDE_SECTION
-            }
-            meshlets.add(
-                Meshlet(
-                    firstQuad = first,
-                    quadCount = count,
-                    quantMinX = quantizeMin(minX), quantMinY = quantizeMin(minY), quantMinZ = quantizeMin(minZ),
-                    quantMaxX = quantizeMax(maxX), quantMaxY = quantizeMax(maxY), quantMaxZ = quantizeMax(maxZ),
-                    directionMask = mask,
-                )
-            )
-            first += count
         }
-        return Result(quads = quads, vertices = vertices, meshlets = meshlets,
-            directionCounts = directionCounts)
+        return meshlets
     }
 
-    /** 六向剔除只接受轴对齐法线，其余面使用 [DIR_NON_AXIS]。 */
-    private fun directionOf(nx: Float, ny: Float, nz: Float): Int {
-        val ax = abs(nx)
-        val ay = abs(ny)
-        val az = abs(nz)
-        val maxComponent = maxOf(ax, ay, az)
-        if (!maxComponent.isFinite() || maxComponent < 1e-6f) return DIR_NON_AXIS
-        val tolerance = maxComponent * AXIS_EPSILON
-        return when {
-            ay <= tolerance && az <= tolerance -> if (nx > 0f) DIR_POS_X else DIR_NEG_X
-            ax <= tolerance && az <= tolerance -> if (ny > 0f) DIR_POS_Y else DIR_NEG_Y
-            ax <= tolerance && ay <= tolerance -> if (nz > 0f) DIR_POS_Z else DIR_NEG_Z
-            else -> DIR_NON_AXIS
+    private fun descriptor(first: Int, start: Int, end: Int, positions: IntArray, directions: IntArray): Meshlet {
+        var mask = 0
+        var minX = Int.MAX_VALUE
+        var minY = Int.MAX_VALUE
+        var minZ = Int.MAX_VALUE
+        var maxX = Int.MIN_VALUE
+        var maxY = Int.MIN_VALUE
+        var maxZ = Int.MIN_VALUE
+        for (quad in start until end) {
+            mask = mask or directions[quad]
+            for (corner in quad * 12 until (quad + 1) * 12 step 3) {
+                minX = minOf(minX, positions[corner])
+                maxX = maxOf(maxX, positions[corner])
+                minY = minOf(minY, positions[corner + 1])
+                maxY = maxOf(maxY, positions[corner + 1])
+                minZ = minOf(minZ, positions[corner + 2])
+                maxZ = maxOf(maxZ, positions[corner + 2])
+            }
         }
+        if (minOf(minX, minY, minZ) < 0 || maxOf(maxX, maxY, maxZ) > 16 * 32768) mask = mask or BOUNDS_OUTSIDE_SECTION
+        return Meshlet(first + start, end - start,
+            quantizeMin(minX / 32768f), quantizeMin(minY / 32768f), quantizeMin(minZ / 32768f),
+            quantizeMax(maxX / 32768f), quantizeMax(maxY / 32768f), quantizeMax(maxZ / 32768f), mask)
+    }
+
+    private fun quadDirection(p: IntArray, base: Int): Int {
+        for (axis in 0..2) {
+            val n = base + axis
+            if (p[n] != p[n + 3] || p[n] != p[n + 6] || p[n] != p[n + 9]) continue
+            val u = base + (axis + 1) % 3
+            val v = base + (axis + 2) % 3
+            val diagonalU = (p[u + 6] - p[u]).toLong()
+            val diagonalV = (p[v + 6] - p[v]).toLong()
+            // The mesh shader emits (0,1,2) and (0,2,3). Both triangles must face the same way.
+            val a = (p[u + 3] - p[u]) * diagonalV - (p[v + 3] - p[v]) * diagonalU
+            val b = diagonalU * (p[v + 9] - p[v]) - diagonalV * (p[u + 9] - p[u])
+            return when {
+                a > 0 && b > 0 -> 1 shl (2 * axis)
+                a < 0 && b < 0 -> 2 shl (2 * axis)
+                else -> DIR_NON_AXIS
+            }
+        }
+        return DIR_NON_AXIS
     }
 
     private fun quantizeMin(value: Float): Int = floor(value.toDouble() * QUANTIZE).toInt().coerceIn(0, 255)

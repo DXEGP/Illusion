@@ -56,7 +56,7 @@ flowchart TD
 
 世界颜色和已捕获深度不能在 GUI 前重新从已清空的主深度拼装。JVM `VanillaWorldOutput` 记录 velocity 并传递资源绑定，native 一次完成 PreparedFrame 发布、实际 evaluate 与输出。DLSS 通过统一 SR registry 执行；结果先写入 WorldOutput 拥有的独立显示尺寸纹理，再转入 SceneDisplay。DLSS 后置锐化保留在这次转入中。
 
-SR/TAA 的 depth/motion 由 `ReconstructionFrameInputs` 封闭为同源 pair，world-output 和 provider masks 共用。OIT 业务捕获真实云候选与普通贡献，无普通贡献冲突且云 previous 有效时选择云 pair；其他像素保留 capturedDepth/baseVelocity。
+SR/TAA 的 depth/motion 由 `ReconstructionFrameInputs` 封闭为同源 pair，world-output 和 provider masks 共用。使用本帧实际采集的世界深度和运动向量。
 
 native 只在重建成功后推进历史。世界、资源/配置版本、historyGeneration、真实帧连续性以及相机位移超过 64 格或转角超过 90°会使历史失效。输入和输出由命令录制租约保活，关闭请求不能代替 GPU fence 完成。
 

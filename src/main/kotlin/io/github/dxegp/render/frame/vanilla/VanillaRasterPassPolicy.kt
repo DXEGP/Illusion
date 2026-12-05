@@ -8,11 +8,8 @@ import io.github.dxegp.d3d12.command.D3D12MotionBindings
 import io.github.dxegp.d3d12.command.D3D12PreparedRasterDispatch
 import io.github.dxegp.d3d12.command.D3D12RasterPassPolicy
 import io.github.dxegp.d3d12.command.D3D12RasterRoute
-import io.github.dxegp.d3d12.command.D3D12TerrainDraw
-import io.github.dxegp.d3d12.command.D3D12AdditionalRasterBindings
-import io.github.dxegp.render.reconstruction.oit.OitReconstructionInputs
-import io.github.dxegp.render.reconstruction.oit.OitTerrainMaterials
-import io.github.dxegp.render.reconstruction.oit.OitTerrainRecords
+import io.github.dxegp.d3d12.command.D3D12TerrainBatch
+import io.github.dxegp.d3d12.command.D3D12TerrainLayer
 import io.github.dxegp.d3d12.resource.D3D12TransientMemory
 import io.github.dxegp.render.compilation.VanillaPipelineSemantics
 import io.github.dxegp.render.temporal.D3D12RasterMotion
@@ -20,6 +17,7 @@ import io.github.dxegp.render.temporal.D3D12Temporal
 import io.github.dxegp.render.terrain.mesh.D3D12MeshletResidency
 import io.github.dxegp.render.terrain.mesh.D3D12MeshDrawCapture
 import io.github.dxegp.render.terrain.mesh.D3D12TerrainWorkGraph
+import io.github.dxegp.render.terrain.mesh.OitTerrainVisibility
 import io.github.dxegp.render.vrs.D3D12VariableShadingRate
 
 internal class VanillaRasterPassPolicy(
@@ -27,8 +25,8 @@ internal class VanillaRasterPassPolicy(
     private val transientMemory: D3D12TransientMemory,
     private val residency: D3D12MeshletResidency,
     private val semantics: VanillaPipelineSemantics,
+    private val oitTerrain: OitTerrainVisibility,
 ) : D3D12RasterPassPolicy {
-    override val drawCapture get() = OitReconstructionInputs.drawCapture
 
     private var selectedPipeline: D3D12CompiledRenderPipeline? = null
     private var selectedRoute = D3D12RasterRoute.INDIRECT
@@ -50,17 +48,6 @@ internal class VanillaRasterPassPolicy(
 
     override fun captureUniform(name: String, value: GpuBufferSlice) {
         D3D12Temporal.captureUniform(name, value)
-    }
-
-    override fun recordAdditionalBindings(pipeline: D3D12CompiledRenderPipeline): D3D12AdditionalRasterBindings? =
-        OitReconstructionInputs.recordBindings(pipeline, transientMemory, selectedRoute)
-
-    override fun recordDraw(additionalTarget: Long) {
-        OitReconstructionInputs.recordDraw(checkNotNull(selectedPipeline), additionalTarget)
-    }
-
-    override fun recordColorWrite(target: Long) {
-        OitTerrainMaterials.recordTextureWrite(target)
     }
 
     override fun setVertexInput(buffer: GpuBuffer?, byteOffset: Long) {
@@ -92,22 +79,34 @@ internal class VanillaRasterPassPolicy(
     override fun prepareIndirectMotionBindings(): D3D12MotionBindings =
         D3D12RasterMotion.neutralBindings(transientMemory, viewportX, viewportY, viewportWidth, viewportHeight)
 
-    override fun recordTerrain(draw: D3D12TerrainDraw, record: (D3D12PreparedRasterDispatch) -> Unit) {
-        D3D12VariableShadingRate.scope(context, draw.pipeline.info().location.toString()) {
+    override fun recordTerrain(layer: D3D12TerrainLayer,
+        record: (D3D12TerrainBatch, Long, D3D12PreparedRasterDispatch) -> Unit) {
+        D3D12VariableShadingRate.scope(context, layer.pipeline.info().location.toString()) {
             check(D3D12Settings.meshTerrain) { "Selected terrain Work Graph rendering is disabled" }
-            val capture = OitTerrainRecords.prepare(draw)
-            val prepared = checkNotNull(D3D12TerrainWorkGraph.prepare(
-                draw.pipeline, draw.commands, draw.drawCount, draw.vertexBuffer, draw.vertexOffset,
-                context, transientMemory, residency, draw.uniforms, D3D12Settings.meshTerrainCull,
-                D3D12VariableShadingRate.msBand(), draw.rasterMotionTarget, draw.additionalAttachment, capture,
-                null,
-            )) { "Selected terrain Work Graph draw could not be prepared" }
-            prepared.use {
-                if (capture != null) {
-                    D3D12TerrainWorkGraph.bindCaptureFacts(it, capture)
+            val compiled = layer.pipeline
+            val batchSlots = checkNotNull(compiled.terrainGraph) { "Missing terrain Work Graph program" }.pageLimit
+            val vrsBand = D3D12VariableShadingRate.msBand()
+            oitTerrain.record(layer, transientMemory, vrsBand, prepare = {
+                val prepared = ArrayList<D3D12TerrainWorkGraph.Prepared>(layer.batches.size)
+                try {
+                    for (start in layer.batches.indices step batchSlots) {
+                        val pages = layer.batches.subList(start, minOf(start + batchSlots, layer.batches.size))
+                        prepared += D3D12TerrainWorkGraph.prepareBatches(layer, pages, context, transientMemory, residency, vrsBand)
+                    }
+                    prepared
+                } catch (failure: Throwable) {
+                    prepared.forEach { it.close() }
+                    throw failure
                 }
-                record(it)
-                it.recordPreparedFacts()
+            }) { prepared ->
+                val motion = layer.rasterMotionTarget != 0L && compiled.hasTerrainRasterMotionVariant
+                for ([index, page] in layer.batches.withIndex()) {
+                    val batch = page as D3D12MeshDrawCapture.Batch
+                    val pipeline = if (motion) compiled.terrainRasterMotionPipeline(batch.quadsPerMeshlet)
+                        else compiled.terrainPipeline(batch.quadsPerMeshlet)
+                    check(pipeline != 0L) { "Missing terrain mesh pipeline" }
+                    record(batch, pipeline, prepared[index])
+                }
             }
         }
     }

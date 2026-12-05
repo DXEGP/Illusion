@@ -34,6 +34,7 @@ class D3D12AdapterInfo private constructor(
     val workGraphsTier: Int = 0,
     val meshShaderTier: Int = 0,
     val shaderModelValue: Int = 0,
+    val resourceBindingTier: Int = 0,
 ) {
     /** vanilla 风格驱动串：`"<feature level> <driver version>"`。 */
     fun driverInfo(): String {
@@ -116,6 +117,7 @@ class D3D12AdapterInfo private constructor(
                 fields["work_graphs_tier"]?.toIntOrNull() ?: 0,
                 fields["mesh_shader_tier"]?.toIntOrNull() ?: 0,
                 fields["shader_model_value"]?.toIntOrNull() ?: 0,
+                fields["resource_binding_tier"]?.toIntOrNull() ?: 0,
             )
         }
 

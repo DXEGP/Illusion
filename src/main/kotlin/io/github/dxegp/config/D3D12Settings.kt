@@ -38,6 +38,7 @@ object D3D12Settings {
         val noCrashPopup: Boolean,
         val nativeLogFile: String,
         val pixTimingCapture: Boolean,
+        val debugWindow: Boolean,
         val pixCaptureFrames: Int,
         val pixDirectory: String,
         val hdrMode: Int,
@@ -112,6 +113,8 @@ object D3D12Settings {
 
     /** 一次按键捕获录多少帧（按下热键那一刻读，属热切换）。 */
     val pixCaptureFrames: Int get() = snapshot().pixCaptureFrames
+
+    val debugWindow: Boolean get() = snapshot().debugWindow
 
     /** PIX 安装目录或其中一个捕获 DLL；空 = 用默认安装位置。 */
     val pixDirectory: String get() = snapshot().pixDirectory
@@ -237,6 +240,7 @@ object D3D12Settings {
             nativeLogFile = config("") { IllusionConfig.NATIVE_LOG_FILE.get() }
                 .ifEmpty { System.getenv("DX12_NATIVE_LOG_FILE") ?: "" },
             pixTimingCapture = config(false) { IllusionConfig.PIX_TIMING_CAPTURE.get() },
+            debugWindow = config(false) { IllusionConfig.DEBUG_WINDOW.get() },
             pixCaptureFrames = config(600) { IllusionConfig.PIX_CAPTURE_FRAMES.get() },
             pixDirectory = config("") { IllusionConfig.PIX_DIRECTORY.get() },
             hdrMode = config(HdrMode.AUTO) { IllusionConfig.HDR.get() }.ordinal,

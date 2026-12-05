@@ -3,15 +3,76 @@ package io.github.dxegp.render.terrain.mesh
 import com.mojang.renderpearl.api.buffers.GpuBuffer
 import com.mojang.renderpearl.api.buffers.GpuBufferSlice
 import net.minecraft.client.renderer.DynamicGpuData
+import net.minecraft.client.renderer.chunk.ChunkSectionLayer
 import java.nio.ByteOrder
+import java.nio.ByteBuffer
+import java.util.EnumMap
 import java.util.IdentityHashMap
 import java.util.Collections
+import it.unimi.dsi.fastutil.objects.ReferenceLinkedOpenHashSet
 import io.github.dxegp.d3d12.resource.D3D12TransientMemory
 import io.github.dxegp.d3d12.resource.D3D12GpuBuffer
 import io.github.dxegp.d3d12.resource.D3D12UploadRead
+import io.github.dxegp.d3d12.resource.D3D12UploadRecording
 import io.github.dxegp.d3d12.command.D3D12TerrainPreparedFacts
+import io.github.dxegp.d3d12.command.D3D12TerrainBatch
 
 object D3D12MeshDrawCapture {
+    internal interface FrameTerrain {
+        var terrainBatches: Map<ChunkSectionLayer, List<Batch>>
+    }
+
+    internal interface TerrainPass {
+        fun drawTerrainLayer(batches: List<Batch>)
+    }
+
+    internal class Extraction(private val previous: Map<ChunkSectionLayer, List<Batch>> = emptyMap()) {
+        private class PageDraws(val previous: Batch?) {
+            var count = 0
+            var changed: ArrayList<DrawSnapshot>? = null
+
+            fun add(x: Int, y: Int, z: Int, visibility: Float, geometry: D3D12SectionGeometry.LayerUpload,
+                vertex: TerrainGeometryAllocations.Allocation, baseVertex: Int) {
+                val old = previous?.draws?.getOrNull(count)
+                if (old != null && old.geometry === geometry && old.vertexAllocation === vertex &&
+                    old.section.x() == x && old.section.y() == y && old.section.z() == z &&
+                    old.section.visibility().toRawBits() == visibility.toRawBits()) {
+                    changed?.add(old)
+                } else {
+                    val list = changed ?: ArrayList<DrawSnapshot>(maxOf(count + 1, previous?.drawCount ?: 8)).also {
+                        if (count > 0) it.addAll(checkNotNull(previous).draws.subList(0, count))
+                        changed = it
+                    }
+                    list.add(DrawSnapshot(baseVertex, DynamicGpuData.ChunkSectionInfo(x, y, z, visibility), geometry, vertex))
+                }
+                count++
+            }
+
+            fun batch(): Batch = changed?.let { Batch(it.toList()) } ?: checkNotNull(previous).let {
+                if (count == it.drawCount) it else Batch(it.draws.take(count))
+            }
+        }
+
+        private val draws = EnumMap<ChunkSectionLayer, LinkedHashMap<GpuBuffer, PageDraws>>(
+            ChunkSectionLayer::class.java)
+
+        fun add(layer: ChunkSectionLayer, x: Int, y: Int, z: Int, visibility: Float,
+            geometry: D3D12SectionGeometry.LayerUpload, vertex: TerrainGeometryAllocations.Allocation) {
+            val stride = D3D12MeshletBuilder.VERTEX_STRIDE.toLong()
+            require(geometry.layer == layer.name && vertex.offset % stride == 0L)
+            vertex.requireRange(vertex.buffer, vertex.offset, geometry.vertexBytes.toLong())
+            val group = draws.getOrPut(layer) { LinkedHashMap() }.getOrPut(vertex.buffer) {
+                PageDraws(previous[layer]?.firstOrNull { it.vertexBuffer === vertex.buffer })
+            }
+            retainExtractionRead(vertex)
+            group.add(x, y, z, visibility, geometry, vertex, Math.toIntExact(vertex.offset / stride))
+        }
+
+        fun batches(): Map<ChunkSectionLayer, List<Batch>> = draws.mapValues { (_, groups) ->
+            groups.values.map { it.batch() }
+        }
+    }
+
     internal data class TerrainBatchFacts(
         val layer: String,
         val drawFacts: List<TerrainDrawFact>,
@@ -124,9 +185,8 @@ object D3D12MeshDrawCapture {
     private class TerrainOrderedSelection(draws: List<DrawSnapshot>, facts: List<TerrainDrawFact>) :
         AbstractList<TerrainCommandSelection>(), java.util.RandomAccess {
         private val entries = draws.mapIndexed { index, draw ->
-            val command = draw.command
-            TerrainCommandSelection(facts[index], command.indexCount(), command.instanceCount(),
-                command.firstIndex(), command.baseVertex(), command.baseInstance(), draw.section.visibility().toRawBits())
+            TerrainCommandSelection(facts[index], draw.geometry.indexCount, 1,
+                0, draw.baseVertex, index, draw.section.visibility().toRawBits())
         }
         private val structuralHash = entries.hashCode()
 
@@ -156,28 +216,89 @@ object D3D12MeshDrawCapture {
     }
 
     internal data class DrawSnapshot(
-        val command: DynamicGpuData.IndexedDraw,
+        val baseVertex: Int,
         val section: DynamicGpuData.ChunkSectionInfo,
         val geometry: D3D12SectionGeometry.LayerUpload,
-        val geometryReads: TerrainGeometryAllocations.DrawReads,
+        val vertexAllocation: TerrainGeometryAllocations.Allocation,
     )
 
-    class Batch internal constructor(draws: List<DrawSnapshot>) {
+    internal class Batch internal constructor(draws: List<DrawSnapshot>) : D3D12TerrainBatch {
         internal val draws: List<DrawSnapshot> = Collections.unmodifiableList(draws)
+        override val vertexBuffer: GpuBuffer get() = draws.first().vertexAllocation.buffer
         internal val geometries: List<D3D12SectionGeometry.LayerUpload>
         internal val layer: String?
         internal val meshletCount: Int?
         internal val requiredVertexBytes: Long
-        val drawCount: Int get() = draws.size
+        override val drawCount: Int get() = draws.size
         val quadsPerMeshlet: Int
-        internal val terrainDrawFacts: List<TerrainDrawFact>
+        private var cachedDrawFacts: List<TerrainDrawFact>? = null
+        internal val terrainDrawFacts: List<TerrainDrawFact> get() = synchronized(this) {
+            if (primitiveCount == 0) return@synchronized emptyList()
+            cachedDrawFacts ?: run {
+                var primitiveBase = 0
+                Collections.unmodifiableList(draws.map { draw ->
+                    val geometry = draw.geometry
+                    val primitives = Math.multiplyExact(geometry.quadCount, 2)
+                    TerrainDrawFact(draw.section.x(), draw.section.y(), draw.section.z(), geometry.layer,
+                        geometry.generation, primitiveBase, primitives, geometry.quadCount).also { primitiveBase += primitives }
+                }).also { cachedDrawFacts = it }
+            }
+        }
         internal val primitiveCount: Int
-        internal val facts: TerrainBatchFacts?
+        internal val facts: TerrainBatchFacts? get() {
+            val commonLayer = layer ?: return null
+            val total = meshletCount ?: return null
+            if (primitiveCount == 0) return null
+            return TerrainBatchFacts(commonLayer, terrainDrawFacts, total, quadsPerMeshlet, primitiveCount, requiredVertexBytes)
+        }
         private var orderedSelection: List<TerrainCommandSelection>? = null
         private var exactReadSetVertexBuffer: GpuBuffer? = null
         private var exactReadSetVertexOffset = -1L
         private var exactReadSetDescriptorGeneration = 0L
         private var exactReadSetValue: TerrainExactReadSet? = null
+        private var descriptors: D3D12MeshletResidency.PreparedDescriptors? = null
+        private var recordedTables: BatchTables? = null
+        private var packedSections: ByteArray? = null
+        private val vertexReads = GeometryReadGroup(draws.map { it.vertexAllocation })
+        private var validatedVertexOffset = -1L
+
+        internal fun prepareTables(layer: String, vertex: GpuBuffer, vertexOffset: Long, ctx: Long,
+            staging: D3D12TransientMemory, residency: D3D12MeshletResidency): BatchTables? {
+            if (this.layer != layer || this.vertexBuffer !== vertex || vertexOffset < 0L) return null
+            val count = meshletCount ?: return null
+            val recording = staging.currentUploadRecording
+            check(recording.context == ctx)
+            val meshlets = residency.prepare(ctx, staging, geometries, descriptors)
+            if (meshlets !== descriptors) packedSections = null
+            descriptors = meshlets
+            recordedTables?.let { if (it.recording === recording && it.descriptors === meshlets &&
+                it.vertexOffset == vertexOffset) return it }
+            retainGeometryReads(staging, vertex, vertexOffset)
+            val length = drawCount * 40L
+            require(length <= Int.MAX_VALUE)
+            val sections = staging.writeIntoStagingBlock(length, 256L) { destination ->
+                val packed = packedSections
+                if (packed != null) {
+                    destination.put(packed)
+                } else {
+                    val table = (if (recordedTables?.descriptors === meshlets) ByteBuffer.allocate(length.toInt())
+                        else destination).order(ByteOrder.LITTLE_ENDIAN)
+                    for ([index, draw] in draws.withIndex()) {
+                        table.putInt(draw.baseVertex).putInt(draw.baseVertex / D3D12MeshletBuilder.VERTICES_PER_QUAD)
+                        table.putInt(meshlets.offset(draw.geometry)).putInt(draw.geometry.meshlets.size)
+                        table.putInt(draw.section.x()).putInt(draw.section.y()).putInt(draw.section.z())
+                        table.putFloat(draw.section.visibility()).putInt(index).putInt(if (draw.geometry.bounded) 1 else 0)
+                    }
+                    if (table !== destination) {
+                        packedSections = table.array()
+                        destination.put(table.array())
+                    }
+                }
+                length
+            }.getOrThrow().first
+            return BatchTables(sections, meshlets.buffer.slice(), drawCount, count, meshlets, recording, vertexOffset)
+                .also { recordedTables = it }
+        }
         internal val commandSelections: List<TerrainCommandSelection>
             get() = synchronized(this) {
                 orderedSelection ?: TerrainOrderedSelection(draws, terrainDrawFacts).also { orderedSelection = it }
@@ -189,9 +310,9 @@ object D3D12MeshDrawCapture {
                 exactReadSetVertexOffset == vertexOffset && exactReadSetDescriptorGeneration == descriptors.generation
             }?.let { return@synchronized it }
             val geometry = draws.mapIndexed { index, draw ->
-                val allocation = draw.geometryReads.vertex
+                val allocation = draw.vertexAllocation
                 val offset = Math.addExact(vertexOffset,
-                    Math.multiplyExact(draw.command.baseVertex().toLong(), D3D12MeshletBuilder.VERTEX_STRIDE.toLong()))
+                    Math.multiplyExact(draw.baseVertex.toLong(), D3D12MeshletBuilder.VERTEX_STRIDE.toLong()))
                 try {
                     allocation.requireRange(vertexBuffer, offset, draw.geometry.vertexBytes.toLong())
                 } catch (failure: TerrainGeometryReadFailure.RangeMismatch) {
@@ -201,12 +322,11 @@ object D3D12MeshDrawCapture {
                     ?: return@synchronized TerrainExactReadSet.Unavailable(TerrainExactReadSet.Reason.GEOMETRY_OWNER_UNAVAILABLE, index)
                 TerrainGeometryReadFact(index, allocation.generation, allocation.owner.identity,
                     buffer.handle(), offset, draw.geometry.vertexBytes.toLong(), allocation.byteLength,
-                    allocation.capacity, draw.command.baseVertex(), draw.command.indexCount(), draw.command.instanceCount(),
-                    draw.command.firstIndex(), draw.command.baseInstance(),
+                    allocation.capacity, draw.baseVertex, draw.geometry.indexCount, 1, 0, index,
                     terrainDrawFacts[index])
             }
             val meshlets = draws.mapIndexed { index, draw ->
-                val range = descriptors.ranges[draw.geometry]
+                val range = descriptors.range(draw.geometry)
                     ?: return@synchronized TerrainExactReadSet.Unavailable(TerrainExactReadSet.Reason.MESHLET_RANGE_UNAVAILABLE, index)
                 if (descriptors.generation <= 0L || range.descriptorOffset < 0 ||
                     range.descriptorCount != draw.geometry.meshlets.size || range.byteLength <= 0L ||
@@ -224,27 +344,27 @@ object D3D12MeshDrawCapture {
             }
         }
 
-        fun retainGeometryReads(staging: D3D12TransientMemory, vertexBuffer: GpuBuffer, vertexOffset: Long) {
-            for (draw in draws) {
-                val allocation = draw.geometryReads.vertex
-                val offset = Math.addExact(vertexOffset,
-                    Math.multiplyExact(draw.command.baseVertex().toLong(), D3D12MeshletBuilder.VERTEX_STRIDE.toLong()))
-                allocation.requireRange(vertexBuffer, offset, draw.geometry.vertexBytes.toLong())
-                transferRead(staging, allocation)
+        private fun retainGeometryReads(staging: D3D12TransientMemory, vertexBuffer: GpuBuffer, vertexOffset: Long) {
+            if (validatedVertexOffset != vertexOffset) {
+                for (draw in draws) {
+                    val offset = Math.addExact(vertexOffset,
+                        Math.multiplyExact(draw.baseVertex.toLong(), D3D12MeshletBuilder.VERTEX_STRIDE.toLong()))
+                    draw.vertexAllocation.requireRange(vertexBuffer, offset, draw.geometry.vertexBytes.toLong())
+                }
+                validatedVertexOffset = vertexOffset
             }
+            staging.retainOriginalDrawRead(vertexReads, vertexReads::acquire)
         }
 
         init {
-            val uniqueGeometries = linkedSetOf<D3D12SectionGeometry.LayerUpload>()
+            val uniqueGeometries = ReferenceLinkedOpenHashSet<D3D12SectionGeometry.LayerUpload>(draws.size)
             var commonLayer = draws.firstOrNull()?.geometry?.layer
             var maximumQuads = 0
             var meshletTotal = 0L
             var vertexBytes = 0L
             var valid = drawCount <= 65535 * 64
             var primitiveBase = 0
-            val drawFacts = ArrayList<TerrainDrawFact>(draws.size)
             for (draw in draws) {
-                val command = draw.command
                 val geometry = draw.geometry
                 if (uniqueGeometries.add(geometry)) {
                     maximumQuads = maxOf(maximumQuads, geometry.maximumMeshletQuads)
@@ -253,14 +373,11 @@ object D3D12MeshDrawCapture {
                 val count = geometry.meshlets.size
                 val quadCount = geometry.quadCount
                 val primitiveCountForDraw = Math.multiplyExact(quadCount, 2)
-                drawFacts += TerrainDrawFact(draw.section.x(), draw.section.y(), draw.section.z(),
-                    geometry.layer, geometry.generation, primitiveBase, primitiveCountForDraw, quadCount)
                 primitiveBase = Math.addExact(primitiveBase, primitiveCountForDraw)
                 meshletTotal += count
                 vertexBytes = maxOf(vertexBytes,
-                    command.baseVertex().toLong() * D3D12MeshletBuilder.VERTEX_STRIDE + geometry.vertexBytes)
-                if (count == 0 || count > 65535 * 64 || command.instanceCount() != 1 ||
-                    command.indexCount() != geometry.indexCount || command.baseVertex() < 0) valid = false
+                    draw.baseVertex.toLong() * D3D12MeshletBuilder.VERTEX_STRIDE + geometry.vertexBytes)
+                if (count == 0 || count > 65535 * 64 || draw.baseVertex < 0) valid = false
             }
             geometries = uniqueGeometries.toList()
             layer = commonLayer
@@ -269,33 +386,33 @@ object D3D12MeshDrawCapture {
             requiredVertexBytes = vertexBytes
             quadsPerMeshlet = when { maximumQuads > 32 -> 64; maximumQuads > 16 -> 32; else -> 16 }
             if (primitiveBase <= 0) valid = false
-            terrainDrawFacts = if (valid) Collections.unmodifiableList(drawFacts) else emptyList()
             primitiveCount = if (valid) primitiveBase else 0
-            facts = if (valid && commonLayer != null && meshletCount != null)
-                TerrainBatchFacts(commonLayer, terrainDrawFacts, meshletCount, quadsPerMeshlet,
-                    primitiveCount, requiredVertexBytes)
-            else null
         }
 
     }
 
     internal class BatchTables(val sections: GpuBufferSlice, val meshlets: GpuBufferSlice, val sectionCount: Int,
                       val meshletCount: Int, val descriptors: D3D12MeshletResidency.PreparedDescriptors,
-                      val descriptorOffsets: IntArray?)
+                      val recording: D3D12UploadRecording, val vertexOffset: Long)
 
-    private data class CommandRange(val offset: Long, val length: Long)
+    private class ExtractionRead(val lease: TerrainGeometryAllocations.ReadLease, var frame: Long)
 
-    private val captured = IdentityHashMap<DynamicGpuData.IndexedDraw, DrawSnapshot>()
-    private val batches = IdentityHashMap<GpuBuffer, MutableMap<CommandRange, Batch>>()
-    private val extractionReads = IdentityHashMap<TerrainGeometryAllocations.Allocation, TerrainGeometryAllocations.ReadLease>()
+    private val extractionReadsByAllocation = IdentityHashMap<TerrainGeometryAllocations.Allocation, ExtractionRead>()
+    private var extractionReads = ArrayList<ExtractionRead>()
+    private var extractionFrame = 0L
+    private var extractionActive = false
     private val bufferReads = IdentityHashMap<GpuBuffer, MutableList<TerrainGeometryAllocations.Allocation>>()
     private val readGroups = IdentityHashMap<GpuBuffer, GeometryReadGroup>()
 
-    private class GeometryReadGroup(val allocations: List<TerrainGeometryAllocations.Allocation>) {
+    private class GeometryReadGroup(private val allocations: List<TerrainGeometryAllocations.Allocation>) {
+        private val owner = allocations.firstOrNull()?.owner
+        private val mixed = if (allocations.any { it.owner !== owner }) allocations.groupBy { it.owner } else null
+
         fun acquire(): AutoCloseable {
-            val leases = ArrayList<TerrainGeometryAllocations.ReadLease>(allocations.size)
+            val byOwner = mixed ?: return checkNotNull(owner).retainGroup(allocations)
+            val leases = ArrayList<AutoCloseable>(byOwner.size)
             try {
-                for (allocation in allocations) leases += allocation.retainRead()
+                for ([owner, group] in byOwner) leases += owner.retainGroup(group)
             } catch (failure: Throwable) {
                 for (lease in leases) lease.close()
                 throw failure
@@ -304,54 +421,90 @@ object D3D12MeshDrawCapture {
         }
     }
 
-    fun beginFrame() {
-        val previous = synchronized(this) {
-            captured.clear()
-            batches.clear()
-            bufferReads.clear()
-            readGroups.clear()
-            extractionReads.values.toList().also { extractionReads.clear() }
-        }
-        for (lease in previous) lease.close()
+    @Synchronized
+    fun beginExtraction() {
+        check(!extractionActive) { "Terrain extraction is already active" }
+        extractionActive = true
+        extractionFrame++
+        bufferReads.clear()
+        readGroups.clear()
     }
 
-    fun captureDraw(command: DynamicGpuData.IndexedDraw,
-                    geometry: D3D12SectionGeometry.LayerUpload?,
-                    sections: List<DynamicGpuData.ChunkSectionInfo>,
-                    geometryReads: TerrainGeometryAllocations.DrawReads?) {
-        if (geometryReads == null) return
-        val retained = ArrayList<TerrainGeometryAllocations.ReadLease>(geometryReads.allocations.size)
-        try {
-            for (allocation in geometryReads.allocations) retained += allocation.retainRead()
-        } catch (failure: Throwable) {
-            for (lease in retained) lease.close()
-            throw failure
-        }
-        var duplicate: ArrayList<TerrainGeometryAllocations.ReadLease>? = null
-        try {
-            val section = sections.getOrNull(command.baseInstance())
-            if (geometry != null) geometryReads.vertex.requireRange(geometryReads.vertex.buffer,
-                geometryReads.vertex.offset, geometry.vertexBytes.toLong())
-            synchronized(this) {
-                for (lease in retained) {
-                    if (extractionReads.containsKey(lease.allocation)) {
-                        (duplicate ?: ArrayList<TerrainGeometryAllocations.ReadLease>(1).also { duplicate = it }) += lease
-                    }
-                    else {
-                        extractionReads[lease.allocation] = lease
-                        bufferReads.getOrPut(lease.allocation.buffer) { ArrayList() } += lease.allocation
-                        readGroups.remove(lease.allocation.buffer)
-                    }
-                }
-                if (geometry != null && section != null) {
-                    captured[command] = DrawSnapshot(command, section, geometry, geometryReads)
+    fun finishExtraction() {
+        val unused = synchronized(this) {
+            if (!extractionActive) return
+            extractionActive = false
+            var stale: ArrayList<TerrainGeometryAllocations.ReadLease>? = null
+            var retained = 0
+            for (index in extractionReads.indices) {
+                val read = extractionReads[index]
+                if (read.frame == extractionFrame) {
+                    if (retained != index) extractionReads[retained] = read
+                    retained++
+                } else {
+                    extractionReadsByAllocation.remove(read.lease.allocation)
+                    val leases = stale ?: ArrayList<TerrainGeometryAllocations.ReadLease>().also { stale = it }
+                    leases += read.lease
                 }
             }
-        } catch (failure: Throwable) {
-            for (lease in retained) lease.close()
-            throw failure
+            if (stale != null) extractionReads.subList(retained, extractionReads.size).clear()
+            stale
         }
-        duplicate?.forEach(TerrainGeometryAllocations.ReadLease::close)
+        if (unused != null) for (lease in unused) lease.close()
+    }
+
+    fun clearExtractionReads() {
+        val reads = synchronized(this) {
+            extractionActive = false
+            extractionReads.also {
+                extractionReads = ArrayList()
+                extractionReadsByAllocation.clear()
+                bufferReads.clear()
+                readGroups.clear()
+            }
+        }
+        for (read in reads) read.lease.close()
+    }
+
+    internal fun retainExtractionReads(allocations: List<TerrainGeometryAllocations.Allocation>) {
+        for (allocation in allocations) retainExtractionRead(allocation)
+    }
+
+    private fun retainExtractionRead(allocation: TerrainGeometryAllocations.Allocation) {
+        val frame = synchronized(this) {
+            check(extractionActive) { "Terrain extraction is not active" }
+            extractionReadsByAllocation[allocation]?.let { read ->
+                registerExtractionRead(read)
+                return
+            }
+            extractionFrame
+        }
+        val lease = allocation.retainRead()
+        var adopted = false
+        try {
+            synchronized(this) {
+                check(extractionActive && frame == extractionFrame) { "Terrain extraction ended while acquiring a read" }
+                extractionReadsByAllocation[allocation]?.let { read ->
+                    registerExtractionRead(read)
+                    return
+                }
+                val read = ExtractionRead(lease, frame - 1L)
+                registerExtractionRead(read)
+                extractionReads += read
+                extractionReadsByAllocation[allocation] = read
+                adopted = true
+            }
+        } finally {
+            if (!adopted) lease.close()
+        }
+    }
+
+    private fun registerExtractionRead(read: ExtractionRead) {
+        if (read.frame == extractionFrame) return
+        val allocation = read.lease.allocation
+        bufferReads.getOrPut(allocation.buffer) { ArrayList() } += allocation
+        readGroups.remove(allocation.buffer)
+        read.frame = extractionFrame
     }
 
     fun retainOriginalDrawReads(staging: D3D12TransientMemory, vertexBuffer: GpuBuffer?, indexBuffer: GpuBuffer?) {
@@ -367,80 +520,4 @@ object D3D12MeshDrawCapture {
         } ?: return
         staging.retainOriginalDrawRead(group, group::acquire)
     }
-
-    private fun transferRead(staging: D3D12TransientMemory, allocation: TerrainGeometryAllocations.Allocation) {
-        staging.retainOriginalDrawRead(allocation, allocation::retainRead)
-    }
-
-    @Synchronized
-    fun captureBatches(commands: Array<GpuBufferSlice>, groups: List<List<DynamicGpuData.IndexedDraw>>) {
-        groups@ for (groupIndex in 0 until minOf(commands.size, groups.size)) {
-            val draws = groups[groupIndex]
-            if (draws.isEmpty()) continue
-            val snapshots = ArrayList<DrawSnapshot>(draws.size)
-            for (draw in draws) snapshots.add(captured[draw] ?: continue@groups)
-            val slice = commands[groupIndex]
-            check(slice.length() == draws.size.toLong() * INDEXED_COMMAND_BYTES) {
-                "Terrain command range does not match its captured draw count"
-            }
-            val range = CommandRange(slice.offset(), slice.length())
-            batches.getOrPut(slice.buffer()) { mutableMapOf() }[range] =
-                Batch(snapshots)
-        }
-        captured.clear()
-    }
-
-    @Synchronized
-    fun batch(commands: GpuBufferSlice): Batch? {
-        val ranges = batches[commands.buffer()] ?: return null
-        val range = CommandRange(commands.offset(), commands.length())
-        ranges[range]?.let { return it }
-        if (range.length <= 0L || range.length % INDEXED_COMMAND_BYTES != 0L) return null
-        val source = ranges.entries.firstOrNull { (capturedRange, _) ->
-            val relativeOffset = range.offset - capturedRange.offset
-            relativeOffset >= 0L && relativeOffset % INDEXED_COMMAND_BYTES == 0L &&
-                relativeOffset <= capturedRange.length && range.length <= capturedRange.length - relativeOffset
-        } ?: return null
-        val firstDraw = ((range.offset - source.key.offset) / INDEXED_COMMAND_BYTES).toInt()
-        val drawCount = (range.length / INDEXED_COMMAND_BYTES).toInt()
-        return Batch(source.value.draws.subList(firstDraw, firstDraw + drawCount)).also { ranges[range] = it }
-    }
-
-    internal fun facts(commands: GpuBufferSlice): TerrainBatchFacts? = batch(commands)?.facts
-
-    internal fun buildTables(batch: Batch, layer: String, vertexSliceOffset: Long, ctx: Long,
-                    staging: D3D12TransientMemory, residency: D3D12MeshletResidency,
-                    descriptorOffsets: IntArray?): BatchTables? {
-        if (vertexSliceOffset < 0L || batch.layer != layer) return null
-        val meshletCount = batch.meshletCount ?: return null
-        val dynamicBytes = batch.drawCount * 40L
-        if (dynamicBytes > Int.MAX_VALUE) return null
-        require(descriptorOffsets == null || descriptorOffsets.size == batch.drawCount)
-
-        val descriptors = residency.prepare(ctx, staging, batch.geometries)
-        val sectionsSlice = staging.writeIntoStagingBlock(dynamicBytes, 256L) { destination ->
-            val sections = destination.order(ByteOrder.LITTLE_ENDIAN)
-            for (drawIndex in batch.draws.indices) {
-                val draw = batch.draws[drawIndex]
-                val baseVertex = draw.command.baseVertex()
-                sections.putInt(baseVertex)
-                sections.putInt(baseVertex / D3D12MeshletBuilder.VERTICES_PER_QUAD)
-                val descriptorOffset = descriptors.offset(draw.geometry)
-                descriptorOffsets?.set(drawIndex, descriptorOffset)
-                sections.putInt(descriptorOffset)
-                sections.putInt(draw.geometry.meshlets.size)
-                sections.putInt(draw.section.x())
-                sections.putInt(draw.section.y())
-                sections.putInt(draw.section.z())
-                sections.putFloat(draw.section.visibility())
-                sections.putInt(drawIndex)
-                sections.putInt(if (draw.geometry.bounded) 1 else 0)
-            }
-            dynamicBytes
-        }.getOrThrow().first
-        return BatchTables(sectionsSlice, descriptors.buffer.slice(), batch.drawCount, meshletCount,
-            descriptors, descriptorOffsets)
-    }
-
-    private const val INDEXED_COMMAND_BYTES = 5L * Int.SIZE_BYTES
 }

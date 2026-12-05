@@ -8,11 +8,14 @@ import com.llamalad7.mixinextras.sugar.ref.LocalRef
 import com.mojang.blaze3d.pipeline.PipelineCache
 import com.mojang.blaze3d.systems.RenderSystem
 import com.mojang.renderpearl.api.device.GpuDevice
+import com.mojang.renderpearl.api.pipeline.RenderPipeline
 import com.mojang.renderpearl.api.pipeline.ShaderSource
 import io.github.dxegp.d3d12.device.D3D12Device
 import io.github.dxegp.d3d12.command.D3D12CommandEncoderBackend
 import io.github.dxegp.d3d12.shader.D3D12PipelineReloadRequest
 import io.github.dxegp.d3d12.shader.FrontendReloadInstall
+import io.github.dxegp.render.compilation.ShaderSourceHandoff
+import io.github.dxegp.render.compilation.VanillaPipelineCompiler
 import net.minecraft.client.renderer.RenderPipelines
 import net.minecraft.client.renderer.ShaderManager
 import org.spongepowered.asm.mixin.Mixin
@@ -21,12 +24,27 @@ import org.spongepowered.asm.mixin.injection.At
 import org.spongepowered.asm.mixin.injection.Inject
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable
 import java.util.concurrent.CompletableFuture
+import java.util.concurrent.CancellationException
 import java.util.concurrent.CompletionStage
 import java.util.concurrent.Executor
 import java.util.function.Function
 
 @Mixin(ShaderManager::class)
 abstract class ShaderManagerPipelineReloadMixin {
+    private companion object {
+        @JvmStatic
+        @WrapOperation(method = ["lambda\$reload\$1"], at = [
+            At(value = "INVOKE", target = "Lnet/minecraft/client/renderer/RenderPipelines;requiredPipelines()Ljava/util/List;"),
+            At(value = "INVOKE", target = "Lnet/minecraft/client/renderer/RenderPipelines;optionalPipelines()Ljava/util/List;"),
+        ])
+        private fun illusionStartupPipelines(original: Operation<List<RenderPipeline>>,
+            @Local(argsOnly = true) device: GpuDevice): List<RenderPipeline> {
+            val pipelines = original.call()
+            val backend = (device as? FrontendGpuDeviceBackendAccessor)?.illusionBackend()
+            return if (backend is D3D12Device) pipelines.filter(VanillaPipelineCompiler::isStartupPipeline) else pipelines
+        }
+    }
+
     @WrapOperation(method = ["reload"], at = [At(value = "INVOKE",
         target = "Ljava/util/concurrent/CompletableFuture;thenComposeAsync(Ljava/util/function/Function;Ljava/util/concurrent/Executor;)Ljava/util/concurrent/CompletableFuture;")])
     private fun illusionStageReload(
@@ -42,12 +60,14 @@ abstract class ShaderManagerPipelineReloadMixin {
         val pipelines = backend.pipelines
         val request = pipelines.requestPipelineReload()
         cleanup.set(Runnable { pipelines.abortPipelineReloadRequest(request) })
+        val handoff = ShaderSourceHandoff(configs)
         val staged = Function<ShaderManager.Configs, CompletionStage<Any>> { source ->
+            if (!handoff.claim()) throw CancellationException("Shader reload was revoked before staging")
             val reload = try {
                 pipelines.beginPipelineReload(D3D12PipelineReloadRequest(source, RenderPipelines.requiredPipelines(),
                     RenderPipelines.optionalPipelines(), request))
             } catch (failure: Throwable) {
-                source.close()
+                try { source.close() } catch (cleanupFailure: Throwable) { failure.addSuppressed(cleanupFailure) }
                 throw failure
             }
             try {
@@ -62,7 +82,14 @@ abstract class ShaderManagerPipelineReloadMixin {
                 throw failure
             }
         }
-        return original.call(configs, staged, executor)
+        val result = try {
+            original.call(configs, staged, executor)
+        } catch (failure: Throwable) {
+            handoff.releaseUnclaimed(failure)
+            throw failure
+        }
+        result.whenComplete { _, failure -> if (failure != null) handoff.releaseUnclaimed(failure) }
+        return result
     }
 
     @WrapOperation(method = ["apply"], at = [At(value = "NEW",

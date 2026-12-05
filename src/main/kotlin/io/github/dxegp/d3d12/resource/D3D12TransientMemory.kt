@@ -18,6 +18,11 @@ class D3D12TransientMemory(private val ctx: Long, private val ensureListOpen: Ru
     }
     private val uploadReads = SubmissionRetirement<D3D12UploadSubmissionLease>(::isComplete) { it.close() }
     private var uploadRecording: D3D12UploadRecording? = null
+    internal val currentUploadRecording: D3D12UploadRecording
+        get() {
+            check(!closed) { "D3D12TransientMemory is closed" }
+            return uploadRecording ?: D3D12UploadRecording(ctx).also { uploadRecording = it }
+        }
     private val mapped = uploadArena(4096L)
     private val staging = uploadArena(512L * 1024L)
 
@@ -166,7 +171,7 @@ class D3D12TransientMemory(private val ctx: Long, private val ensureListOpen: Ru
         check(!closed) { "D3D12TransientMemory is closed" }
         val buffer = slice.buffer() as? D3D12GpuBuffer
             ?: return D3D12UploadRead.Unavailable(D3D12UploadRead.Reason.OWNER_UNAVAILABLE)
-        val recording = uploadRecording ?: D3D12UploadRecording(ctx).also { uploadRecording = it }
+        val recording = currentUploadRecording
         val read = buffer.retainUploadRead(slice.offset(), slice.length(), recording)
         if (read is D3D12UploadRead.Available) {
             val lease = checkNotNull(read.submissionLease)

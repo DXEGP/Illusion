@@ -12,6 +12,7 @@ $classpath = @($productionClasses, (Join-Path $projectRoot 'build/classes/java/m
     (& "$PSScriptRoot/../terrain_validation/runtime-classpath.ps1")) -join ';'
 $sources = @((Join-Path $projectRoot 'src/main/kotlin/io/github/dxegp/render/terrain/mesh/D3D12MeshDrawCapture.kt'),
     (Join-Path $projectRoot 'src/main/kotlin/io/github/dxegp/render/terrain/mesh/TerrainGeometryAllocations.kt'),
+    (Join-Path $projectRoot 'src/main/kotlin/io/github/dxegp/render/terrain/mesh/D3D12TerrainVertexPages.kt'),
     (Join-Path $projectRoot 'src/main/kotlin/io/github/dxegp/render/terrain/mesh/D3D12TerrainWorkGraph.kt'),
     (Join-Path $PSScriptRoot 'TerrainCommandRangesProbe.kt'))
 $javaPath = 'C:/Program Files/GraalVM/JDKs/25.1/bin/java.exe'

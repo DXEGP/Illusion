@@ -25,8 +25,7 @@ interface TerrainGeometryAllocationOwner {
 }
 
 interface TerrainGeometryExtractionSource {
-    fun captureTerrainGeometryReads(mesh: SectionMesh, layer: ChunkSectionLayer,
-        slice: SectionRenderDispatcher.RenderSectionBufferSlice, customIndexBytes: Long): TerrainGeometryAllocations.DrawReads?
+    val terrainGeometryDispatcher: TerrainGeometryAllocations.Dispatcher?
 }
 
 class TerrainGeometryAllocations(private val lock: ReentrantLock) {
@@ -74,22 +73,18 @@ class TerrainGeometryAllocations(private val lock: ReentrantLock) {
         }
     }
 
-    class DrawReads(val vertex: Allocation, val index: Allocation?, val indexByteLength: Long) {
-        val allocations: List<Allocation> = if (index == null) listOf(vertex) else listOf(vertex, index)
-    }
-
     class Dispatcher(private val lock: ReentrantLock) {
         private class Layer {
             var vertex: UberGpuBuffer<SectionMesh>? = null
             var index: UberGpuBuffer<SectionMesh>? = null
         }
 
-        private val layers = mutableMapOf<ChunkSectionLayer, Layer>()
+        private val layers = arrayOfNulls<Layer>(ChunkSectionLayer.entries.size)
 
         fun attachBuffer(layer: ChunkSectionLayer, buffer: UberGpuBuffer<SectionMesh>) {
             val adapter = buffer as TerrainGeometryAllocationOwner
             adapter.attachTerrainGeometryAllocations(lock)
-            val buffers = layers.getOrPut(layer) { Layer() }
+            val buffers = layers[layer.ordinal] ?: Layer().also { layers[layer.ordinal] = it }
             when (adapter.terrainGeometryBufferUsage) {
                 GpuBuffer.USAGE_VERTEX -> buffers.vertex = buffer
                 GpuBuffer.USAGE_INDEX -> buffers.index = buffer
@@ -97,11 +92,18 @@ class TerrainGeometryAllocations(private val lock: ReentrantLock) {
             }
         }
 
+        fun compactAllocation(mesh: SectionMesh, layer: ChunkSectionLayer, draw: SectionMesh.SectionDraw): Allocation? {
+            check(lock.isHeldByCurrentThread) { "Terrain extraction must hold dispatcher copyLock" }
+            val buffers = layers[layer.ordinal] ?: return null
+            if (draw.hasCustomIndexBuffer() && buffers.index?.getAllocation(mesh) == null) return null
+            return (buffers.vertex as? D3D12TerrainVertexBuffer)?.compactAllocation(mesh)
+        }
+
         fun captureReads(mesh: SectionMesh, layer: ChunkSectionLayer,
-            slice: SectionRenderDispatcher.RenderSectionBufferSlice, customIndexBytes: Long): DrawReads? {
+            slice: SectionRenderDispatcher.RenderSectionBufferSlice, customIndexBytes: Long): List<Allocation>? {
             if (slice.vertexBuffer() !is D3D12GpuBuffer) return null
             check(lock.isHeldByCurrentThread) { "Terrain extraction must hold dispatcher copyLock" }
-            val buffers = layers[layer] ?: throw TerrainGeometryReadFailure.MissingAllocation("No terrain heaps for $layer")
+            val buffers = layers[layer.ordinal] ?: throw TerrainGeometryReadFailure.MissingAllocation("No terrain heaps for $layer")
             val vertex = findAllocation(buffers.vertex, mesh, layer, "vertex")
             vertex.requireRange(slice.vertexBuffer(), slice.vertexBufferOffset(), vertex.byteLength)
             val index = if (customIndexBytes > 0L) {
@@ -111,7 +113,7 @@ class TerrainGeometryAllocations(private val lock: ReentrantLock) {
                 allocation.requireRange(buffer, slice.indexBufferOffset(), customIndexBytes)
                 allocation
             } else null
-            return DrawReads(vertex, index, customIndexBytes)
+            return if (index == null) listOf(vertex) else listOf(vertex, index)
         }
 
         private fun findAllocation(buffer: UberGpuBuffer<SectionMesh>?, mesh: SectionMesh,
@@ -171,16 +173,43 @@ class TerrainGeometryAllocations(private val lock: ReentrantLock) {
     }
 
     private fun retainRead(allocation: Allocation): ReadLease = lock.withLock {
-        if (allocation.retired && allocation.references == 0 || !allocations.containsKey(allocation.allocation)) {
+        incrementRead(allocation)
+        ReadLease(allocation)
+    }
+
+    internal fun retainGroup(group: List<Allocation>): AutoCloseable = lock.withLock {
+        var retained = 0
+        try {
+            for (allocation in group) {
+                require(allocation.owner === this)
+                incrementRead(allocation)
+                retained++
+            }
+        } catch (failure: Throwable) {
+            for (index in 0 until retained) decrementRead(group[index])
+            throw failure
+        }
+        AutoCloseable {
+            lock.withLock {
+                for (index in 0 until retained) decrementRead(group[index])
+                retained = 0
+            }
+        }
+    }
+
+    private fun incrementRead(allocation: Allocation) {
+        if (allocation.retired && allocation.references == 0 || allocations[allocation.allocation] !== allocation) {
             throw TerrainGeometryReadFailure.RetiredAllocation("Terrain allocation ${allocation.generation} has retired")
         }
         allocation.references = Math.incrementExact(allocation.references)
-        ReadLease(allocation)
     }
 
     private fun releaseRead(lease: ReadLease) = lock.withLock {
         if (!lease.markClosed()) return@withLock
-        val allocation = lease.allocation
+        decrementRead(lease.allocation)
+    }
+
+    private fun decrementRead(allocation: Allocation) {
         check(allocation.references > 0)
         allocation.references--
         if (allocation.references == 0 && allocation.retired) freeAllocation(allocation)

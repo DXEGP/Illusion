@@ -18,15 +18,10 @@ JSON/manifest 归 shader 业务适配层所有，FFM 只传输数据。必需资
 
 导出数量随实现变化，不以历史计数作为 ABI 一致性的证据。校验对象是当前头文件、JVM 绑定与运行中 DLL 的版本和布局。
 
-当前源码 ABI 为 31。`mcdr_dx12CreateOitLaneOperationPipelineV1` 创建通过源码认证的原版 depth copy、bounds copy 和 bounds cull PSO。调用同步读取 pipeline descriptor、操作类型、程序代际和 cull 的实际 Projection binding index。PSO 保存认证结果。CPU 结构布局保持原样。该导出仍存在，但正常帧没有调用方，属于待删的残留面。
-
-`mcdr_dx12BindTerrainTileEnvelopeV1` 在注册地形 stage 前，使用同一路由的根签名创建 envelope compute PSO。DXIL 在该调用内同步消费，JVM 用 confined Arena 按实际字节数分配。route 持有 PSO，录制租约保留 route 到提交 fence。
-
-`mcdr_dx12VanillaRegisterWorldDepthV1` 在世界帧开始后、首个世界深度 clear 前同步登记实际 D32 纹理。`mcdr_dx12VanillaArmWorldDepthSeedV1` 接收同一 context、事件上限和共享预算。`mcdr_dx12VanillaSealWorldDepthSeedV1` 在 `executeOit` 入口封口。封口返回 1 表示 journal 可读，0 表示未开启，负值报告具名失败。这两个 depth seed 导出仍存在，但 JVM 已不再 arm 或 seal，正常帧恒为「未开启」。
-
-OIT records 的 CPU 描述只有 capture 与 resolve 两条：Resolve 使用 schema 3，terrain Begin/metadata/draw 使用 schema 2。执行流（V1/V2）、operation receipt、terrain stage receipt/read set、lane 管线与 normalization 的导出与布局镜像已在当前源码中删除，`OitResolveRecordsV4` 也一并移除。Resolve V3 和世界输出 schema 3 保持原布局。`copyNative` 通过 `-PmcdrNativeRoot=<MCDR 工程目录>` 选择编译产物，通过 `-PmcdrDependencyRoot=<SDK 依赖目录>` 选择运行库和许可证来源。打包时核对内嵌 DLL 与所选 Release 输出的 SHA256。
 
 FFM 不读取业务配置。JVM 计时开关由诊断域的 `RenderProfiling.enabled` 读取，命令和批次路径保留动态配置读取；配置到 native 的发布仍由 `D3D12Settings.pushToNative()` 显式执行。
+
+`jar` 和 `jarALL` 都从 `MCDR/vcpkg_installed/x64-windows/x64-windows` 打包 `bin/dxcompiler.dll`、`bin/dxil.dll` 和 `share/directx-dxc/copyright`。缺文件时 Gradle 停止打包。三份资源随 `vendor/manifest.txt` 放在内嵌核心 JAR，启动时解到 `dxrmc/`，与 `MCDR.dll` 同目录。解包逐字节比对，内容不同就替换旧文件。DXC 的两份 DLL 都成功解包后才加载 MCDR。
 
 ## 1 三层结构
 
@@ -49,25 +44,9 @@ MCDR_MeshPipelineDesc.kt
 
 ### 1.1 契约层：`mcdr_abi.h`
 
-`mcdr_dx12PrepareFramePrograms(context, generation, flags, candidateOut)` 为同代 frameprep/display/OIT 构造共同候选，成功返回 `1` 和非空独占句柄，失败保留运行态且将输出置空。`mcdr_dx12CommitFramePrograms(context, candidate)` 先验证三个域，再交换它们的 owner；成功消费候选，失败保留候选供调用者关闭。`mcdr_dx12AbortFramePrograms(candidate)` 释放未发布候选，接受空句柄，关闭后不再访问 context。非空句柄只交还一次。
+`mcdr_dx12PrepareFramePrograms(context, generation, flags, candidateOut)` 为同代 frameprep/display 构造共同候选，成功返回 `1` 和非空独占句柄，失败保留运行态且将输出置空。`mcdr_dx12CommitFramePrograms(context, candidate)` 先验证各域，再交换它们的 owner；成功消费候选，失败保留候选供调用者关闭。`mcdr_dx12AbortFramePrograms(candidate)` 释放未发布候选，接受空句柄，关闭后不再访问 context。非空句柄只交还一次。
 
 这三个入口使用 ABI 15 的具名结果分类；JVM 的 `FrameProgramsException.failure` 区分请求无效、编译失败、忙碌、候选过期、context 不符和提交结果未知，未识别的返回值归为 ABI 契约错误。`mcdrLastError()` 仅提供诊断内容。同一 context 只有一个控制调用者，prepare 与 commit 之间不录制新工作；重开 command list、录制业务状态变化或其他候选发布都会撤销旧候选。已提交 GPU 工作由录制租约持有程序与资源直到对应 fence 完成。这次新增入口不改变世界/显示输入 schema 或结构体布局。
-
-OIT Resolve CPU 描述使用 schema 3，terrain Begin/metadata/draw 使用 schema 2，其余 OIT CPU 描述保持 schema 1，capture shader ABI 为 5，各自独立演进。`mcdr_dx12OitShaderPreludeV1` 返回 native 唯一 HLSL 声明、shader ABI 和 hash，字符串查询的 required 包含末尾 NUL；普通与 mesh capture 工厂核对同一契约和编译 generation。capture 要求设备支持 `SV_Barycentrics`，由设备初始化时查询一次 `BarycentricsSupported`；不支持时通过 `capture.barycentrics` 拒绝创建 capture 管线。JVM 镜像 CPU 描述字段，不计算 GPU record stride。`OitRecordRows` 表达不可变来源、surface、primitive 与 previous triangle，`OitRecordFrames` 负责唯一业务打包与 `Begin → PublishMetadata → Bind/Unbind → Seal → ResolveRecords → Abort/Reset` 调用。其异常按具名结果区分契约错误、不支持、预算不足、忙碌、过期和提交结果未知；提交未知不自动重试。
-
-shader ABI 5 保持 144 B 私有 record 与 8 B pixel 状态，新增 terrain section 路由；完整 head 与打包 count/status 各占一个 uint32。record 保存 geometry/material previous UV、预期深度、未加权材质、当前 fog/chunk 参数和稳定 RGB，参与计算的值继续使用 FP32。普通 geometry 用真实 primitive 的透视重心插值 previous clip；材质沿几何点或旧 UV 平面求对应位置，各自检查有限值和有效位。previous clip 使用已呈现前帧的 jittered raster projection，与历史 records 的像素坐标一致；不套用 SDK motion 的去 jitter 补偿。indexed cloud/weather 适配器核对帧、scope serial、已编译 profile/generation 和真实索引/实例范围，在 capture PSO 绑定前发布旁表，实际 draw 绑定 lease；Unbind 只接受被真实 native draw 消费的 lease，空 draw 清绑定后中止帧。surface 只有在 draw、Unbind、附件/PSO 恢复与外围调用都成功后才进入待提交历史。Begin 的 program generation 由 OIT 域从当帧冻结且已发布的 resolve program 读取，调用方只提交 limits，不能自行拼接另一代程序。
-
-terrain 经 `OitPublishTerrainMetadataV2 → OitBindTerrainDrawV2 → ExecuteIndirect → OitUnbindDrawV1` 接入现有 Work Graph。CPU 只提交有界 section 表与真实 VBO 租约；同代静态顶点使用冻结的 previous camera/origin 生成 previous clip，几何替换撤销 geometry/material previous，纹理或材质变化只撤销 material previous。GPU section、capture 常量与描述符布局由 native shader 契约独占；Naga 原 VS 返回结构保持原样，MS 输出通过独立结构逐字段复制。纹理上传和复制通过三个 Checked 导出返回实际结果，JVM 确认成功后才记录 texture generation，失败沿 FFM 错误出口抛出。
-
-terrain 只保留 `OitPublishTerrainMetadataV2 → OitBindTerrainDrawV2 → ExecuteIndirect → OitUnbindDrawV1` 这条 records 路径：native 用有界 section 表与真实 VBO 租约记录 chunk 混合前材质，不再需要 stage token、receipt、read set 或回放计划，这些入口已删除。恢复 tile 执行时必须重新引入它们，契约见 [tile 读取范围注册](../rendering/transmittance-tile-execution.md#同-recording-的读取范围注册)。
-
-正常帧没有 execution stream：JVM 只调用 `D3D12OitSealFrameV1` 封口 native recording，然后由 `D3D12OitResolveRecordsV3` 取得 corrected transparency。`MCDRLayout` / `MCDR_ABI` 只镜像实际存在的导出，缺符号会让加载阶段直接失败。重建 tile 执行流时按 [V2 事件流与 Composite 边界](../rendering/transmittance-tile-execution.md#完整-v2-事件流与-composite-边界) 重新定义导出，不要恢复已删除的名字。
-
-旁表已用容量不足时，native 在校验完整 metadata 后返回专用 `MCDR_OIT_RESULT_METADATA_CAPACITY_EXCEEDED`（-7），不改变旁表。JVM 将其转成 `MetadataCapacityExceeded`，该 draw 继续使用原颜色与未记录覆盖 PSO；受影响像素不读取透明历史。共享预算不足、资源分配失败（-3）、无效契约和绑定失败仍中止帧，禁止把分配失败当作容量拒绝，禁止重放已录制 draw。
-
-ResolveRecords 执行 GPU 索引整理、完整性检查和逐 surface 的材质 RGB 历史解析，用当前 alpha、透射、fog 与 chunk 参数重组贡献。frame/metadata token 绑定实际 command recording，Abort/Reset 撤销 lookup，GPU 资源继续由 fence 租约持有。`OitReconstructionInputs` 拥有 Begin/Resolve/退休入口；主循环在 Solid 关闭后冻结 opaque 并 Begin，在原 Composite 创建前 Seal/Resolve，再重建 opaque 并合成透明一次。显示帧先退休 records 再 reset native 帧，中止时的清理留在统一 try/finally 内，保留原错误及释放错误。Abort 接受尚未 reset 的已提交录制，JVM 通过 `contextControl` 退休，不为关闭动作重开 command list；提交结果未知时保留资源并报告失败。历史仅在实际 Present 成功后发布。TRANSMITTANCE alpha/coverage AA 和其余 producer 的真实 records 仍有缺口；用户已在旧 ABI21 terrain 客户端、DLAA Preset M、FG 关闭和正常运行条件下确认水、玻璃、云的固定留屏消失。全部 CPU 结构和状态常量以 `mcdr_abi.h` 为准，字段偏移由同一份 `MCDRLayout.describe/verify` 检查。
-
-`mcdr_dx12OitResolveRecordsV3` 的 x64 描述为 120 字节，接收同尺寸 RGBA16_FLOAT `currentTransparency`、R8_UNORM `unrecordedCoverage`，输出独立 RGBA16_FLOAT `correctedTransparency` 和 R32_UINT `statusOutput`。普通未捕获的 ACCUMULATE draw 保留原片段结果、discard 和深度，额外把存活片元覆盖写为 1；覆盖值非零的像素标记 unknown。缺少可用覆盖 PSO、WG 或翻转方向的实际 draw 通过原 draw 事务登记 `UNAVAILABLE`，FFM 写入唯一 ABI 掩码 1，native 将整帧标为 unknown，包含 EMPTY 像素。unknown、overflow、invalid 和 EMPTY 均保留完整当前透明色，不复活旧贡献。覆盖资源每帧清零，归 OIT owner 与 encoder 生命周期管理；失败或空 draw 不提交缺失事实。Resolve V1/V2 类型和导出已删除，JVM/DLL 必须配套。
 
 头文件开头把设计规则写成了七条，逐条对应到实现：
 
@@ -86,7 +65,7 @@ ResolveRecords 执行 GPU 索引整理、完整性检查和逐 surface 的材质
 - **调用约定是 `__cdecl`**。`MCDR_CALL` 在 Windows 上展开成 `__cdecl`；`MCDR_API` 在 native 编译时是 `__declspec(dllexport)`，在消费方是 `dllimport`。x64 上只有一种调用约定，但这个宏让头文件在 32 位下也不会错。
 - **MSVC 的 `long` 是 32 位**。头文件为此专门写了一条注释：凡是写成 `int32_t` 的参数，Java 侧必须是 `JAVA_INT`；只有 `int64_t` / `size_t` / 指针才是 `JAVA_LONG` / `JAVA_ADDRESS`。这一条是 §5 里"类型不逐字匹配"坑的根源。
 
-原版帧、显示帧、PreparedFrame 和 provider mask schema 为 2，世界输出 schema 为 3；native 宏、运行时 `mcdrABIVersion()` 与 JVM 期望版本必须一致。必需的 `mcdr_dx12SetAdditionalColorTarget(context, target)` 用于真实 OIT producer 的附加颜色附件；其引入保持原结构体布局。mesh 描述符含 `rasterMotion` 与对齐字段 `_pad4`，x64 大小为 104 字节。世界开始提交完整冻结帧，WorldReady/GuiReady 仅提交身份；真实输入生产完成后发布一次 PreparedFrame，AA/SR 评价只提交身份、consumer、reset 请求和输出绑定。早期 opaque 路径从 `Recording → OpaqueReady → OpaquePost`，其后继续实际透明和晚期绘制，真正 WorldReady 后进入 WorldPost；完整世界路径仍在 WorldReady 后重建。`sourceStage` 只在世界输出描述声明，禁止借修改颜色绑定静默切换语义。显示帧在 GUI 前冻结场景和 guides 输入，GUI 后补齐 UI 并裁决 FG。native 同步复制宿主数据并保留实际资源租约。旧的独立 SR/DLSS/TAA 每帧参数、DLSS/FG 相机常量与早期 DLSS→FG 标签出口已删除，JVM 与 DLL 必须配套部署。
+原版帧、显示帧、PreparedFrame 和 provider mask schema 为 2，世界输出 schema 为 3；native 宏、运行时 `mcdrABIVersion()` 与 JVM 期望版本必须一致。mesh 描述符含 `rasterMotion` 与对齐字段 `_pad4`，x64 大小为 104 字节。世界开始提交完整冻结帧，WorldReady/GuiReady 仅提交身份；真实输入生产完成后发布一次 PreparedFrame，AA/SR 评价只提交身份、consumer、reset 请求和输出绑定。早期 opaque 路径从 `Recording → OpaqueReady → OpaquePost`，其后继续实际透明和晚期绘制，真正 WorldReady 后进入 WorldPost；完整世界路径仍在 WorldReady 后重建。`sourceStage` 只在世界输出描述声明，禁止借修改颜色绑定静默切换语义。显示帧在 GUI 前冻结场景和 guides 输入，GUI 后补齐 UI 并裁决 FG。native 同步复制宿主数据并保留实际资源租约。旧的独立 SR/DLSS/TAA 每帧参数、DLSS/FG 相机常量与早期 DLSS→FG 标签出口已删除，JVM 与 DLL 必须配套部署。
 
 | C 结构 | x64 字节数 | 用途 |
 | --- | --- | --- |
@@ -102,14 +81,8 @@ ResolveRecords 执行 GPU 索引整理、完整性检查和逐 surface 的材质
 | `mcdr_reconstruction_request` | 64 | 一次评价请求与实际输出 |
 | `mcdr_display_layer_input` | 584 | 世界或手部层的真实深度、运动、覆盖、相机与合成语义 |
 | `mcdr_display_post_input` | 144 | 颜色处理、显式 UV 变换或未提供映射的后处理 |
-| `mcdr_oit_execution_operation_begin_v1` | 144 | 一次普通 graphics operation 的身份、来源和可选期望值 |
-| `mcdr_oit_execution_operation_receipt_v1` | 192 | native draw 的实际命令族、PSO、generation、资源读集和记录状态 |
 | `mcdr_display_frame_input` | 672 | Prepare 冻结同身份 SceneDisplay、显示相机与层/后处理；Submit 保持冻结值并补 UiDisplay/backdrop |
 | `mcdr_present_receipt_v1` | 112 | schema 1，实际提交、Present、退休结果及 native 历史发布标记 |
-| `mcdr_oit_begin_v2` | 272 | schema 2，内嵌原 Begin 与 terrain 配额、previous 投影和 double 原点 |
-| `mcdr_oit_terrain_section_v2` | 72 | 稳定 surface/material 身份、真实 section/primitive/vertex 范围 |
-| `mcdr_oit_terrain_metadata_v2` | 80 | schema 2，来源、section 表与真实 VBO 范围 |
-| `mcdr_oit_terrain_draw_v2` | 16 | schema 2，本次 terrain producer scope serial |
 
 全部字段及内联矩阵/数组参与现有双向布局校验；C 编译同时检查实际大小。原版当前发布 mip0、单层、单采样纹理，绑定范围 first0/count1；无效 view、尺寸、格式、缺少必需输入、重复评价和意外别名在 SDK 调用前拒绝。NONE 仅要求真实颜色；TAA 要求颜色与真实运动；SR/DLSS 还要求深度、曝光及有效透视参数。DLSS/DLAA 不提交当前模型不支持的 current-color bias。首次缺少可用前帧/运动时发布 NONE，由世界呈现路径显示。
 
@@ -121,7 +94,7 @@ CPU 随后录制 GUI；`afterGui` 调用一次 `mcdr_dx12SubmitDisplayFrame(cont
 
 `mcdr_dx12AbortDisplayFrame(context)` 用于本帧没有呈现或渲染中止的清理：结算异步提交/Present 后取消匹配 context 的 FG ticket，再清理 vanilla 帧状态。正常 `VanillaResetFrame` 保留已排队的 Present 回执，两者用途不同。成功返回 `1`，失败保留相关 owner 并传播错误。
 
-`mcdr_dx12SettleDisplayFrameV1` 在下一显示帧开始、投影冻结及配置应用前结算上次实际 Present。入队只建立候选；JVM 从回执校验真实身份、fence 和 `S_OK`，随后发布世界及 viewmodel previous；OIT 还要求 native 已发布历史标记。结算结果区分 Empty、Completed、TimedOut 和 SubmissionUnknown。超时、提交未知或退休信号未知保留 native owner 与未消费回执，禁止提前释放资源或当作成功历史；录制完成的世界帧另存，不混用 presented previous。
+正常 `Present` 后 JVM 封存显示历史候选。共享编码器下次使用前取得提交结果中的实际 fence，调用 `mcdr_dx12VanillaResetFrame`。`mcdr_dx12SettleDisplayFrameV1` 在下一显示帧开始、投影冻结和配置应用前结算实际 Present，重载与关闭也会结算。JVM 从回执校验真实身份、fence 和 `S_OK`，随后发布世界及 viewmodel previous。结算结果区分 Empty、Completed、TimedOut 和 SubmissionUnknown。超时、提交未知或退休信号未知时保留 native owner 与未消费回执。录制完成的世界帧和已呈现的历史各自保存。
 
 显示工作图在同一显示投影下合并世界和手部的 depth/MV/validity/provenance，XeSS 对完整 tuple 做 3×3 dilation。世界与手部各自提供独立 `R8_UNORM` coverage，字节值只允许 0、1、3，分别表示未覆盖、已覆盖但无有效运动、已覆盖且运动有效；shader 写入时编码为字节值除以 255。世界运动使用有限值 `RG16_FLOAT`，显示工作图消费世界及手部 coverage。不把 NaN 或 `65504` 当作运动有效性标记，`65504` 只用于 RG16_FLOAT 数值范围检查。任一最终 tuple 无有效运动即跳过本帧 FG，未声明的 coverage 值直接报错。提前提交将 guide 执行与 CPU GUI 录制重叠，最终阶段仍须同帧等待/回读；等待缩短和吞吐收益待实测，独立 coverage 不补足多运动透明来源。
 
@@ -371,6 +344,12 @@ FFM 变长目标的缓存规则由 `FfmScratch` 拥有：每线程四个独立�
 调用方的 `maximumBytes` 只是缓存选择的上界提示，不是安全前提；若实际目标后来超过大小或对齐阈值，`allocate` 会在当前作用域内惰性创建 confined arena，直到该作用域结束。惰性创建后，后续的小目标也在这个 arena 分配，保留先前已经编码的缓存地址。这样不同大小的目标可以共用一条内联编码路径，不需要为“小目标”和“大目标”复制整段业务代码。
 
 terrain Work Graph prepare 和普通 Work Graph dispatch 的 bindings 上限为 32，句柄、offset、length 分别使用三个 scratch 槽，大小和对齐按 `PTR` / `I64` 布局计算。terrain prepare 的 `bindingCount` 表示本次有效项数，复用数组的容量可更大；只校验、复制和提交有效前缀，不能把上次管线留下的尾部当作绑定。offset 与 length 从原始 `LongArray` 直接复制，避免 vararg 展开再复制数组；普通 dispatch 的零绑定明确传三个 NULL。native 在 downcall 返回前读取这些数组并保存实际资源租约，CPU 编码内存随即可以复用；GPU 资源继续按 recording fence 持有。
+
+ABI 35 的 `mcdr_dx12CreateTerrainWorkGraphV3` 接收支持多页的图，`mcdr_dx12PrepareTerrainWorkGraphBatches`
+按页传入 `bindingCount` 个句柄、offset 和 length。每页一个 section 数、meshlet 容量及返回句柄，使用第四个 scratch 槽。
+native 一次派发整组，录制成功后才返回各页的句柄。各页独立绘制和关闭，录制租约保留到 fence 完成。
+ABI 36 增加 `mcdr_dx12CreateTerrainWorkGraphV4` 和 `mcdr_dx12PrepareTerrainWorkGraphLayer`。层接口沿用按页扁平化的参数，
+使用描述符页表读取最多 65,535 页。`mcdr_dx12TerrainOcclusionEpoch` 提供当前录制中活动 D32 附件的遮挡版本。
 
 普通 compute、SRI 和三纹理 compute 共用内联的常量编码作用域：0～8 个 dword 按实际数量从 scratch 分配并一次复制，零常量传 `NULL`。三个入口的 dispatch lambda 各展开一次，小参数调用不再逐次新建 confined arena；嵌套调用仍使用独立 arena。
 

@@ -47,7 +47,7 @@ preset 是 feature 创建输入，修改后随新候选准备和 Commit 生效�
 
 ## 每帧输入和输出
 
-世界绘制前冻结 VanillaFrameInputs；LevelRenderer 和 AfterLevel 完成后，JVM `VanillaWorldOutput` 分配世界输出所需资源，提交颜色、重建输入拥有的同源 depth/motion pair、尺寸、身份与后置锐化参数。pair 的云/OIT 规则见 [超分总览](README.md)。native `prepareWorldOutput` 选择本帧 consumer，生成曝光并发布 PreparedFrame，通过统一 SR registry 执行 DLSS，随后输出 SceneDisplay。
+世界绘制前冻结 VanillaFrameInputs；LevelRenderer 和 AfterLevel 完成后，JVM `VanillaWorldOutput` 分配世界输出所需资源，提交颜色、重建输入拥有的同源 depth/motion pair、尺寸、身份与后置锐化参数。深度与运动输入的来源见 [超分总览](README.md)。native `prepareWorldOutput` 选择本帧 consumer，生成曝光并发布 PreparedFrame，通过统一 SR registry 执行 DLSS，随后输出 SceneDisplay。
 
 native 从冻结帧生成 NGX/Streamline 常量。current/previous 使用同一当前相机参考原点，原点差先以 double 计算；jitter 为像素值 `(jx,-jy)`，motion 为去 jitter 的 current→previous 像素位移，scale=1。缺失真实 previous、motion 或镜头元数据时不伪造 SDK 输入。
 

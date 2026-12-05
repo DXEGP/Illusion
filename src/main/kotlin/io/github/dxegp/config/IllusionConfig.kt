@@ -124,6 +124,8 @@ object IllusionConfig {
 
     val PIX_TIMING_CAPTURE: ModConfigSpec.BooleanValue
 
+    val DEBUG_WINDOW: ModConfigSpec.BooleanValue
+
     /** `[debug] pixCaptureFrames` — frames recorded by one key-press capture. */
     val PIX_CAPTURE_FRAMES: ModConfigSpec.IntValue
 
@@ -502,10 +504,13 @@ object IllusionConfig {
 
         BUILDER.pop()
 
-        BUILDER.comment(
-            "Diagnostics that have to be decided before the renderer starts.",
-            "These are read once, when the config loads; nothing here applies mid-session."
-        ).translation("dxr_mc.configuration.debug").push("debug")
+        BUILDER.comment("Graphics diagnostics and debugging controls.")
+            .translation("dxr_mc.configuration.debug").push("debug")
+
+        DEBUG_WINDOW = BUILDER
+            .comment("Show the in-game D3D12 diagnostics panel. Use the configurable hotkey to toggle it for this session.")
+            .translation("dxr_mc.configuration.debug.debugWindow")
+            .define("debugWindow", false)
 
         PIX_CAPTURE = BUILDER
             .comment(

@@ -1,5 +1,6 @@
 package io.github.dxegp.render.compilation
 
+import com.mojang.jtracy.TracyClient
 import com.mojang.renderpearl.api.GpuFormat
 import com.mojang.renderpearl.api.pipeline.ColorTargetState
 import com.mojang.renderpearl.api.pipeline.CompiledRenderPipeline
@@ -22,10 +23,6 @@ import io.github.dxegp.d3d12.shader.CompilationRevokedException
 import io.github.dxegp.d3d12.shader.D3D12CompiledShader
 import io.github.dxegp.d3d12.shader.D3D12FallbackShaderSource
 import io.github.dxegp.d3d12.shader.D3D12IntermediaryShaderModule
-import io.github.dxegp.d3d12.shader.D3D12OitNormalizationCertification
-import io.github.dxegp.d3d12.shader.D3D12OitTileShader
-import io.github.dxegp.d3d12.shader.D3D12OitTileIaCompilation
-import io.github.dxegp.d3d12.shader.D3D12OpaqueSeedCompilation
 import io.github.dxegp.d3d12.shader.D3D12PipelineCompilation
 import io.github.dxegp.d3d12.shader.D3D12PipelineCompiler
 import io.github.dxegp.d3d12.shader.D3D12PipelineOrientation
@@ -38,7 +35,7 @@ import io.github.dxegp.d3d12.shader.FrontendReloadInstall
 import io.github.dxegp.d3d12.shader.injectShaderDefines
 import io.github.dxegp.render.frameprep.FramePrepPrograms
 import io.github.dxegp.render.presentation.D3D12SceneDisplay
-import io.github.dxegp.render.reconstruction.oit.OitReconstructionInputs
+import net.minecraft.client.renderer.RenderPipelines
 import net.minecraft.client.renderer.ShaderDefines
 import net.minecraft.resources.Identifier
 import org.lwjgl.system.MemoryUtil
@@ -48,10 +45,13 @@ import org.slf4j.LoggerFactory
 import java.util.*
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.ExecutionException
+import java.util.concurrent.Executor
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 import java.util.concurrent.locks.ReentrantLock
 import kotlin.concurrent.withLock
 
@@ -63,15 +63,16 @@ internal class VanillaPipelineCompiler(
     private var pipelineSources = IdentityHashMap<RenderPipeline, ShaderSource?>()
     private val pendingPipelines = HashMap<PipelineKey, CompletableFuture<Unit>>()
     private val shaderSourceReaders = IdentityHashMap<ShaderSource, ShaderSourceReaders>()
+    private val retiredShaderSources = WeakHashMap<ShaderSource, Unit>()
     private val shaderCache: MutableMap<ShaderCompilationKey, D3D12IntermediaryShaderModule> = LinkedHashMap()
     private var shaderCacheBytes = 0L
     private val pipelinePrewarm = VersionedPipelinePrewarm<RenderPipeline, ReloadPipelinePair>()
     private var glslCompiler: D3D12ShaderCompiler? = null
     @Volatile private var pipelineReload: PipelineReload? = null
     @Volatile private var publishedShaderSource: ShaderSource? = null
-    private var publishedFramePrograms: OitReconstructionInputs.ResolveProgram? = null
     @Volatile private var closed = false
     private var reloadRequest = 0L
+    private var warmup: PipelineWarmup? = null
     private val reloadSources = WeakHashMap<ShaderSource, ReloadSource>()
     private val preparationExecutor: ExecutorService = Executors.newSingleThreadExecutor { runnable ->
         Thread(runnable, "illusion-pipeline-prewarm").apply {
@@ -121,6 +122,7 @@ internal class VanillaPipelineCompiler(
         val prewarmGeneration: Long,
         val source: ShaderSource,
         val request: Long,
+        val backgroundPipelines: List<RenderPipeline>,
     ) : D3D12PipelineReload {
         val sourceState = ReloadSource(generation)
         val preparation = CompletableFuture<Void>()
@@ -130,10 +132,13 @@ internal class VanillaPipelineCompiler(
         var frontendFinished = false
         var framePrograms: FramePrepPrograms.Prepared? = null
         var frontendResults = ArrayList<CompiledRenderPipeline>()
-        val frontendPipelines = Collections.newSetFromMap(IdentityHashMap<RenderPipeline, Boolean>())
     }
 
     private class ReloadSource(val generation: Long, var published: Boolean = false, var closed: Boolean = false)
+
+    private class PipelineWarmup(val source: ShaderSource, val generation: Long, val pipelines: List<RenderPipeline>) {
+        @Volatile var completed = 0
+    }
 
     private var reloadPrepared: VersionedPipelinePrewarm.Prepared<RenderPipeline, ReloadPipelinePair>? = null
     private var reloadPairs: Map<RenderPipeline, ReloadPipelinePair> = emptyMap()
@@ -141,6 +146,7 @@ internal class VanillaPipelineCompiler(
     @Synchronized
     override fun requestPipelineReload(): Long {
         check(!closed) { "Pipeline compiler is closed" }
+        warmup?.let(::clearWarmup)
         reloadRequest = Math.incrementExact(reloadRequest)
         return reloadRequest
     }
@@ -159,6 +165,7 @@ internal class VanillaPipelineCompiler(
     @Synchronized
     private fun beginPipelineReload(): Long {
         check(!closed) { "Pipeline compiler is closed" }
+        warmup?.let(::clearWarmup)
         pipelineReload?.let(::abortPipelineReload)
         val generation = this.getOrCreateCompiler().invalidate()
         pipelinePrewarm.invalidate()
@@ -177,20 +184,18 @@ internal class VanillaPipelineCompiler(
     override fun beginPipelineReload(request: D3D12PipelineReloadRequest): D3D12PipelineReload {
         check(request.request == reloadRequest) { "Shader reload request was superseded" }
         val source = request.source
-        val required = request.required
-        val optional = request.optional
         val generation = beginPipelineReload()
-        val reload = PipelineReload(this, generation, pipelinePrewarm.generation, source, request.request)
-        pipelineReload = reload
         val inventory = Collections.newSetFromMap(IdentityHashMap<RenderPipeline, Boolean>())
-        inventory.addAll(required)
-        inventory.addAll(optional)
-        inventory.add(OitReconstructionInputs.compositePipeline)
+        inventory.addAll(request.required)
+        inventory.addAll(request.optional)
+        val startup = Collections.newSetFromMap(IdentityHashMap<RenderPipeline, Boolean>())
+        inventory.filterTo(startup, ::isStartupPipeline)
         inventory.addAll(D3D12SceneDisplay.pipelines)
         inventory.addAll(D3D12PipelineBridge.inventory())
         inventory.addAll(pipelineCache.keys.map { it.pipeline })
-        reload.frontendPipelines.addAll(required)
-        reload.frontendPipelines.addAll(optional)
+        val reload = PipelineReload(this, generation, pipelinePrewarm.generation, source, request.request,
+            inventory.filterNot { it in startup })
+        pipelineReload = reload
         try {
             D3D12PipelineBridge.stage(source)
             reloadSources[source] = reload.sourceState
@@ -198,9 +203,8 @@ internal class VanillaPipelineCompiler(
             try { abortPipelineReload(reload) } catch (cleanup: Throwable) { failure.addSuppressed(cleanup) }
             throw failure
         }
-        val inventorySnapshot = inventory.toList()
         try {
-            preparationExecutor.execute { prepareReload(reload, source, inventorySnapshot) }
+            preparationExecutor.execute { prepareReload(reload, source, startup) }
         } catch (rejected: RejectedExecutionException) {
             D3D12PipelineBridge.discard(source)
             try { abortPipelineReload(reload) } catch (cleanup: Throwable) { rejected.addSuppressed(cleanup) }
@@ -210,10 +214,10 @@ internal class VanillaPipelineCompiler(
     }
 
     /**
-     * 后台准备本次 reload 的全部 normal/flipY 管线。完成前渲染线程继续使用已发布缓存；发布仍由
+     * 后台准备 GUI 和标题界面的 normal/flipY 管线。完成前渲染线程继续使用已发布缓存；发布仍由
      * [publishPipelineReload] 在渲染线程完成。
      */
-    private fun prepareReload(reload: PipelineReload, source: ShaderSource, inventory: List<RenderPipeline>) {
+    private fun prepareReload(reload: PipelineReload, source: ShaderSource, inventory: Set<RenderPipeline>) {
         var failure: Throwable? = null
         try {
             val pairs = Collections.synchronizedMap(IdentityHashMap<RenderPipeline, ReloadPipelinePair>())
@@ -323,8 +327,7 @@ internal class VanillaPipelineCompiler(
         reload.frontendResults.clear()
         if (reload.preparationFinished && reload.frontendFinished && !reload.sourceState.closed) {
             reload.sourceState.closed = true
-            D3D12PipelineBridge.discard(reload.source)
-            try { reload.source.close() } catch (cleanup: Throwable) {
+            try { retireShaderSource(reload.source) } catch (cleanup: Throwable) {
                 if (failure == null) failure = cleanup else failure.addSuppressed(cleanup)
             }
         }
@@ -333,6 +336,7 @@ internal class VanillaPipelineCompiler(
 
     @Synchronized
     override fun abortPipelineReloadRequest(request: Long) {
+        if (reloadRequest == request) reloadRequest = Math.incrementExact(reloadRequest)
         pipelineReload?.takeIf { it.request == request }?.let(::abortPipelineReload)
     }
 
@@ -359,7 +363,6 @@ internal class VanillaPipelineCompiler(
         val sources: IdentityHashMap<RenderPipeline, ShaderSource?>,
         val candidates: List<D3D12CompiledRenderPipeline>,
         val retired: List<AutoCloseable>,
-        val resolve: OitReconstructionInputs.ResolveProgram,
         val emptyFrontends: ArrayList<CompiledRenderPipeline> = ArrayList(),
         val emptyPairs: Map<RenderPipeline, ReloadPipelinePair> = emptyMap(),
     )
@@ -379,10 +382,9 @@ internal class VanillaPipelineCompiler(
         retired += AutoCloseable { frontend.closeRetired() }
         retired += AutoCloseable { programs.releaseRegistration() }
         retired += AutoCloseable { D3D12FallbackShaderSource.clearProvider() }
-        publishedFramePrograms?.let(retired::add)
         reloadPairs.forEach { (pipeline, pair) ->
             pair.normal?.let(candidates::add)
-            if (pipeline in reload.frontendPipelines && pipeline !in frontendInventory) {
+            if (pipeline !in frontendInventory) {
                 retired += pair
             } else if (pair.normal != null && pair.flipped != null) {
                 pipelines[PipelineKey(pipeline, D3D12PipelineOrientation.ORIGINAL, source)] = pair.normal
@@ -393,7 +395,7 @@ internal class VanillaPipelineCompiler(
         val retiredPipelines = Collections.newSetFromMap(IdentityHashMap<D3D12CompiledRenderPipeline, Boolean>())
         retiredPipelines.addAll(pipelineCache.values)
         retiredPipelines.forEach { retired += AutoCloseable { D3D12PipelineBridge.release(it) } }
-        val publication = PreparedPublication(pipelines, sources, candidates, retired, programs.resolveProgram)
+        val publication = PreparedPublication(pipelines, sources, candidates, retired)
         try {
             pipelinePrewarm.withPrepared(prepared) {
                 D3D12PipelineBridge.publishRegistrations(source, publication.sources.keys, publication.candidates) { registrations ->
@@ -405,8 +407,7 @@ internal class VanillaPipelineCompiler(
                         try { frontend.restore() } catch (cleanup: Throwable) { failure.addSuppressed(cleanup) }
                         throw failure
                     }
-                    programs.publish(publication.resolve)
-                    publishedFramePrograms = publication.resolve
+                    programs.publish()
                     reload.framePrograms = null
                     pendingPipelines.values.forEach { it.completeExceptionally(CompilationRevokedException()) }
                     pendingPipelines.clear()
@@ -433,6 +434,50 @@ internal class VanillaPipelineCompiler(
                 LOGGER.error("Could not close retired shader reload resource", cleanup)
             }
         }
+        startWarmup(reload)
+    }
+
+    private fun startWarmup(reload: PipelineReload) {
+        if (reload.backgroundPipelines.isEmpty()) return
+        val work = PipelineWarmup(reload.source, reload.generation, reload.backgroundPipelines)
+        warmup = work
+        displayedWarmup.set(work)
+        try {
+            preparationExecutor.execute {
+                try {
+                    for (pipeline in work.pipelines) {
+                        for (orientation in D3D12PipelineOrientation.entries) {
+                            val ready = synchronized(this) {
+                                if (warmup !== work) return@execute
+                                schedulePipeline(PipelineKey(pipeline, orientation, work.source), work.generation,
+                                    preparationWorkers)
+                            }
+                            try {
+                                awaitPipeline(ready)
+                            } catch (_: CompilationRevokedException) {
+                                return@execute
+                            } catch (interrupted: InterruptedException) {
+                                throw interrupted
+                            } catch (failure: Exception) {
+                                IllusionLogger.warnMessage("Pipeline warmup failed (${pipeline.location})")
+                                IllusionLogger.debugMessage(failure.toString())
+                            }
+                        }
+                        work.completed++
+                    }
+                } finally {
+                    synchronized(this) { clearWarmup(work) }
+                }
+            }
+        } catch (rejected: RejectedExecutionException) {
+            clearWarmup(work)
+            IllusionLogger.warnMessage("Pipeline warmup executor rejected work")
+        }
+    }
+
+    private fun clearWarmup(work: PipelineWarmup) {
+        if (warmup === work) warmup = null
+        displayedWarmup.compareAndSet(work, null)
     }
 
     override fun getOrCompilePipeline(pipeline: RenderPipeline,
@@ -463,23 +508,22 @@ internal class VanillaPipelineCompiler(
         }
     }
 
-    private fun schedulePipeline(key: PipelineKey, generation: Long): CompletableFuture<Unit>? {
+    private fun schedulePipeline(key: PipelineKey, generation: Long,
+        executor: Executor = demandWorkers): CompletableFuture<Unit>? {
         check(!closed) { "Pipeline compiler is closed" }
         if (pipelineCache[key]?.isValid() == true) return null
         pendingPipelines[key]?.let { return it }
-        val readers = key.source?.let { source -> shaderSourceReaders.getOrPut(source) { ShaderSourceReaders() } }
-        if (readers?.retiring == true) throw CompilationRevokedException()
+        val sourceRead = key.source?.let(::retainShaderSource)
         val ready = CompletableFuture<Unit>()
-        if (readers != null) readers.count++
         pendingPipelines[key] = ready
         try {
-            demandWorkers.execute {
+            executor.execute {
                 try {
                     if (ready.isDone) return@execute
                     val compiled = compilePipeline(key.pipeline, key.source,
                         key.orientation == D3D12PipelineOrientation.FLIPPED_Y, generation)
                     val cached = synchronized(this) {
-                        if (compiled.isValid() && pendingPipelines[key] === ready && !closed && readers?.retiring != true) {
+                        if (compiled.isValid() && pendingPipelines[key] === ready && !closed) {
                             pipelineCache[key] = compiled
                             true
                         } else false
@@ -490,14 +534,14 @@ internal class VanillaPipelineCompiler(
                     ready.completeExceptionally(failure)
                 } finally {
                     synchronized(this) { pendingPipelines.remove(key, ready) }
-                    try { key.source?.let(::releaseShaderSource) } catch (cleanup: Throwable) {
+                    try { sourceRead?.close() } catch (cleanup: Throwable) {
                         LOGGER.error("Shader source retirement failed", cleanup)
                     }
                 }
             }
         } catch (rejected: RejectedExecutionException) {
             pendingPipelines.remove(key, ready)
-            key.source?.let(::releaseShaderSource)
+            sourceRead?.close()
             ready.completeExceptionally(rejected)
         }
         return ready
@@ -514,6 +558,15 @@ internal class VanillaPipelineCompiler(
         }
     }
 
+    @Synchronized
+    override fun retainShaderSource(source: ShaderSource): AutoCloseable {
+        if (closed || retiredShaderSources.containsKey(source)) throw CompilationRevokedException()
+        val readers = shaderSourceReaders.getOrPut(source) { ShaderSourceReaders() }
+        readers.count++
+        val released = AtomicBoolean()
+        return AutoCloseable { if (released.compareAndSet(false, true)) releaseShaderSource(source) }
+    }
+
     private fun releaseShaderSource(source: ShaderSource) {
         val retire = synchronized(this) {
             val readers = checkNotNull(shaderSourceReaders[source])
@@ -524,34 +577,50 @@ internal class VanillaPipelineCompiler(
         if (retire) source.close()
     }
 
+    @Synchronized
     override fun closeShaderSource(source: ShaderSource) {
+        val reloadSource = reloadSources[source]
+        if (reloadSource != null && !reloadSource.published) return
+        retireShaderSource(source)
+    }
+
+    private fun retireShaderSource(source: ShaderSource) {
+        if (retiredShaderSources.put(source, Unit) != null) return
+        warmup?.takeIf { it.source === source }?.let(::clearWarmup)
         val released = ArrayList<D3D12CompiledRenderPipeline>()
-        val deferred = synchronized(this) {
-            val reloadSource = reloadSources[source]
-            if (reloadSource != null) {
-                if (!reloadSource.published || reloadSource.closed) return
-                reloadSource.closed = true
-            }
-            if (publishedShaderSource === source) publishedShaderSource = null
-            pipelineSources.entries.removeIf { it.value === source }
-            pipelineCache.entries.removeIf { entry ->
-                if (entry.key.source !== source) false else released.add(entry.value)
-            }
-            D3D12PipelineBridge.discard(source)
-            pendingPipelines.entries.removeIf { entry ->
+        if (publishedShaderSource === source) publishedShaderSource = null
+        pipelineSources.entries.removeIf { it.value === source }
+        pipelineCache.entries.removeIf { entry ->
+            if (entry.key.source !== source) false else released.add(entry.value)
+        }
+        D3D12PipelineBridge.discard(source)
+        pendingPipelines.entries.removeIf { entry ->
+            if (entry.key.source !== source) return@removeIf false
+            entry.value.completeExceptionally(CompilationRevokedException())
+            true
+        }
+        synchronized(shaderCache) {
+            shaderCache.entries.removeIf { entry ->
                 if (entry.key.source !== source) return@removeIf false
-                entry.value.completeExceptionally(CompilationRevokedException())
+                shaderCacheBytes -= shaderCacheSize(entry.value)
+                entry.value.close()
                 true
             }
-            val readers = shaderSourceReaders[source]
-            if (readers != null) readers.retiring = true
-            readers != null
         }
-        try {
-            released.forEach(D3D12PipelineBridge::release)
-        } finally {
-            if (!deferred) source.close()
+        val readers = shaderSourceReaders[source]
+        if (readers != null) readers.retiring = true
+        var failure: Throwable? = null
+        for (pipeline in released) {
+            try { D3D12PipelineBridge.release(pipeline) } catch (cleanup: Throwable) {
+                if (failure == null) failure = cleanup else failure.addSuppressed(cleanup)
+            }
         }
+        if (readers == null) {
+            try { source.close() } catch (cleanup: Throwable) {
+                if (failure == null) failure = cleanup else failure.addSuppressed(cleanup)
+            }
+        }
+        failure?.let { throw it }
     }
 
     /**
@@ -666,9 +735,6 @@ internal class VanillaPipelineCompiler(
         clearPipelineCache()
         pipelineVariants.close()
         pipelinePrewarm.close()
-        val programs = publishedFramePrograms
-        publishedFramePrograms = null
-        programs?.close()
         val compiler = this.glslCompiler
         if (compiler != null) {
             compiler.close()
@@ -728,7 +794,6 @@ internal class VanillaPipelineCompiler(
                 compiled.entries, compiled.rootConstants,
                 cameraReprojectable = !flipY && CameraReprojectionSources.supports(pipeline,
                     vertexShader.source, fragmentShader.source, compiler.globalDefines),
-                oitNormalization = compiled.oitNormalization,
             )
             try {
                 nativeCreation.withLock {
@@ -768,26 +833,32 @@ internal class VanillaPipelineCompiler(
         synchronized(shaderCache) { shaderCache[key] }?.let { return it }
         val compiled = this.compileShader(key, shaderSource)
         if (compiled === D3D12IntermediaryShaderModule.INVALID) return compiled
-        val bytes = compiled.source.length * 2L + compiled.filename.length * 2L + 128L
-        synchronized(shaderCache) {
+        val bytes = shaderCacheSize(compiled)
+        synchronized(this) {
             if (closed || compiler.generation != generation) throw CompilationRevokedException()
-            shaderCache[key]?.let { return it }
-            while (shaderCache.size >= MAX_INTERMEDIARY_SHADERS ||
-                shaderCacheBytes > MAX_INTERMEDIARY_SOURCE_BYTES - bytes) {
-                val oldest = shaderCache.entries.iterator()
-                if (!oldest.hasNext()) break
-                val removed = oldest.next().value
-                shaderCacheBytes -= removed.source.length * 2L + removed.filename.length * 2L + 128L
-                oldest.remove()
-                removed.close()
-            }
-            if (bytes <= MAX_INTERMEDIARY_SOURCE_BYTES) {
-                shaderCache[key] = compiled
-                shaderCacheBytes += bytes
+            if (shaderSource != null && retiredShaderSources.containsKey(shaderSource)) throw CompilationRevokedException()
+            synchronized(shaderCache) {
+                shaderCache[key]?.let { return it }
+                while (shaderCache.size >= MAX_INTERMEDIARY_SHADERS ||
+                    shaderCacheBytes > MAX_INTERMEDIARY_SOURCE_BYTES - bytes) {
+                    val oldest = shaderCache.entries.iterator()
+                    if (!oldest.hasNext()) break
+                    val removed = oldest.next().value
+                    shaderCacheBytes -= shaderCacheSize(removed)
+                    oldest.remove()
+                    removed.close()
+                }
+                if (bytes <= MAX_INTERMEDIARY_SOURCE_BYTES) {
+                    shaderCache[key] = compiled
+                    shaderCacheBytes += bytes
+                }
             }
         }
         return compiled
     }
+
+    private fun shaderCacheSize(module: D3D12IntermediaryShaderModule): Long =
+        module.source.length * 2L + module.filename.length * 2L + 128L
 
     private fun compileShader(key: ShaderCompilationKey,
         shaderSource: ShaderSource?): D3D12IntermediaryShaderModule {
@@ -968,10 +1039,22 @@ internal class VanillaPipelineCompiler(
         }
     }
 
-    private companion object {
+    companion object {
         private const val PREWARM_WORKERS = 2
         private const val MAX_INTERMEDIARY_SHADERS = 512
         private const val MAX_INTERMEDIARY_SOURCE_BYTES = 32L * 1024 * 1024
         private val LOGGER: Logger = LoggerFactory.getLogger("dxrmc")
+        private val displayedWarmup = AtomicReference<PipelineWarmup>()
+
+        fun isWarmingPipelines(): Boolean = displayedWarmup.get() != null
+
+        fun warmupProgress(): Pair<Int, Int>? = displayedWarmup.get()?.let { it.completed to it.pipelines.size }
+
+        fun isStartupPipeline(pipeline: RenderPipeline): Boolean = when (pipeline) {
+            RenderPipelines.GUI, RenderPipelines.GUI_TEXTURED, RenderPipelines.GUI_TEXTURED_PREMULTIPLIED_ALPHA,
+            RenderPipelines.GUI_TEXT, RenderPipelines.GUI_TEXT_GRAYSCALE, RenderPipelines.PANORAMA -> true
+            RenderPipelines.TRACY_BLIT -> TracyClient.isAvailable()
+            else -> false
+        }
     }
 }

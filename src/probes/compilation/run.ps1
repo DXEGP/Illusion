@@ -24,6 +24,7 @@ New-Item -ItemType Directory -Force $output | Out-Null
 $sources = @(
     'src/main/kotlin/io/github/dxegp/d3d12/shader/CompletedCompilationCache.kt',
     'src/main/kotlin/io/github/dxegp/render/compilation/VersionedPipelinePrewarm.kt',
+    'src/main/kotlin/io/github/dxegp/render/compilation/ShaderSourceHandoff.kt',
     'src/probes/compilation/CompilationCacheProbe.kt'
 )
 & $java -cp ($compilerJars -join ';') org.jetbrains.kotlin.cli.jvm.K2JVMCompiler -no-stdlib -no-reflect -jvm-target 25 -classpath $runtimeClasspath -d $output @sources

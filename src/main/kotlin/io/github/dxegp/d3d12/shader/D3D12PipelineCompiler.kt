@@ -42,6 +42,7 @@ interface D3D12PipelineCompiler : AutoCloseable {
     )
     fun prewarmPipelines(source: ShaderSource, inventory: List<RenderPipeline>)
     fun prewarmFrontendPipeline(source: ShaderSource, pipeline: RenderPipeline)
+    fun retainShaderSource(source: ShaderSource): AutoCloseable
     fun closeShaderSource(source: ShaderSource)
     fun getOrCompilePipeline(
         pipeline: RenderPipeline,

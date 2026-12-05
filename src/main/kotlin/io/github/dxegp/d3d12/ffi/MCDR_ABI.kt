@@ -1,11 +1,8 @@
-@file:Suppress("unused", "UNCHECKED_CAST", "FunctionName", "LocalVariableName", "RedundantVisibilityModifier", "MemberVisibilityCanBePrivate", "KotlinRedundantDiagnosticSuppress", "USELESS_CAST", "SENSELESS_COMPARISON")
-
 package io.github.dxegp.d3d12.ffi
 
 import io.github.dxegp.diagnostics.IllusionLogger
 import io.github.dxegp.d3d12.command.D3D12FenceCallback
 import java.lang.foreign.*
-import java.lang.foreign.MemoryLayout.PathElement.groupElement
 import java.lang.invoke.MethodHandle
 import java.lang.invoke.MethodHandles
 import java.lang.invoke.MethodType
@@ -33,15 +30,10 @@ class FrameProgramsException(
     detail: String,
 ) : IllegalStateException("Frame programs $operation failed: $failure ($nativeResult): $detail")
 
-internal data class OitShaderPreludeV1(val abi: Int, val hash: Long, val source: String) {
-    companion object {
-        const val SUPPORTED_SHADER_ABI = 5
-    }
-}
-
 internal enum class DisplaySubmissionState { NONE, QUEUED, SUBMITTED, FAILED, UNKNOWN }
 internal enum class DisplayPresentOutcome { PENDING, SUCCEEDED, OCCLUDED, MODE_CHANGED, FAILED, NOT_CALLED, CANCELLED, UNKNOWN }
 internal enum class DisplayPresentRetirement { PENDING, SIGNALLED, NOT_REQUIRED, UNKNOWN }
+internal enum class DebugPanelStatus { READY, FAILED, UNAVAILABLE }
 
 internal data class DisplayPresentReceipt(
     val serial: Long,
@@ -61,7 +53,6 @@ internal data class DisplayPresentReceipt(
     val outputFrameCount: Int,
     val retirement: DisplayPresentRetirement,
 ) {
-    val oitHistoryPublished: Boolean get() = flags and 1 != 0
     val dxgiStatusValid: Boolean get() = flags and 4 != 0
 }
 
@@ -101,6 +92,7 @@ object MCDR_ABI {
     private var MH_setpixdirectory: MethodHandle? = null
     private var MH_startpixtiming: MethodHandle? = null
     private var MH_stoppixtiming: MethodHandle? = null
+    private var MH_debugpanelrender: MethodHandle? = null
     private var MH_setshadingrate: MethodHandle? = null
     private var MH_setantialiasing: MethodHandle? = null
     private var MH_querydlss: MethodHandle? = null
@@ -155,6 +147,7 @@ object MCDR_ABI {
     private var MH_dlssavailable: MethodHandle? = null
     private var MH_createdevice: MethodHandle? = null
     private var MH_createtexture: MethodHandle? = null
+    private var MH_createCpuInitializedVertexPage: MethodHandle? = null
     private var MH_createbuffer: MethodHandle? = null
     private var MH_createsampler: MethodHandle? = null
     /** Terrain sampler with mip bias; falls back to [MH_createsampler] when absent. */
@@ -216,41 +209,6 @@ object MCDR_ABI {
     private var MH_sharpentexturetotexture: MethodHandle? = null
     private var MH_creategraphicspipeline: MethodHandle? = null
     private var MH_creategraphicsconstants: MethodHandle? = null
-    private var MH_createoitnormalizationpipelinev1: MethodHandle? = null
-    private var MH_createoitlaneoperationpipelinev1: MethodHandle? = null
-    private var MH_createopaqueseedpipelinev1: MethodHandle? = null
-    private var MH_createoittileiapipelinev1: MethodHandle? = null
-    private var MH_attachoittileiaroutev1: MethodHandle? = null
-    private var MH_oitshaderprelude: MethodHandle? = null
-    private var MH_creategraphicscapture: MethodHandle? = null
-    private var MH_createmeshcaptureroot: MethodHandle? = null
-    private var MH_createmeshcapture: MethodHandle? = null
-    private var MH_createterrantileroot: MethodHandle? = null
-    private var MH_createterrantilroute: MethodHandle? = null
-    private var MH_bindterrantileroute: MethodHandle? = null
-    private var MH_bindterraintilepipeline: MethodHandle? = null
-    private var MH_bindterraintilestagev3: MethodHandle? = null
-    private var MH_bindterrainopaqueseedv1: MethodHandle? = null
-    private var MH_bindterraintileenvelopev1: MethodHandle? = null
-    private var MH_destroyterraintileroute: MethodHandle? = null
-    private var MH_oitbegin: MethodHandle? = null
-    private var MH_oitbeginv2: MethodHandle? = null
-    private var MH_oitmetadata: MethodHandle? = null
-    private var MH_oitterrainmetadata: MethodHandle? = null
-    private var MH_oitbind: MethodHandle? = null
-    private var MH_oitterrainbind: MethodHandle? = null
-    private var MH_oitterrainpreparetiles: MethodHandle? = null
-    private var MH_oitterrainpreparetilesv3: MethodHandle? = null
-    private var MH_oitunbind: MethodHandle? = null
-    private var MH_oitseal: MethodHandle? = null
-    private var MH_oitresolve: MethodHandle? = null
-    private var MH_oitresolvev4: MethodHandle? = null
-    private var MH_oitabort: MethodHandle? = null
-    private var MH_oitreceiptquery: MethodHandle? = null
-    private var MH_oitreceiptfrontier: MethodHandle? = null
-    private var MH_oitsampledcontentv1: MethodHandle? = null
-    private var MH_oitterrainreadsetregisterv2: MethodHandle? = null
-    private var MH_oitterrainreadsetcancelv2: MethodHandle? = null
     private var MH_pushgraphicsconstants: MethodHandle? = null
     private var MH_ensuregraphicsstate: MethodHandle? = null
     private var MH_createmeshconstants: MethodHandle? = null
@@ -260,14 +218,12 @@ object MCDR_ABI {
     private var MH_compileshaderdxc: MethodHandle? = null
     private var MH_createworkgraph: MethodHandle? = null
     private var MH_vanillabegin: MethodHandle? = null
-    private var MH_vanillaregisterworlddepth: MethodHandle? = null
-    private var MH_vanillaarmworlddepthseed: MethodHandle? = null
-    private var MH_vanillasealworlddepthseed: MethodHandle? = null
     private var MH_vanillaworld: MethodHandle? = null
     private var MH_vanillagui: MethodHandle? = null
     private var MH_vanillapublish: MethodHandle? = null
     private var MH_vanillaevaluate: MethodHandle? = null
     private var MH_vanillaworldoutput: MethodHandle? = null
+    private var MH_beginIndependentDisplay: MethodHandle? = null
     private var MH_begindisplay: MethodHandle? = null
     private var MH_settledisplay: MethodHandle? = null
     private var MH_abortdisplay: MethodHandle? = null
@@ -291,8 +247,12 @@ object MCDR_ABI {
     private var MH_produceexposure: MethodHandle? = null
     private var MH_resetframeprep: MethodHandle? = null
     private var MH_createterrainworkgraph: MethodHandle? = null
+    private var MH_createterrainworkgraphlayer: MethodHandle? = null
     private var MH_destroyterrainworkgraph: MethodHandle? = null
     private var MH_prepareterrainworkgraph: MethodHandle? = null
+    private var MH_prepareterrainworkgraphbatches: MethodHandle? = null
+    private var MH_prepareterrainworkgraphlayer: MethodHandle? = null
+    private var MH_terrainocclusionepoch: MethodHandle? = null
     private var MH_drawterrainworkgraph: MethodHandle? = null
     private var MH_drawterrainworkgraphv2: MethodHandle? = null
     private var MH_destroyterrainbatch: MethodHandle? = null
@@ -311,7 +271,6 @@ object MCDR_ABI {
     private var MH_meshdrawmeshlets: MethodHandle? = null
 
     private var MH_createcomputepipeline: MethodHandle? = null
-    private var MH_createterrantilebinningpipeline: MethodHandle? = null
     private var MH_dispatchcompute: MethodHandle? = null
     private var MH_createcomputepipelineshadingrate: MethodHandle? = null
     private var MH_createshadingrateimage: MethodHandle? = null
@@ -336,7 +295,6 @@ object MCDR_ABI {
     private var MH_destroysurface: MethodHandle? = null
     private var MH_setpipeline: MethodHandle? = null
     private var MH_setrastermotiontarget: MethodHandle? = null
-    private var MH_setadditionalcolortarget: MethodHandle? = null
     private var MH_setscissor: MethodHandle? = null
     /** 1 = set, 0 = failed. */
     private var MH_setviewport: MethodHandle? = null
@@ -383,7 +341,7 @@ object MCDR_ABI {
             LOAD_FAILURE = bindFailure
             if (bindFailure == null) {
                 IllusionLogger.infoMessage(
-                    "MCDR native library loaded (FFM): ${LIB_NAME}"
+                    "MCDR native library loaded (FFM): $LIB_NAME"
                             + ", ABI v${safeABIVersion()}"
                 )
                 IllusionLogger.infoMessage("struct layouts: ${MCDRLayout.describeSizes()}")
@@ -457,7 +415,7 @@ object MCDR_ABI {
                 val f = fields.asSlice(i * stride, stride)
                 val nameSeg = f.get(MCDRLayout.PTR, 0) as MemorySegment
                 val name = nameSeg.reinterpret(Long.MAX_VALUE).getString(0)
-                nativeFields[name] = longArrayOf(f.get(MCDRLayout.I64, 8) as Long, f.get(MCDRLayout.I64, 16) as Long)
+                nativeFields[name] = longArrayOf(f.get(MCDRLayout.I64, 8), f.get(MCDRLayout.I64, 16))
             }
             MCDRLayout.verify(nativeFields)
         }
@@ -476,8 +434,7 @@ object MCDR_ABI {
      * This constant, the Kotlin mirrors and the native `layoutTable()` must agree — [verifyABI]
      * aborts before device creation otherwise.
      */
-    const val MCDR_ABI_VERSION: Int = 34
-    internal const val OIT_RESOLVE_UNRECORDED_COVERAGE_UNAVAILABLE: Int = 1
+    const val MCDR_ABI_VERSION: Int = 36
     /** `MCDR_FG_BACKEND_*`, value for value with `mcdr_abi.h`. */
     const val FG_BACKEND_NONE: Int = 0
     const val FG_BACKEND_DLSSG: Int = 1
@@ -711,6 +668,20 @@ object MCDR_ABI {
             Int.MIN_VALUE
         }
     }
+    internal fun renderDebugPanel(text: String, pixels: Long, width: Int, height: Int): DebugPanelStatus {
+        if (LOAD_FAILURE != null) return DebugPanelStatus.UNAVAILABLE
+        val handle = MH_debugpanelrender ?: return DebugPanelStatus.UNAVAILABLE
+        return try {
+            val status = Arena.ofConfined().use { arena ->
+                handle.invokeExact(cstringUtf8(arena, text), ptr(pixels), width, height) as Int
+            }
+            if (status == 1) DebugPanelStatus.READY else DebugPanelStatus.FAILED
+        } catch (failure: Exception) {
+            IllusionLogger.warnMessage("Diagnostics panel ABI failed ($failure)")
+            DebugPanelStatus.FAILED
+        }
+    }
+
     /** Random-access shading rate: raw `D3D12_SHADING_RATE` (1X1=0x0 1X2=0x1 2X1=0x4 2X2=0x5 2X4=0x6 4X2=0x9 4X4=0xA), -1 = issue nothing. Re-issued on every list start. 1/0/-1/[Int.MIN_VALUE]. */
     fun D3D12SetShadingRate(rate: Int): Int {
         if (LOAD_FAILURE != null) {
@@ -860,7 +831,7 @@ object MCDR_ABI {
         try {
             handle.invokeExact(mode)
         } catch (t: Throwable) {
-            IllusionLogger.warnMessage("dx12SetReflexMode(${mode}) failed: ${t}")
+            IllusionLogger.warnMessage("dx12SetReflexMode(${mode}) failed: $t")
         }
     }
     /** 1 = Reflex available; 0 = no export. */
@@ -871,7 +842,7 @@ object MCDR_ABI {
         return try {
             handle.invokeExact() as Int
         } catch (t: Throwable) {
-            IllusionLogger.warnMessage("dx12DlssAvailable failed: ${t}")
+            IllusionLogger.warnMessage("dx12DlssAvailable failed: $t")
             1
         }
     }
@@ -1504,6 +1475,15 @@ object MCDR_ABI {
         }
     }
     /** Returns a native handle (`Dx12Object*`); 0 on failure. */
+    fun D3D12CreateCpuInitializedVertexPage(size: Long): Long {
+        requireLoaded()
+        return try {
+            addr(MH_createCpuInitializedVertexPage!!.invokeExact(size) as MemorySegment)
+        } catch (failure: Throwable) {
+            throw unexpected(failure)
+        }
+    }
+
     fun ID3D12CreateBuffer(usage: Int, size: Long): Long {
         requireLoaded()
         try {
@@ -1566,7 +1546,7 @@ object MCDR_ABI {
             if (base.address() == 0L) {
                 return null
             }
-            val actual = pLen.get(MCDRLayout.I64, 0) as Long
+            val actual = pLen.get(MCDRLayout.I64, 0)
             return base.reinterpret(actual).asByteBuffer().order(ByteOrder.nativeOrder())
         }
     }
@@ -2137,274 +2117,6 @@ object MCDR_ABI {
         }
     }
 
-    internal fun D3D12CreateOitLaneOperationPipelineV1(
-        desc: MCDRPipelineDesc, kind: Int, programGeneration: Long, projectionBinding: Int,
-    ): Long {
-        requireLoaded()
-        return Arena.ofConfined().use { arena ->
-            val packed = desc.pack(arena)
-            addr(checkNotNull(MH_createoitlaneoperationpipelinev1)
-                .invokeExact(packed, kind, programGeneration, projectionBinding) as MemorySegment)
-        }
-    }
-
-    internal fun D3D12CreateOitTileIAPipelineV1(desc: MCDRPipelineDesc, pushBytes: Int,
-        tileVertex: String, tileFragment: String, generation: Long, laneRegisters: IntArray, stage: Int): Long {
-        requireLoaded()
-        require(stage in 0..2 && laneRegisters.size == 5 && laneRegisters.all { it >= -1 })
-        return Arena.ofConfined().use { arena ->
-            val vertex = tileVertex.toByteArray(StandardCharsets.UTF_8)
-            val fragment = tileFragment.toByteArray(StandardCharsets.UTF_8)
-            val vertexCode = arena.allocate(vertex.size.toLong()).copyFrom(MemorySegment.ofArray(vertex))
-            val fragmentCode = arena.allocate(fragment.size.toLong()).copyFrom(MemorySegment.ofArray(fragment))
-            val registers = arena.allocateFfmArray(laneRegisters.size, MCDRLayout.I32)
-            MemorySegment.copy(laneRegisters, 0, registers, MCDRLayout.I32, 0L, laneRegisters.size)
-            addr(checkNotNull(MH_createoittileiapipelinev1).invokeExact(desc.pack(arena), pushBytes,
-                vertexCode, vertex.size, fragmentCode, fragment.size, generation, registers, stage) as MemorySegment)
-        }
-    }
-
-    internal fun D3D12AttachOitTileIARouteV1(sourcePipeline: Long, basePipeline: Long): Boolean {
-        requireLoaded()
-        return ok(checkNotNull(MH_attachoittileiaroutev1).invokeExact(ptr(sourcePipeline), ptr(basePipeline)) as Int)
-    }
-
-    internal fun D3D12CreateOpaqueSeedPipelineV1(desc: MCDRPipelineDesc, pushConstantBytes: Int,
-        tileVertex: String, tileFragment: String, programGeneration: Long): Long {
-        requireLoaded()
-        val vertex = tileVertex.toByteArray(Charsets.UTF_8)
-        val fragment = tileFragment.toByteArray(Charsets.UTF_8)
-        return Arena.ofConfined().use { arena ->
-            val packed = desc.pack(arena)
-            val vertexSource = arena.allocateBytes(vertex)
-            val fragmentSource = arena.allocateBytes(fragment)
-            addr(checkNotNull(MH_createopaqueseedpipelinev1).invokeExact(packed, pushConstantBytes,
-                vertexSource, vertex.size, fragmentSource, fragment.size, programGeneration) as MemorySegment)
-        }
-    }
-
-    internal fun D3D12OitShaderPreludeV1(): OitShaderPreludeV1 {
-        requireLoaded()
-        Arena.ofConfined().use { arena ->
-            val required = arena.allocate(MCDRLayout.I32)
-            val abi = arena.allocate(MCDRLayout.I32)
-            val hash = arena.allocate(MCDRLayout.I64)
-            val handle = checkNotNull(MH_oitshaderprelude)
-            val query = handle.invokeExact(MemorySegment.NULL, 0, required, abi, hash) as Int
-            check(query == 1) { "OIT shader contract query failed: ${D3D12LastError()}" }
-            val size = required.get(MCDRLayout.I32, 0)
-            val version = abi.get(MCDRLayout.I32, 0)
-            val fingerprint = hash.get(MCDRLayout.I64, 0)
-            check(size > 1 && version == OitShaderPreludeV1.SUPPORTED_SHADER_ABI) {
-                "Unsupported OIT shader contract: abi=$version bytes=$size"
-            }
-            val source = arena.allocate(size.toLong())
-            val copied = handle.invokeExact(source, size, required, abi, hash) as Int
-            check(copied == 1 && required.get(MCDRLayout.I32, 0) == size &&
-                abi.get(MCDRLayout.I32, 0) == version && hash.get(MCDRLayout.I64, 0) == fingerprint &&
-                source.get(MCDRLayout.I8, size - 1L) == 0.toByte()) {
-                "OIT shader contract changed during transfer: ${D3D12LastError()}"
-            }
-            return OitShaderPreludeV1(version, fingerprint, source.getString(0))
-        }
-    }
-
-    private fun writeOitCapturePipeline(arena: Arena, shaderAbiVersion: Int,
-        shaderContractHash: Long, programGeneration: Long): MemorySegment {
-        require(shaderAbiVersion == OitShaderPreludeV1.SUPPORTED_SHADER_ABI && programGeneration > 0L)
-        val layout = MCDRLayout.OIT_CAPTURE_PIPELINE
-        val input = arena.allocate(layout)
-        input.set(MCDRLayout.I32, layout.byteOffset(MemoryLayout.PathElement.groupElement("schemaVersion")), 1)
-        input.set(MCDRLayout.I32, layout.byteOffset(MemoryLayout.PathElement.groupElement("structSize")), layout.byteSize().toInt())
-        input.set(MCDRLayout.I32, layout.byteOffset(MemoryLayout.PathElement.groupElement("shaderAbiVersion")), shaderAbiVersion)
-        input.set(MCDRLayout.I32, layout.byteOffset(MemoryLayout.PathElement.groupElement("flags")), 1)
-        input.set(MCDRLayout.I64, layout.byteOffset(MemoryLayout.PathElement.groupElement("shaderContractHash")), shaderContractHash)
-        input.set(MCDRLayout.I64, layout.byteOffset(MemoryLayout.PathElement.groupElement("programGeneration")), programGeneration)
-        return input
-    }
-
-    internal fun D3D12CreateGraphicsCapturePipelineV1(desc: MCDRPipelineDesc, pushConstantBytes: Int,
-        shaderAbiVersion: Int, shaderContractHash: Long, programGeneration: Long): Long {
-        requireLoaded()
-        require(pushConstantBytes in 0..128 && pushConstantBytes % 4 == 0)
-        Arena.ofConfined().use { arena ->
-            val descriptor = desc.pack(arena)
-            val capture = writeOitCapturePipeline(arena, shaderAbiVersion, shaderContractHash, programGeneration)
-            return addr(MH_creategraphicscapture!!.invokeExact(descriptor, pushConstantBytes, capture) as MemorySegment)
-        }
-    }
-
-    internal fun D3D12CreateMeshCaptureRootSignatureV1(bindings: List<Pair<Int, Int>>, meshExtras: Int,
-        pushConstantBytes: Int, shaderAbiVersion: Int, shaderContractHash: Long, programGeneration: Long): Long {
-        requireLoaded()
-        require(pushConstantBytes in 0..128 && pushConstantBytes % 4 == 0)
-        require(bindings.all { [type, register] -> type in 0..2 && register in 0..255 })
-        Arena.ofConfined().use { arena ->
-            val packed = arena.allocateBindingPairs(bindings)
-            val capture = writeOitCapturePipeline(arena, shaderAbiVersion, shaderContractHash, programGeneration)
-            return MH_createmeshcaptureroot!!.invokeExact(packed, bindings.size, meshExtras,
-                pushConstantBytes, capture) as Long
-        }
-    }
-
-    internal fun D3D12CreateMeshCapturePipelineWithRootSignatureV1(desc: MCDRMeshPipelineDesc, root: Long,
-        pushConstantBytes: Int, shaderAbiVersion: Int, shaderContractHash: Long, programGeneration: Long): Long {
-        requireLoaded()
-        require(root != 0L && pushConstantBytes in 0..128 && pushConstantBytes % 4 == 0)
-        Arena.ofConfined().use { arena ->
-            val descriptor = desc.pack(arena)
-            val capture = writeOitCapturePipeline(arena, shaderAbiVersion, shaderContractHash, programGeneration)
-            return addr(MH_createmeshcapture!!.invokeExact(descriptor, root, pushConstantBytes, capture) as MemorySegment)
-        }
-    }
-
-    internal fun D3D12CreateTerrainTileRootV1(bindings: List<Pair<Int, Int>>, pushConstantBytes: Int,
-        shaderAbiVersion: Int, shaderContractHash: Long, programGeneration: Long): Long {
-        requireLoaded()
-        require(pushConstantBytes in 0..128 && pushConstantBytes % 4 == 0)
-        require(bindings.all { [type, register] -> type in 0..2 && register in 0..255 })
-        Arena.ofConfined().use { arena ->
-            val packed = arena.allocateBindingPairs(bindings)
-            val capture = writeOitCapturePipeline(arena, shaderAbiVersion, shaderContractHash, programGeneration)
-            return MH_createterrantileroot!!.invokeExact(packed, bindings.size, pushConstantBytes, capture) as Long
-        }
-    }
-
-    internal fun D3D12CreateTerrainTileRouteV1(root: Long, shaderAbiVersion: Int,
-        shaderContractHash: Long, programGeneration: Long): Long {
-        requireLoaded()
-        require(root != 0L)
-        Arena.ofConfined().use { arena ->
-            val capture = writeOitCapturePipeline(arena, shaderAbiVersion, shaderContractHash, programGeneration)
-            return addr(MH_createterrantilroute!!.invokeExact(root, capture) as MemorySegment)
-        }
-    }
-
-    internal fun D3D12BindTerrainTilePipelineV1(route: Long, tilePipeline: Long): Boolean {
-        requireLoaded()
-        require(route != 0L && tilePipeline != 0L)
-        return ok(MH_bindterraintilepipeline!!.invokeExact(ptr(route), ptr(tilePipeline)) as Int)
-    }
-
-    internal fun D3D12BindTerrainTileEnvelopeV1(route: Long, dxil: ByteArray): Boolean {
-        requireLoaded()
-        require(route != 0L && dxil.isNotEmpty())
-        Arena.ofConfined().use { arena ->
-            return ok(MH_bindterraintileenvelopev1!!.invokeExact(
-                ptr(route), arena.allocateBytes(dxil), dxil.size,
-            ) as Int)
-        }
-    }
-
-    internal fun D3D12BindTerrainTileRouteV1(capturePipeline: Long, route: Long): Boolean {
-        requireLoaded()
-        require(capturePipeline != 0L && route != 0L)
-        return ok(MH_bindterrantileroute!!.invokeExact(ptr(capturePipeline), ptr(route)) as Int)
-    }
-
-    internal fun D3D12BindTerrainTileStageV3(sourcePipeline: Long, route: Long, shaderAbiVersion: Int,
-        shaderContractHash: Long, programGeneration: Long, stage: Int, quadsPerMeshlet: Int,
-        laneRegisters: List<Int>): Boolean {
-        requireLoaded()
-        require(sourcePipeline != 0L && route != 0L)
-        require(shaderAbiVersion == OitShaderPreludeV1.SUPPORTED_SHADER_ABI && programGeneration > 0L)
-        require(stage in 0..2 &&
-            (quadsPerMeshlet == 16 || quadsPerMeshlet == 32 || quadsPerMeshlet == 64))
-        require(laneRegisters.size == 5)
-        val layout = MCDRLayout.TERRAIN_TILE_STAGE_V2
-        return Arena.ofConfined().use { arena ->
-            val contract = arena.allocate(layout)
-            contract.set(MCDRLayout.I32, MCDRLayout.TERRAIN_TILE_STAGE_SCHEMA, 2)
-            contract.set(MCDRLayout.I32, MCDRLayout.TERRAIN_TILE_STAGE_SIZE, layout.byteSize().toInt())
-            contract.set(MCDRLayout.I32, MCDRLayout.TERRAIN_TILE_STAGE_SHADER_ABI, shaderAbiVersion)
-            contract.set(MCDRLayout.I32, MCDRLayout.TERRAIN_TILE_STAGE_KIND, stage)
-            contract.set(MCDRLayout.I32, MCDRLayout.TERRAIN_TILE_STAGE_QUADS, quadsPerMeshlet)
-            contract.set(MCDRLayout.I32, MCDRLayout.TERRAIN_TILE_STAGE_ADDRESSING, 1)
-            contract.set(MCDRLayout.I64, MCDRLayout.TERRAIN_TILE_STAGE_HASH, shaderContractHash)
-            contract.set(MCDRLayout.I64, MCDRLayout.TERRAIN_TILE_STAGE_GENERATION, programGeneration)
-            val registers = arena.allocateInts(laneRegisters.toIntArray())
-            ok(MH_bindterraintilestagev3!!.invokeExact(ptr(sourcePipeline), ptr(route), contract, registers) as Int)
-        }
-    }
-
-    internal fun D3D12BindTerrainOpaqueSeedV1(sourcePipeline: Long, route: Long, programGeneration: Long,
-        quadsPerMeshlet: Int): Boolean {
-        requireLoaded()
-        require(sourcePipeline != 0L && route != 0L && programGeneration > 0L)
-        require(quadsPerMeshlet == 16 || quadsPerMeshlet == 32 || quadsPerMeshlet == 64)
-        return ok(MH_bindterrainopaqueseedv1!!.invokeExact(
-            ptr(sourcePipeline), ptr(route), programGeneration, quadsPerMeshlet,
-        ) as Int)
-    }
-
-    internal fun D3D12DestroyTerrainTileRouteV1(route: Long) {
-        if (route == 0L) return
-        requireLoaded()
-        MH_destroyterraintileroute!!.invokeExact(ptr(route))
-    }
-
-    internal fun D3D12OitBeginFrameV1(ctx: Long, input: MemorySegment, output: MemorySegment): Int {
-        requireLoaded()
-        return MH_oitbegin!!.invokeExact(ptr(ctx), input, output) as Int
-    }
-
-    internal fun D3D12OitBeginFrameV2(ctx: Long, input: MemorySegment, output: MemorySegment): Int {
-        requireLoaded()
-        return MH_oitbeginv2!!.invokeExact(ptr(ctx), input, output) as Int
-    }
-
-    internal fun D3D12OitPublishMetadataV1(ctx: Long, frame: Long, input: MemorySegment, output: MemorySegment): Int {
-        requireLoaded()
-        return MH_oitmetadata!!.invokeExact(ptr(ctx), ptr(frame), input, output) as Int
-    }
-
-    internal fun D3D12OitBindDrawV1(ctx: Long, frame: Long, metadata: Long, input: MemorySegment): Int {
-        requireLoaded()
-        return MH_oitbind!!.invokeExact(ptr(ctx), ptr(frame), ptr(metadata), input) as Int
-    }
-
-    internal fun D3D12OitPublishTerrainMetadataV2(ctx: Long, frame: Long, input: MemorySegment,
-        output: MemorySegment): Int {
-        requireLoaded()
-        return MH_oitterrainmetadata!!.invokeExact(ptr(ctx), ptr(frame), input, output) as Int
-    }
-
-    internal fun D3D12OitBindTerrainDrawV2(ctx: Long, frame: Long, metadata: Long, input: MemorySegment): Int {
-        requireLoaded()
-        return MH_oitterrainbind!!.invokeExact(ptr(ctx), ptr(frame), ptr(metadata), input) as Int
-    }
-
-    internal fun D3D12OitUnbindDrawV1(ctx: Long, frame: Long): Int {
-        requireLoaded()
-        return MH_oitunbind!!.invokeExact(ptr(ctx), ptr(frame)) as Int
-    }
-
-    internal fun D3D12OitAbortFrameV1(ctx: Long, frame: Long): Int {
-        requireLoaded()
-        return MH_oitabort!!.invokeExact(ptr(ctx), ptr(frame)) as Int
-    }
-
-    internal fun D3D12OitSealFrameV1(ctx: Long, frame: Long): Int {
-        requireLoaded()
-        return MH_oitseal!!.invokeExact(ptr(ctx), ptr(frame)) as Int
-    }
-
-    internal fun D3D12OitResolveRecordsV3(ctx: Long, input: MemorySegment): Int =
-        vanillaFrameCall(MH_oitresolve, ctx, input)
-
-    private var MH_oitexecutetilestreamv2: MethodHandle? = null
-
-    internal fun captureSampledTextureContentV1(ctx: Long, view: Long, budget: Long,
-        ownerIdentity: MemorySegment, ownerGeneration: MemorySegment, contentVersion: MemorySegment,
-        firstMip: MemorySegment, mipCount: MemorySegment, firstLayer: MemorySegment, layerCount: MemorySegment): Int {
-        requireLoaded()
-        return checkNotNull(MH_oitsampledcontentv1).invokeExact(ptr(ctx), ptr(view), budget,
-            ownerIdentity, ownerGeneration, contentVersion, firstMip, mipCount, firstLayer, layerCount) as Int
-    }
-
-    internal fun hasOitTerrainReplayReadSetV2(): Boolean = LOAD_FAILURE == null &&
-        MH_oitterrainreadsetregisterv2 != null && MH_oitterrainreadsetcancelv2 != null
-
     fun D3D12PushGraphicsConstants(ctx: Long, data: ByteBuffer): Boolean {
         requireLoaded()
         val size = data.remaining()
@@ -2465,8 +2177,15 @@ object MCDR_ABI {
             return addr(MH_createmeshconstants!!.invokeExact(packed, pushConstantBytes) as MemorySegment)
         }
     }
+    internal enum class TerrainGraphBindings { RootBuffers, PageTable }
+
     fun D3D12CreateTerrainWorkGraph(nodes: ByteArray, initialize: ByteArray, finalize: ByteArray,
-                                    uniformRegisters: IntArray, budget: Long): Long {
+        uniformRegisters: IntArray, budget: Long, reduceDepth: ByteArray?): Long =
+        D3D12CreateTerrainWorkGraph(TerrainGraphBindings.RootBuffers, nodes, initialize, finalize,
+            uniformRegisters, budget, reduceDepth)
+
+    internal fun D3D12CreateTerrainWorkGraph(bindings: TerrainGraphBindings, nodes: ByteArray, initialize: ByteArray,
+        finalize: ByteArray, uniformRegisters: IntArray, budget: Long, reduceDepth: ByteArray?): Long {
         requireLoaded()
         require(nodes.isNotEmpty() && initialize.isNotEmpty() && finalize.isNotEmpty() && budget >= 0L)
         require(uniformRegisters.size <= 28 && uniformRegisters.all { it >= 0 })
@@ -2475,26 +2194,19 @@ object MCDR_ABI {
             val initCode = arena.allocateBytes(initialize)
             val finalCode = arena.allocateBytes(finalize)
             val registers = arena.allocateInts(uniformRegisters)
-            return addr(MH_createterrainworkgraph!!.invokeExact(nodeCode, nodes.size, initCode,
-                initialize.size, finalCode, finalize.size, registers, uniformRegisters.size, budget) as MemorySegment)
+            val create = when (bindings) {
+                TerrainGraphBindings.RootBuffers -> MH_createterrainworkgraph
+                TerrainGraphBindings.PageTable -> MH_createterrainworkgraphlayer
+            }
+            return addr(checkNotNull(create).invokeExact(nodeCode, nodes.size, initCode,
+                initialize.size, finalCode, finalize.size, registers, uniformRegisters.size, budget, reduceDepth?.let { arena.allocateBytes(it) } ?: MemorySegment.NULL,
+                reduceDepth?.size ?: 0) as MemorySegment)
         }
     }
 
     fun D3D12VanillaBeginFrame(ctx: Long, input: MemorySegment): Int =
         vanillaFrameCall(MH_vanillabegin, ctx, input)
 
-    internal fun D3D12VanillaRegisterWorldDepthV1(ctx: Long, depth: Long): Int =
-        vanillaFrameCall(MH_vanillaregisterworlddepth, ctx, ptr(depth))
-
-    internal fun D3D12VanillaArmWorldDepthSeedV1(ctx: Long, maxEvents: Int, totalBudgetBytes: Long): Int {
-        requireLoaded()
-        return MH_vanillaarmworlddepthseed!!.invokeExact(ptr(ctx), maxEvents, totalBudgetBytes) as Int
-    }
-
-    internal fun D3D12VanillaSealWorldDepthSeedV1(ctx: Long): Int {
-        requireLoaded()
-        return MH_vanillasealworlddepthseed!!.invokeExact(ptr(ctx)) as Int
-    }
     fun D3D12VanillaWorldReady(ctx: Long, input: MemorySegment): Int =
         vanillaFrameCall(MH_vanillaworld, ctx, input)
 
@@ -2510,9 +2222,31 @@ object MCDR_ABI {
     fun D3D12VanillaPrepareWorldOutput(ctx: Long, input: MemorySegment): Int =
         vanillaFrameCall(MH_vanillaworldoutput, ctx, input)
 
+    fun D3D12BeginIndependentDisplayFrame(ctx: Long): Int {
+        requireLoaded()
+        return MH_beginIndependentDisplay!!.invokeExact(ptr(ctx)) as Int
+    }
+
     fun D3D12BeginDisplayFrame(ctx: Long): Int {
         requireLoaded()
         return MH_begindisplay!!.invokeExact(ptr(ctx)) as Int
+    }
+
+    private object PresentReceiptOffsets {
+        private fun offset(field: String) = MCDRLayout.PRESENT_RECEIPT.byteOffset(MemoryLayout.PathElement.groupElement(field))
+        val identity = offset("identity")
+        val serial = offset("serial")
+        val providerGeneration = offset("providerGeneration")
+        val historyGeneration = offset("historyGeneration")
+        val commandFenceValue = offset("commandFenceValue")
+        val submitQueueFenceValue = offset("submitQueueFenceValue")
+        val presentQueueFenceValue = offset("presentQueueFenceValue")
+        val submissionState = offset("submissionState")
+        val presentOutcome = offset("presentOutcome")
+        val dxgiStatus = offset("dxgiStatus")
+        val flags = offset("flags")
+        val outputFrameCount = offset("outputFrameCount")
+        val retirementState = offset("retirementState")
     }
 
     internal fun D3D12SettleDisplayFrameV1(ctx: Long, timeoutMs: Long): DisplayFrameSettlement {
@@ -2521,7 +2255,6 @@ object MCDR_ABI {
         val layout = MCDRLayout.PRESENT_RECEIPT
         return withScratch(layout.byteSize(), layout.byteAlignment()) { temporary ->
             val output = scratch(0, layout.byteSize(), temporary, layout.byteAlignment())
-            output.fill(0.toByte())
             output.set(MCDRLayout.I32, 0L, 1)
             output.set(MCDRLayout.I32, 4L, layout.byteSize().toInt())
             val result = MH_settledisplay!!.invokeExact(ptr(ctx), timeoutMs, output) as Int
@@ -2529,20 +2262,16 @@ object MCDR_ABI {
             check(output.get(MCDRLayout.I32, 0L) == 1 &&
                 output.get(MCDRLayout.I32, 4L) == layout.byteSize().toInt()) { "Invalid display receipt header" }
             if (result == 0) return@withScratch DisplayFrameSettlement.Empty
-            fun readLong(field: String): Long = output.get(MCDRLayout.I64,
-                layout.byteOffset(MemoryLayout.PathElement.groupElement(field)))
-            fun readInt(field: String): Int = output.get(MCDRLayout.I32,
-                layout.byteOffset(MemoryLayout.PathElement.groupElement(field)))
-            val identity = output.asSlice(layout.byteOffset(MemoryLayout.PathElement.groupElement("identity")), 32L)
+            val identity = output.asSlice(PresentReceiptOffsets.identity, 32L)
             val receipt = DisplayPresentReceipt(
-                readLong("serial"), identity.get(MCDRLayout.I64, 0L), identity.get(MCDRLayout.I64, 8L),
+                output.get(MCDRLayout.I64, PresentReceiptOffsets.serial), identity.get(MCDRLayout.I64, 0L), identity.get(MCDRLayout.I64, 8L),
                 identity.get(MCDRLayout.I64, 16L), identity.get(MCDRLayout.I64, 24L),
-                readLong("providerGeneration"), readLong("historyGeneration"), readLong("commandFenceValue"),
-                readLong("submitQueueFenceValue"), readLong("presentQueueFenceValue"),
-                checkNotNull(DisplaySubmissionState.entries.getOrNull(readInt("submissionState"))),
-                checkNotNull(DisplayPresentOutcome.entries.getOrNull(readInt("presentOutcome"))),
-                readInt("dxgiStatus"), readInt("flags"), readInt("outputFrameCount"),
-                checkNotNull(DisplayPresentRetirement.entries.getOrNull(readInt("retirementState"))),
+                output.get(MCDRLayout.I64, PresentReceiptOffsets.providerGeneration), output.get(MCDRLayout.I64, PresentReceiptOffsets.historyGeneration), output.get(MCDRLayout.I64, PresentReceiptOffsets.commandFenceValue),
+                output.get(MCDRLayout.I64, PresentReceiptOffsets.submitQueueFenceValue), output.get(MCDRLayout.I64, PresentReceiptOffsets.presentQueueFenceValue),
+                checkNotNull(DisplaySubmissionState.entries.getOrNull(output.get(MCDRLayout.I32, PresentReceiptOffsets.submissionState))),
+                checkNotNull(DisplayPresentOutcome.entries.getOrNull(output.get(MCDRLayout.I32, PresentReceiptOffsets.presentOutcome))),
+                output.get(MCDRLayout.I32, PresentReceiptOffsets.dxgiStatus), output.get(MCDRLayout.I32, PresentReceiptOffsets.flags), output.get(MCDRLayout.I32, PresentReceiptOffsets.outputFrameCount),
+                checkNotNull(DisplayPresentRetirement.entries.getOrNull(output.get(MCDRLayout.I32, PresentReceiptOffsets.retirementState))),
             )
             check(receipt.serial > 0L && receipt.outputFrameCount >= 0 && receipt.flags and 7.inv() == 0) {
                 "Invalid display receipt identity or flags"
@@ -2783,7 +2512,7 @@ object MCDR_ABI {
     fun D3D12PrepareTerrainWorkGraph(ctx: Long, program: Long, buffers: LongArray,
                                      offsets: LongArray, lengths: LongArray,
                                      sectionCount: Int, meshletCapacity: Int,
-                                     bindingCount: Int): Long {
+                                     bindingCount: Int, layerScope: Long): Long {
         requireLoaded()
         require(sectionCount > 0 && meshletCapacity > 0)
         require(bindingCount in 1..32 && bindingCount <= buffers.size &&
@@ -2801,7 +2530,7 @@ object MCDR_ABI {
             MemorySegment.copy(offsets, 0, starts, MCDRLayout.I64, 0L, count)
             MemorySegment.copy(lengths, 0, sizes, MCDRLayout.I64, 0L, count)
             addr(MH_prepareterrainworkgraph!!.invokeExact(ptr(ctx), ptr(program), handles,
-                starts, sizes, count, sectionCount, meshletCapacity) as MemorySegment)
+                starts, sizes, count, sectionCount, meshletCapacity, layerScope) as MemorySegment)
         }
     }
 
@@ -2809,6 +2538,54 @@ object MCDR_ABI {
         requireLoaded()
         require(vertexOffset >= 0L)
         return ok(MH_drawterrainworkgraph!!.invokeExact(ptr(ctx), ptr(batch), ptr(vertexBuffer), vertexOffset) as Int)
+    }
+
+    internal fun D3D12PrepareTerrainWorkGraphBatches(bindings: TerrainGraphBindings, ctx: Long, program: Long, buffers: LongArray,
+        offsets: LongArray, lengths: LongArray, bindingCount: Int, sectionCounts: IntArray,
+        meshletCapacities: IntArray, layerScope: Long, batches: LongArray): Boolean {
+        requireLoaded()
+        val batchCount = batches.size
+        val prepare = when (bindings) {
+            TerrainGraphBindings.RootBuffers -> MH_prepareterrainworkgraphbatches
+            TerrainGraphBindings.PageTable -> MH_prepareterrainworkgraphlayer
+        }
+        require(batchCount in 1..65535 && bindingCount in 3..32 &&
+            batchCount <= sectionCounts.size && batchCount <= meshletCapacities.size)
+        val count = batchCount * bindingCount
+        require(count <= buffers.size && count <= offsets.size && count <= lengths.size)
+        val countBytes = checkedArrayBytes(batchCount, MCDRLayout.I32)
+        val batchBytes = checkedArrayBytes(batchCount, MCDRLayout.PTR)
+        val maximumBytes = maxOf(checkedArrayBytes(count, MCDRLayout.PTR),
+            checkedArrayBytes(count, MCDRLayout.I64), batchBytes + 2 * countBytes)
+        return withScratch(maximumBytes, maxOf(MCDRLayout.PTR.byteAlignment(), MCDRLayout.I64.byteAlignment())) { temporary ->
+            val handles = scratchArray(0, count, MCDRLayout.PTR, temporary)
+            val starts = scratchArray(1, count, MCDRLayout.I64, temporary)
+            val sizes = scratchArray(2, count, MCDRLayout.I64, temporary)
+            val batchData = SCRATCH.get().allocate(3, batchBytes + 2 * countBytes, MCDRLayout.PTR.byteAlignment(), temporary)
+            val output = batchData.asSlice(0L, batchBytes)
+            val sections = batchData.asSlice(batchBytes, countBytes)
+            val capacities = batchData.asSlice(batchBytes + countBytes, countBytes)
+            for (index in 0 until count) {
+                require(buffers[index] != 0L && offsets[index] >= 0L && lengths[index] > 0L)
+                handles.setAtIndex(MCDRLayout.PTR, index.toLong(), ptr(buffers[index]))
+            }
+            MemorySegment.copy(offsets, 0, starts, MCDRLayout.I64, 0L, count)
+            MemorySegment.copy(lengths, 0, sizes, MCDRLayout.I64, 0L, count)
+            MemorySegment.copy(sectionCounts, 0, sections, MCDRLayout.I32, 0L, batchCount)
+            MemorySegment.copy(meshletCapacities, 0, capacities, MCDRLayout.I32, 0L, batchCount)
+            val result = checkNotNull(prepare).invokeExact(ptr(ctx), ptr(program), handles,
+                starts, sizes, bindingCount, sections, capacities, batchCount, layerScope, output) as Int
+            if (!ok(result)) return@withScratch false
+            for (index in batches.indices) {
+                batches[index] = addr(output.getAtIndex(MCDRLayout.PTR, index.toLong()))
+            }
+            true
+        }
+    }
+
+    internal fun D3D12TerrainOcclusionEpoch(ctx: Long): Long {
+        requireLoaded()
+        return MH_terrainocclusionepoch!!.invokeExact(ptr(ctx)) as Long
     }
 
     internal fun D3D12DrawTerrainWorkGraphV2(ctx: Long, batch: Long, vertexBuffer: Long,
@@ -2945,15 +2722,6 @@ object MCDR_ABI {
         }
     }
 
-    internal fun D3D12CreateTerrainTileBinningPipeline(dxil: ByteArray): Long {
-        requireLoaded()
-        require(dxil.isNotEmpty())
-        Arena.ofConfined().use { arena ->
-            val code = arena.allocateBytes(dxil)
-            return addr(MH_createterrantilebinningpipeline!!.invokeExact(code, dxil.size) as MemorySegment)
-        }
-    }
-
     /**
      * `Dispatch(x,y,z)` on the open DIRECT list. [uavTexture] must carry `USAGE_STORAGE`(32);
      * native brackets it with COMMON -> UNORDERED_ACCESS -> COMMON, so the caller tracks no state.
@@ -3068,7 +2836,7 @@ object MCDR_ABI {
                 val count = minOf(total, written.coerceAtLeast(0))
                 val out = IntArray(count)
                 for (index in 0 until count) {
-                    out[index] = buf.get(MCDRLayout.I32, index * 4L) as Int
+                    out[index] = buf.get(MCDRLayout.I32, index * 4L)
                 }
                 out
             }
@@ -3199,12 +2967,6 @@ object MCDR_ABI {
         requireLoaded()
         val result = MH_setrastermotiontarget!!.invokeExact(ptr(ctx), ptr(color), ptr(depth), ptr(motion)) as Int
         check(result == 1) { "Raster motion attachment failed: ${D3D12LastError()}" }
-    }
-
-    internal fun D3D12SetAdditionalColorTarget(ctx: Long, target: Long) {
-        requireLoaded()
-        val result = MH_setadditionalcolortarget!!.invokeExact(ptr(ctx), ptr(target)) as Int
-        check(result == 1) { "Additional color attachment failed: ${D3D12LastError()}" }
     }
 
     /** `hasDepth` selects the with/without-depth PSO variant. */
@@ -3535,6 +3297,8 @@ object MCDR_ABI {
             fd(MCDRLayout.I32, MCDRLayout.PTR),
         )
         MH_stoppixtiming = skipOptional("mcdrStopPixTimingCapture", fd(MCDRLayout.I32))
+        MH_debugpanelrender = skipOptional("mcdr_debugPanelRenderV1",
+            fd(MCDRLayout.I32, MCDRLayout.PTR, MCDRLayout.PTR, MCDRLayout.I32, MCDRLayout.I32))
         MH_setshadingrate = skipOptional("mcdrSetShadingRate", fd(MCDRLayout.I32, MCDRLayout.I32))
         MH_setantialiasing = skipOptional("mcdrSetAntiAliasing", fd(MCDRLayout.I32, MCDRLayout.I32))
         MH_setshadingratenow =
@@ -3615,6 +3379,7 @@ object MCDR_ABI {
             MCDRLayout.I32,
             MCDRLayout.I32
         ))
+        MH_createCpuInitializedVertexPage = skip("mcdr_dx12CreateCpuInitializedVertexPage", fd(MCDRLayout.PTR, MCDRLayout.I64))
         MH_createbuffer = skip("mcdr_dx12CreateBuffer", fd(MCDRLayout.PTR, MCDRLayout.I32, MCDRLayout.I64))
         MH_createsampler = skip("mcdr_dx12CreateSampler", fd(
             MCDRLayout.PTR,
@@ -3841,30 +3606,32 @@ object MCDR_ABI {
             MCDRLayout.PTR, MCDRLayout.I32, MCDRLayout.PTR, MCDRLayout.I32, MCDRLayout.I32,
             MCDRLayout.I32, MCDRLayout.PTR, MCDRLayout.I32, MCDRLayout.PTR, MCDRLayout.I32,
             MCDRLayout.PTR))
-        MH_createterrainworkgraph = skip("mcdr_dx12CreateTerrainWorkGraph", fd(MCDRLayout.PTR,
+        val terrainCreate = fd(MCDRLayout.PTR,
             MCDRLayout.PTR, MCDRLayout.I32, MCDRLayout.PTR, MCDRLayout.I32,
-            MCDRLayout.PTR, MCDRLayout.I32, MCDRLayout.PTR, MCDRLayout.I32, MCDRLayout.I64))
+            MCDRLayout.PTR, MCDRLayout.I32, MCDRLayout.PTR, MCDRLayout.I32, MCDRLayout.I64, MCDRLayout.PTR, MCDRLayout.I32)
+        MH_createterrainworkgraph = skip("mcdr_dx12CreateTerrainWorkGraphV3", terrainCreate)
+        MH_createterrainworkgraphlayer = skip("mcdr_dx12CreateTerrainWorkGraphV4", terrainCreate)
         MH_destroyterrainworkgraph = skip("mcdr_dx12DestroyTerrainWorkGraph", fdv(MCDRLayout.PTR))
-        MH_prepareterrainworkgraph = skip("mcdr_dx12PrepareTerrainWorkGraph", fd(MCDRLayout.PTR,
+        MH_prepareterrainworkgraph = skip("mcdr_dx12PrepareTerrainWorkGraphV2", fd(MCDRLayout.PTR,
             MCDRLayout.PTR, MCDRLayout.PTR, MCDRLayout.PTR, MCDRLayout.PTR,
-            MCDRLayout.PTR, MCDRLayout.I32, MCDRLayout.I32, MCDRLayout.I32))
+            MCDRLayout.PTR, MCDRLayout.I32, MCDRLayout.I32, MCDRLayout.I32, MCDRLayout.I64))
+        MH_prepareterrainworkgraphbatches = skip("mcdr_dx12PrepareTerrainWorkGraphBatches",
+            MCDRLayout.PREPARE_TERRAIN_WORK_GRAPH_BATCHES)
+        MH_prepareterrainworkgraphlayer = skip("mcdr_dx12PrepareTerrainWorkGraphLayer",
+            MCDRLayout.PREPARE_TERRAIN_WORK_GRAPH_BATCHES)
+        MH_terrainocclusionepoch = skip("mcdr_dx12TerrainOcclusionEpoch", MCDRLayout.TERRAIN_OCCLUSION_EPOCH)
         MH_drawterrainworkgraph = skip("mcdr_dx12DrawTerrainWorkGraph", fd(MCDRLayout.I32,
             MCDRLayout.PTR, MCDRLayout.PTR, MCDRLayout.PTR, MCDRLayout.I64))
         MH_drawterrainworkgraphv2 = skip("mcdr_dx12DrawTerrainWorkGraphV2", fd(MCDRLayout.I32,
             MCDRLayout.PTR, MCDRLayout.PTR, MCDRLayout.PTR, MCDRLayout.I64, MCDRLayout.I64))
         MH_destroyterrainbatch = skip("mcdr_dx12DestroyTerrainBatch", fdv(MCDRLayout.PTR))
         MH_vanillabegin = skip("mcdr_dx12VanillaBeginFrame", fd(MCDRLayout.I32, MCDRLayout.PTR, MCDRLayout.PTR))
-        MH_vanillaregisterworlddepth = skip("mcdr_dx12VanillaRegisterWorldDepthV1",
-            fd(MCDRLayout.I32, MCDRLayout.PTR, MCDRLayout.PTR))
-        MH_vanillaarmworlddepthseed = skip("mcdr_dx12VanillaArmWorldDepthSeedV1",
-            fd(MCDRLayout.I32, MCDRLayout.PTR, MCDRLayout.I32, MCDRLayout.I64))
-        MH_vanillasealworlddepthseed = skip("mcdr_dx12VanillaSealWorldDepthSeedV1",
-            fd(MCDRLayout.I32, MCDRLayout.PTR))
         MH_vanillaworld = skip("mcdr_dx12VanillaWorldReady", fd(MCDRLayout.I32, MCDRLayout.PTR, MCDRLayout.PTR))
         MH_vanillagui = skip("mcdr_dx12VanillaGuiReady", fd(MCDRLayout.I32, MCDRLayout.PTR, MCDRLayout.PTR))
         MH_vanillapublish = skip("mcdr_dx12VanillaPublishPreparedFrame", fd(MCDRLayout.I32, MCDRLayout.PTR, MCDRLayout.PTR))
         MH_vanillaevaluate = skip("mcdr_dx12VanillaEvaluateReconstruction", fd(MCDRLayout.I32, MCDRLayout.PTR, MCDRLayout.PTR))
         MH_vanillaworldoutput = skip("mcdr_dx12VanillaPrepareWorldOutput", fd(MCDRLayout.I32, MCDRLayout.PTR, MCDRLayout.PTR))
+        MH_beginIndependentDisplay = skip("mcdr_dx12BeginIndependentDisplayFrame", fd(MCDRLayout.I32, MCDRLayout.PTR))
         MH_begindisplay = skip("mcdr_dx12BeginDisplayFrame", fd(MCDRLayout.I32, MCDRLayout.PTR))
         MH_settledisplay = skip("mcdr_dx12SettleDisplayFrameV1", fd(
             MCDRLayout.I32, MCDRLayout.PTR, MCDRLayout.I64, MCDRLayout.PTR))
@@ -3915,59 +3682,6 @@ object MCDR_ABI {
             MCDRLayout.PTR, MCDRLayout.PTR, MCDRLayout.PTR, MCDRLayout.I32))
         MH_creategraphicspipeline = skip("mcdr_dx12CreateGraphicsPipeline", fd(MCDRLayout.PTR, MCDRLayout.PTR))
         MH_creategraphicsconstants = skip("mcdr_dx12CreateGraphicsPipelineWithConstants", fd(MCDRLayout.PTR, MCDRLayout.PTR, MCDRLayout.I32))
-        MH_createoitlaneoperationpipelinev1 = skip("mcdr_dx12CreateOitLaneOperationPipelineV1", fd(MCDRLayout.PTR,
-            MCDRLayout.PTR, MCDRLayout.I32, MCDRLayout.I64, MCDRLayout.I32))
-        MH_createopaqueseedpipelinev1 = skip("mcdr_dx12CreateOpaqueSeedPipelineV1", fd(MCDRLayout.PTR,
-            MCDRLayout.PTR, MCDRLayout.I32, MCDRLayout.PTR, MCDRLayout.I32, MCDRLayout.PTR,
-            MCDRLayout.I32, MCDRLayout.I64))
-        MH_createoittileiapipelinev1 = skip("mcdr_dx12CreateOitTileIAPipelineV1", fd(MCDRLayout.PTR,
-            MCDRLayout.PTR, MCDRLayout.I32, MCDRLayout.PTR, MCDRLayout.I32, MCDRLayout.PTR, MCDRLayout.I32,
-            MCDRLayout.I64, MCDRLayout.PTR, MCDRLayout.I32))
-        MH_attachoittileiaroutev1 = skip("mcdr_dx12AttachOitTileIARouteV1", fd(MCDRLayout.I32,
-            MCDRLayout.PTR, MCDRLayout.PTR))
-        MH_oitshaderprelude = skip("mcdr_dx12OitShaderPreludeV1", fd(MCDRLayout.I32,
-            MCDRLayout.PTR, MCDRLayout.I32, MCDRLayout.PTR, MCDRLayout.PTR, MCDRLayout.PTR))
-        MH_creategraphicscapture = skip("mcdr_dx12CreateGraphicsCapturePipelineV1", fd(MCDRLayout.PTR,
-            MCDRLayout.PTR, MCDRLayout.I32, MCDRLayout.PTR))
-        MH_createmeshcaptureroot = skip("mcdr_dx12CreateMeshCaptureRootV1", fd(MCDRLayout.I64,
-            MCDRLayout.PTR, MCDRLayout.I32, MCDRLayout.I32, MCDRLayout.I32, MCDRLayout.PTR))
-        MH_createmeshcapture = skip("mcdr_dx12CreateMeshCapturePipelineV1", fd(MCDRLayout.PTR,
-            MCDRLayout.PTR, MCDRLayout.I64, MCDRLayout.I32, MCDRLayout.PTR))
-         MH_createterrantileroot = skip("mcdr_dx12CreateTerrainTileRootV1", fd(MCDRLayout.I64,
-             MCDRLayout.PTR, MCDRLayout.I32, MCDRLayout.I32, MCDRLayout.PTR))
-         MH_createterrantilroute = skip("mcdr_dx12CreateTerrainTileRouteV1", fd(MCDRLayout.PTR,
-             MCDRLayout.I64, MCDRLayout.PTR))
-         MH_bindterrantileroute = skip("mcdr_dx12BindTerrainTileRouteV1", fd(MCDRLayout.I32,
-             MCDRLayout.PTR, MCDRLayout.PTR))
-         MH_bindterraintilepipeline = skip("mcdr_dx12BindTerrainTilePipelineV1", fd(MCDRLayout.I32,
-             MCDRLayout.PTR, MCDRLayout.PTR))
-         MH_bindterraintilestagev3 = skip("mcdr_dx12BindTerrainTileStageV3", fd(MCDRLayout.I32,
-             MCDRLayout.PTR, MCDRLayout.PTR, MCDRLayout.PTR, MCDRLayout.PTR))
-         MH_bindterrainopaqueseedv1 = skip("mcdr_dx12BindTerrainOpaqueSeedV1", fd(MCDRLayout.I32,
-             MCDRLayout.PTR, MCDRLayout.PTR, MCDRLayout.I64, MCDRLayout.I32))
-         MH_bindterraintileenvelopev1 = skip("mcdr_dx12BindTerrainTileEnvelopeV1", fd(MCDRLayout.I32,
-             MCDRLayout.PTR, MCDRLayout.PTR, MCDRLayout.I32))
-         MH_destroyterraintileroute = skip("mcdr_dx12DestroyTerrainTileRouteV1", fdv(MCDRLayout.PTR))
-        MH_oitbegin = skip("mcdr_dx12OitBeginFrameV1", fd(MCDRLayout.I32,
-            MCDRLayout.PTR, MCDRLayout.PTR, MCDRLayout.PTR))
-        MH_oitbeginv2 = skip("mcdr_dx12OitBeginFrameV2", fd(MCDRLayout.I32,
-            MCDRLayout.PTR, MCDRLayout.PTR, MCDRLayout.PTR))
-        MH_oitmetadata = skip("mcdr_dx12OitPublishMetadataV1", fd(MCDRLayout.I32,
-            MCDRLayout.PTR, MCDRLayout.PTR, MCDRLayout.PTR, MCDRLayout.PTR))
-        MH_oitterrainmetadata = skip("mcdr_dx12OitPublishTerrainMetadataV2", fd(MCDRLayout.I32,
-            MCDRLayout.PTR, MCDRLayout.PTR, MCDRLayout.PTR, MCDRLayout.PTR))
-        MH_oitbind = skip("mcdr_dx12OitBindDrawV1", fd(MCDRLayout.I32,
-            MCDRLayout.PTR, MCDRLayout.PTR, MCDRLayout.PTR, MCDRLayout.PTR))
-        MH_oitterrainbind = skip("mcdr_dx12OitBindTerrainDrawV2", fd(MCDRLayout.I32,
-            MCDRLayout.PTR, MCDRLayout.PTR, MCDRLayout.PTR, MCDRLayout.PTR))
-        MH_oitunbind = skip("mcdr_dx12OitUnbindDrawV1", fd(MCDRLayout.I32, MCDRLayout.PTR, MCDRLayout.PTR))
-        MH_oitseal = skip("mcdr_dx12OitSealFrameV1", fd(MCDRLayout.I32, MCDRLayout.PTR, MCDRLayout.PTR))
-        MH_oitresolve = skip("mcdr_dx12OitResolveRecordsV3", fd(MCDRLayout.I32, MCDRLayout.PTR, MCDRLayout.PTR))
-        MH_oitabort = skip("mcdr_dx12OitAbortFrameV1", fd(MCDRLayout.I32, MCDRLayout.PTR, MCDRLayout.PTR))
-        MH_oitsampledcontentv1 = skipOptional("mcdr_dx12CaptureSampledTextureContentV1", fd(MCDRLayout.I32,
-            MCDRLayout.PTR, MCDRLayout.PTR, MCDRLayout.I64,
-            MCDRLayout.PTR, MCDRLayout.PTR, MCDRLayout.PTR, MCDRLayout.PTR,
-            MCDRLayout.PTR, MCDRLayout.PTR, MCDRLayout.PTR, MCDRLayout.PTR))
         MH_meshrootsigconstants = skip("mcdr_dx12CreateMeshRootSignatureWithConstants", fd(MCDRLayout.I64, MCDRLayout.PTR, MCDRLayout.I32, MCDRLayout.I32, MCDRLayout.I32))
         MH_pushgraphicsconstants = skip("mcdr_dx12PushGraphicsConstants", fd(MCDRLayout.I32, MCDRLayout.PTR, MCDRLayout.PTR, MCDRLayout.I32))
         MH_ensuregraphicsstate = skip("mcdr_dx12EnsureGraphicsState", fd(MCDRLayout.I32, MCDRLayout.PTR))
@@ -4012,8 +3726,6 @@ object MCDR_ABI {
             MCDRLayout.I32
         ))
         MH_createcomputepipeline = skip("mcdr_dx12CreateComputePipeline", fd(MCDRLayout.PTR, MCDRLayout.PTR, MCDRLayout.I32))
-        MH_createterrantilebinningpipeline = skip("mcdr_dx12CreateTerrainTileBinningPipeline",
-            fd(MCDRLayout.PTR, MCDRLayout.PTR, MCDRLayout.I32))
         MH_dispatchcompute = skip("mcdr_dx12DispatchCompute", fd(
             MCDRLayout.I32,
             MCDRLayout.PTR,
@@ -4080,8 +3792,6 @@ object MCDR_ABI {
         MH_setpipeline = skip("mcdr_dx12SetPipeline", fd(MCDRLayout.I32, MCDRLayout.PTR, MCDRLayout.PTR, MCDRLayout.I32))
         MH_setrastermotiontarget = skip("mcdr_dx12SetRasterMotionTarget", fd(MCDRLayout.I32,
             MCDRLayout.PTR, MCDRLayout.PTR, MCDRLayout.PTR, MCDRLayout.PTR))
-        MH_setadditionalcolortarget = skip("mcdr_dx12SetAdditionalColorTarget", fd(MCDRLayout.I32,
-            MCDRLayout.PTR, MCDRLayout.PTR))
         MH_setscissor = skip("mcdr_dx12SetScissor", fd(
             MCDRLayout.I32,
             MCDRLayout.PTR,

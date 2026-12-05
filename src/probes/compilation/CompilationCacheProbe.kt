@@ -2,7 +2,9 @@ package io.github.dxegp.probes.compilation
 
 import io.github.dxegp.d3d12.shader.CompilationRevokedException
 import io.github.dxegp.d3d12.shader.CompletedCompilationCache
+import io.github.dxegp.render.compilation.ShaderSourceHandoff
 import io.github.dxegp.render.compilation.VersionedPipelinePrewarm
+import java.util.concurrent.CompletableFuture
 import java.util.concurrent.Executor
 import java.util.concurrent.RejectedExecutionException
 
@@ -12,6 +14,8 @@ fun main() {
     stagedPrewarmKeepsOwnershipUntilCloseOrTransfer()
     rejectedDispatchClosesPreparedPipeline()
     revocationAfterLastWorkerClosesPreparedPipeline()
+    rejectedReloadReleasesUnclaimedSource()
+    abandonedReloadLeavesClaimedSourceWithItsOwner()
     println("PASS: compilation generation and prewarm ownership")
 }
 
@@ -110,4 +114,26 @@ private fun revocationAfterLastWorkerClosesPreparedPipeline() {
         check(failure is CompilationRevokedException)
         check(compiled.closed)
     }
+}
+
+private fun rejectedReloadReleasesUnclaimedSource() {
+    val source = Value()
+    val loaded = CompletableFuture<Value>()
+    val handoff = ShaderSourceHandoff(loaded)
+    val rejected = RejectedExecutionException("reload executor stopped")
+    handoff.releaseUnclaimed(rejected)
+    loaded.complete(source)
+    handoff.releaseUnclaimed(rejected)
+    check(source.closed)
+    check(rejected.suppressed.isEmpty())
+    check(!handoff.claim())
+}
+
+private fun abandonedReloadLeavesClaimedSourceWithItsOwner() {
+    val source = Value()
+    val handoff = ShaderSourceHandoff(CompletableFuture.completedFuture(source))
+    check(handoff.claim())
+    handoff.releaseUnclaimed(IllegalStateException("reload aborted after staging"))
+    check(!source.closed)
+    source.close()
 }

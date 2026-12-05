@@ -340,6 +340,7 @@ int formatLogPrefix(char* out, size_t outSize, const char* level, const char* lo
 | `pixCapture` | `false` | 启动时加载 PIX 的抓帧层（`WinPixGpuCapturer.dll`），PIX 才能对本进程抓 GPU 帧 | 必须在**第一个 D3D12 设备创建前**加载，所以 `gameRestart()`；PIX 要开着才能真正保存 |
 | `pixDirectory` | `""` | PIX 安装目录或其中某个 DLL 的路径 | 空 = 自动检测（先找 MCDR.dll 旁边，再找 `%ProgramFiles%\Microsoft PIX\<版本>`）；`gameRestart()` |
 | `pixTimingCapture` | `false` | 启用 F9（`选项 → 控制 → DXRMC`）的 PIX **timing** 抓帧 | 按下才抓，帧数在按下瞬间读配置，**不用重启**；ETW 会话要求当前用户能创建（PIX 文档建议加进 `Performance Log Users` 组，不需要提权） |
+| `debugWindow` | `false` | 显示 D3D12 诊断面板 | 改配置后即时生效。F10 可在本次游戏中开关，键位在 `选项 → 控制 → DXRMC` 修改。 |
 | `pixCaptureFrames` | `600`（60..20000） | 一次按键抓多少帧 | 60 fps 下 600 帧约 10 秒，开内存事件后文件可达数百 MB |
 | `debugLayer` | `false` | 带 D3D12 调试层建设备 | 逐调用校验，帧率代价大；**Agility SDK 的 D3D12Core 生效时会被忽略**（inbox 校验层对不上）；`gameRestart()` |
 | `profiling` | `false` | 逐帧/逐批次计时（对应已弃用的 `DX12_PROF=1` 环境变量）：记录、PSO 绑定、pass 提交的 CPU 毫秒 | 每批几次计时读取；`gameRestart()` 类的一次性读取 |
@@ -351,6 +352,12 @@ int formatLogPrefix(char* out, size_t outSize, const char* level, const char* lo
 | `noCrashPopup` | `false` | 抑制致命错误对话框，只写崩溃报告 | 自动化运行必备（对话框是模态的，会一直等一个不会到来的点击） |
 
 资源、工作图和 ABI 的行为验证位于 `src/probes/`，不在 `D3D12Backend.createDevice` 启动路径执行。
+
+按 F10 切换游戏右上方的诊断面板，标题界面、加载、设置、暂停和世界内都可用。左上角保留给着色器编译进度。按住键只切换一次，正在编辑键位时暂停响应。控制设置可改成其他键、组合键或鼠标按钮。
+
+面板由游戏 GUI 绘制，常规采样间隔 250 ms。Native ImGui 把面板写入 `DynamicTexture` 持有的 RGBA8 像素缓冲，D3D12 按常规 GUI 纹理上传和绘制。字体图集按窗口显示 DPI 和 GUI 缩放后的实际纹理尺寸重建，使用水平 3 倍、垂直 2 倍 oversampling，纹理采样使用双线性过滤，避免高 DPI 或缩放后的文字发虚和锯齿。渲染 FPS 和 CPU 帧耗时取自 Minecraft，呈现 FPS 来自成功回执并包含生成帧。两个等待值显示最近一次结算异步命令提交和读取 Present 回执的 CPU 时间。显存显示适配器专用容量，JVM heap 显示已用和上限。GPU 帧耗时与显存用量、预算显示 `Not measured`。切换世界后重新采样，隐藏面板或退出游戏时释放纹理。
+
+D3D12 地形可见性随 JVM 渲染 profiler 每 300 帧在 DEBUG 日志中报告。`sections` 行的 `refreshes` 是本窗口内实际刷新视锥列表的次数，`reachableNonempty` 是最后一次刷新时该棵八叉树已接纳的不同区块位置数（仅统计插入时已加载、非空的位置），`frustum` 是同次遍历追加到原版 `visibleSections` 的条目数。没有刷新时省略这一行。空区块也可参与 BFS 传播；WG 候选和最终 draw 数需单独采集。
 
 ### 5.3 自动化入口（不是功能开关）
 
@@ -386,6 +393,7 @@ JVM 侧（相对 `Illusion\src\main\kotlin\io\github\dxegp\`）：
 | `d3d12/resource/D3D12GpuBuffer.kt` | 识别设备移除（三个 HRESULT）、一次性报告、把 `mcdrLastError` 原文带进异常 |
 | `d3d12/surface/D3D12GpuSurface.kt` | `present()`：blit/呈现推进、帧统计计数、`DXGI_STATUS_OCCLUDED` 等的 JVM 侧表现 |
 | `diagnostics/D3D12PixCaptureController.kt` | F9 键位与 PIX timing 抓帧的启停/帧数预算（配置在按下瞬间读） |
+| `diagnostics/D3D12DebugWindow.kt` | F10 键位、面板纹理生命周期和每秒最多四次的常规采样 |
 | `config/IllusionConfig.kt` | `[logging]` / `[debug]` 等全部配置项的定义与中英文注释（配置界面文案来源） |
 | `IllusionClient.kt` | 客户端入口：应用默认日志级别、启动 watchdog、注册 PIX 键位 |
 

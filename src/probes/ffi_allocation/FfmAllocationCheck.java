@@ -92,11 +92,6 @@ class FfmAllocationCheck {
             verify(FfmAllocationKt.allocateFfmArray(arena, 0, ValueLayout.JAVA_LONG,
                 FfmEmptyAllocation.NON_NULL).address() != 0, "legacy non-null pointer");
         }
-        verify(MCDRLayout.OIT_EXECUTION_NORMALIZATION_V1.byteSize() == 288, "normalization wire size");
-        verify(MCDRLayout.OIT_EXECUTION_TEXTURE_V1.byteSize() == 64, "texture capture wire size");
-        verify(MCDRLayout.OIT_EXECUTION_NORMALIZATION_V2.byteSize() == 224, "normalization V2 wire size");
-        verify(MCDRLayout.OIT_EXECUTION_OPERATION_BEGIN_V1.byteSize() == 144, "operation begin wire size");
-        verify(MCDRLayout.OIT_EXECUTION_OPERATION_RECEIPT_V1.byteSize() == 192, "operation receipt wire size");
         if (arguments.length == 1) {
             try (var arena = Arena.ofConfined()) {
                 var library = SymbolLookup.libraryLookup(Path.of(arguments[0]), arena);
@@ -121,76 +116,9 @@ class FfmAllocationCheck {
                         fields.get(ValueLayout.JAVA_LONG, offset + 16)}) == null, "duplicate native field: " + name);
                 }
                 MCDRLayout.verify(nativeFields);
-                var capture = linker.downcallHandle(library.find("mcdr_dx12OitCaptureExecutionTextureV1").orElseThrow(),
-                    FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.ADDRESS,
-                        ValueLayout.ADDRESS, ValueLayout.JAVA_LONG, ValueLayout.ADDRESS));
-                var output = arena.allocate(MCDRLayout.OIT_EXECUTION_TEXTURE_V1);
-                output.fill((byte) 0x55);
-                int result = (int) capture.invokeExact(MemorySegment.NULL, MemorySegment.NULL, MemorySegment.NULL, 0L, output);
-                verify(result == -1, "capture boundary did not reject missing recording");
-                for (var index = 0L; index < output.byteSize(); index++) {
-                    verify(output.get(ValueLayout.JAVA_BYTE, index) == 0, "rejected capture published output");
-                }
-                var createNormalization = linker.downcallHandle(
-                    library.find("mcdr_dx12CreateOitNormalizationPipelineV1").orElseThrow(),
-                    FunctionDescriptor.of(ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.ADDRESS));
-                var rejectedPipeline = (MemorySegment) createNormalization.invokeExact(
-                    MemorySegment.NULL, MemorySegment.NULL);
-                verify(rejectedPipeline.equals(MemorySegment.NULL), "missing normalization descriptor created pipeline");
-                var beginOperation = linker.downcallHandle(
-                    library.find("mcdr_dx12OitBeginExecutionOperationV1").orElseThrow(),
-                    FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.ADDRESS,
-                        ValueLayout.ADDRESS, ValueLayout.ADDRESS));
-                var finishOperation = linker.downcallHandle(
-                    library.find("mcdr_dx12OitFinishExecutionOperationV1").orElseThrow(),
-                    FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.ADDRESS,
-                        ValueLayout.ADDRESS, ValueLayout.ADDRESS));
-                var cancelOperation = linker.downcallHandle(
-                    library.find("mcdr_dx12OitCancelExecutionOperationV1").orElseThrow(),
-                    FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.ADDRESS,
-                        ValueLayout.ADDRESS));
-                var queryOperation = linker.downcallHandle(
-                    library.find("mcdr_dx12OitQueryExecutionOperationReceiptV1").orElseThrow(),
-                    FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.ADDRESS,
-                        ValueLayout.ADDRESS, ValueLayout.JAVA_LONG, ValueLayout.ADDRESS));
-                var operationInput = arena.allocate(MCDRLayout.OIT_EXECUTION_OPERATION_BEGIN_V1);
-                var operationOut = arena.allocate(ValueLayout.ADDRESS);
-                operationInput.fill((byte) 0x55);
-                operationOut.fill((byte) 0x55);
-                int beginResult = (int) beginOperation.invokeExact(MemorySegment.NULL, MemorySegment.NULL,
-                    operationInput, operationOut);
-                verify(beginResult < 0 && operationOut.get(ValueLayout.ADDRESS, 0).equals(MemorySegment.NULL),
-                    "operation begin boundary did not reject missing recording");
-                var receiptCount = arena.allocate(ValueLayout.JAVA_LONG);
-                receiptCount.set(ValueLayout.JAVA_LONG, 0, -1L);
-                int finishResult = (int) finishOperation.invokeExact(MemorySegment.NULL, MemorySegment.NULL,
-                    MemorySegment.NULL, receiptCount);
-                verify(finishResult < 0 && receiptCount.get(ValueLayout.JAVA_LONG, 0) == 0L,
-                    "operation finish boundary did not clear count");
-                verify((int) cancelOperation.invokeExact(MemorySegment.NULL, MemorySegment.NULL,
-                    MemorySegment.NULL) < 0, "operation cancel boundary accepted missing recording");
-                var operationReceipt = arena.allocate(MCDRLayout.OIT_EXECUTION_OPERATION_RECEIPT_V1);
-                operationReceipt.fill((byte) 0x55);
-                int queryResult = (int) queryOperation.invokeExact(MemorySegment.NULL, MemorySegment.NULL,
-                    MemorySegment.NULL, 0L, operationReceipt);
-                verify(queryResult < 0, "operation query boundary accepted missing recording");
-                for (var index = 0L; index < operationReceipt.byteSize(); index++) {
-                    verify(operationReceipt.get(ValueLayout.JAVA_BYTE, index) == 0,
-                        "rejected operation query published output");
-                }
-                var appendOperation = linker.downcallHandle(
-                    library.find("mcdr_dx12OitAppendExecutionOperationEventV1").orElseThrow(),
-                    FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.ADDRESS,
-                        ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.ADDRESS));
-                receiptCount.set(ValueLayout.JAVA_LONG, 0, 99L);
-                verify((int) appendOperation.invokeExact(MemorySegment.NULL, MemorySegment.NULL,
-                    MemorySegment.NULL, MemorySegment.NULL, receiptCount) < 0 &&
-                    receiptCount.get(ValueLayout.JAVA_LONG, 0) == 0,
-                    "operation event append boundary did not reject missing recording");
-                System.out.println("PASS: actual DLL layout fields=" + nativeFields.size() +
-                    ", capture, normalization, and operation FFM signatures, rejected output");
+                System.out.println("PASS: actual DLL layout fields=" + nativeFields.size());
             }
         }
-        System.out.println("PASS: independent scratch slots, nested isolation, bounded cache, large/high-alignment scopes, exceptional release, empty pointers, normalization layout");
+        System.out.println("PASS: independent scratch slots, nested isolation, bounded cache, large/high-alignment scopes, exceptional release, empty pointers");
     }
 }

@@ -27,7 +27,6 @@ internal class FfmScratch {
      * calls get a confined arena, so a helper that performs another ABI call cannot overwrite an address still owned
      * by its caller. A later larger target gets a confined arena lazily in [allocate], valid until this scope returns.
      */
-    @Suppress("NOTHING_TO_INLINE")
     inline fun <Result> withScope(
         maximumBytes: Long,
         maximumAlignment: Long,
@@ -66,7 +65,7 @@ internal class FfmScratch {
             return arena.allocate(need, alignment)
         }
         val existing = segments[index]
-        if (existing != null && existing.byteSize() >= need && alignments[index] >= alignment) {
+        if ((existing != null) && (existing.byteSize() >= need) && (alignments[index] >= alignment)) {
             return existing.asSlice(0L, need)
         }
         var capacity = maxOf(INITIAL_CAPACITY, existing?.byteSize() ?: 0L)

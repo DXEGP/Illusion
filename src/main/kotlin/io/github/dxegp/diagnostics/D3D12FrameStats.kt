@@ -19,6 +19,8 @@ object D3D12FrameStats {
     private var windowStartNanos = 0L
     private var windowFrames = 0
     private var outputFps = 0
+    private var lastSampleStartNanos = 0L
+    private var lastSampleEndNanos = 0L
 
     /**
      * output/rendered 的指数平滑值：`presented` 每帧会在 1/2/3 之间跳，直接用单帧值会闪。
@@ -36,6 +38,8 @@ object D3D12FrameStats {
         val elapsed = now - windowStartNanos
         if (elapsed >= WINDOW_NANOS) {
             outputFps = (windowFrames * 1_000_000_000.0 / elapsed).roundToInt()
+            lastSampleStartNanos = windowStartNanos
+            lastSampleEndNanos = now
             windowStartNanos = now
             windowFrames = 0
         }
@@ -44,6 +48,11 @@ object D3D12FrameStats {
     /** 最近一个统计窗口里提交给交换链的帧数；还没有样本时返回 0。 */
     @JvmStatic
     fun outputFps(): Int = outputFps
+
+    internal fun outputFpsSince(startedAtNanos: Long, now: Long): Int? = outputFps.takeIf {
+        lastSampleEndNanos != 0L && lastSampleStartNanos - startedAtNanos >= 0L &&
+            now - lastSampleEndNanos < WINDOW_NANOS * 2
+    }
 
     /** `<rendered>/<output> fps (FG n.nx)`；没有样本时 output 用 rendered 兜底，不显示假的 0。 */
     @JvmStatic
