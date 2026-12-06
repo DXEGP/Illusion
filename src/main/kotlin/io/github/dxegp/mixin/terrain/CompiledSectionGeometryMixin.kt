@@ -23,7 +23,7 @@ abstract class CompiledSectionGeometryMixin : D3D12SectionGeometryOwner {
     @Inject(method = ["<init>"], at = [At("RETURN")])
     private fun D3D12TakeGeometry(view: TranslucencyPointOfView, results: SectionCompiler.Results,
                                    startTimeNs: Long, callback: CallbackInfo) {
-        val pending = results as D3D12CompiledGeometryResult
+        val pending = D3D12CompiledGeometryResult::class.java.cast(results)
         meshGeometry = pending.compiledGeometry ?: return
         pending.compiledGeometry = null
     }

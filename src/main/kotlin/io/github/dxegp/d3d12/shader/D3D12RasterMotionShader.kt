@@ -50,66 +50,9 @@ object D3D12RasterMotionShader {
 
     private val comments = Regex("/\\*.*?\\*/|//[^\\r\\n]*", RegexOption.DOT_MATCHES_ALL)
     private val tokens = Regex("[A-Za-z_][A-Za-z_0-9]*|[0-9]+(?:\\.[0-9]*)?|[^\\s]")
-    private val exactEntityMain = """
-        void main() {
-            gl_Position = ProjMat * ModelViewMat * vec4(Position, 1.0);
-            sphericalVertexDistance = fog_spherical_distance(Position);
-            cylindricalVertexDistance = fog_cylindrical_distance(Position);
-        #ifdef PER_FACE_LIGHTING
-            vec2 light = minecraft_compute_light(Light0_Direction, Light1_Direction, Normal);
-            vertexPerFaceColorBack = minecraft_mix_light_separate(-light, Color);
-            vertexPerFaceColorFront = minecraft_mix_light_separate(light, Color);
-        #elif defined(NO_CARDINAL_LIGHTING)
-            vertexColor = Color;
-        #else
-            vertexColor = minecraft_mix_light(Light0_Direction, Light1_Direction, Normal, Color);
-        #endif
-        #if !defined(EMISSIVE) && !defined(OIT_ALPHA_ONLY)
-            lightMapColor = sample_lightmap(Sampler2, UV2);
-        #endif
-        #if !defined(NO_OVERLAY) && !defined(OIT_ALPHA_ONLY)
-            overlayColor = texelFetch(Sampler1, UV1, 0);
-        #endif
-            texCoord0 = UV0;
-        #ifdef APPLY_TEXTURE_MATRIX
-            texCoord0 = (TextureMat * vec4(UV0, 0.0, 1.0)).xy;
-        #endif
-        #ifdef GLINT
-            texCoordGlint = (TextureMat * vec4(UV0, 0.0, 1.0)).xy;
-        #endif
-        }
-    """.trimIndent()
-    private val exactItemMain = """
-        void main() {
-            gl_Position = ProjMat * ModelViewMat * vec4(Position, 1.0);
-        #ifndef OIT_ALPHA_ONLY
-            sphericalVertexDistance = fog_spherical_distance(Position);
-            cylindricalVertexDistance = fog_cylindrical_distance(Position);
-        #endif
-            vertexColor = minecraft_mix_light(Light0_Direction, Light1_Direction, Normal, Color);
-        #ifndef OIT_ALPHA_ONLY
-            lightMapColor = sample_lightmap(Sampler2, UV2);
-            overlayColor = texelFetch(Sampler1, UV1, 0);
-        #endif
-            texCoord0 = UV0;
-        #ifdef GLINT
-        #ifdef GLINT_SPECIAL
-            texCoordGlint = (TextureMat * vec4(UV3, 0.0, 1.0)).xy;
-        #else
-            texCoordGlint = (TextureMat * vec4(UV0, 0.0, 1.0)).xy;
-        #endif
-        #endif
-        }
-    """.trimIndent()
-    private val exactParticleMain = """
-        void main() {
-            gl_Position = ProjMat * ModelViewMat * vec4(Position, 1.0);
-            sphericalVertexDistance = fog_spherical_distance(Position);
-            cylindricalVertexDistance = fog_cylindrical_distance(Position);
-            texCoord0 = UV0;
-            vertexColor = Color * sample_lightmap(Sampler2, UV2);
-        }
-    """.trimIndent()
+    private val exactEntityMain = D3D12ShaderSourceFiles.read("motion/entity_main.glsl")
+    private val exactItemMain = D3D12ShaderSourceFiles.read("motion/item_main.glsl")
+    private val exactParticleMain = D3D12ShaderSourceFiles.read("motion/particle_main.glsl")
     private val supportedMains = listOf(exactEntityMain, exactItemMain, exactParticleMain)
     private val supportedMainTokens = supportedMains.map { main -> tokens.findAll(main).map { it.value }.toList() }
     private val protectedIdentifiers = Regex("[A-Za-z_][A-Za-z_0-9]*")
@@ -165,7 +108,7 @@ object D3D12RasterMotionShader {
         if (positions.size > 1) return null
         val arguments = fragmentEntry.arguments.map { it.declaration }.toMutableList()
         val pixelPosition = positions.singleOrNull() ?: "DXRMRasterPosition".also {
-            arguments.add("float4 $it : SV_Position")
+            arguments.add(D3D12ShaderSourceFiles.read("motion/position_argument.hlsli").trimEnd())
         }
         val depth = fragmentFields.singleOrNull {
             it.semantic.equals("SV_Depth", true) || it.semantic.equals("SV_DepthGreaterEqual", true) ||
@@ -180,57 +123,38 @@ object D3D12RasterMotionShader {
         val color = targets.singleOrNull { it.semantic.equals("SV_Target0", true) && it.type == "float4" }
             ?: return null
         val value = if (fragmentEntry.semantic != null) "original" else "original.${color.name}"
-        val copies = if (fragmentEntry.semantic != null) "output.original = original;" else
-            fragmentFields.joinToString("\n") { "output.${it.name} = original.${it.name};" }
+        val copies = copyOutputs(fragmentFields, fragmentEntry.semantic)
         val surfaceMotion = surfaceMotion(contract, value, originalDepth)
-        return renamed(shader.fragmentHlsl, fragmentEntry) + "\n" + """
-            struct DXRMRasterTerrainFragmentOutput {
-                ${fragmentFields.joinToString("\n") { it.declaration + ";" }}
-                float4 DXRMRasterMotion : SV_Target$motionTarget;
-            };
-            DXRMRasterTerrainFragmentOutput main(${arguments.joinToString(", ")}) {
-                ${fragmentEntry.result} original = DXRMRasterOriginalMain(${fragmentEntry.arguments.joinToString(", ") { it.name }});
-                DXRMRasterTerrainFragmentOutput output = (DXRMRasterTerrainFragmentOutput)0;
-                $copies
-                $surfaceMotion
-                return output;
-            }
-        """.trimIndent()
+        return renamed(shader.fragmentHlsl, fragmentEntry) + "\n" + D3D12ShaderSourceFiles.template(
+                "motion/terrain_fragment.hlsli",
+                "FIELDS" to fragmentFields.joinToString("\n") { it.declaration + ";" },
+                "MOTION_TARGET" to motionTarget,
+                "ARGUMENTS" to arguments.joinToString(", "),
+                "RESULT_TYPE" to fragmentEntry.result,
+                "CALL_ARGUMENTS" to fragmentEntry.arguments.joinToString(", ") { it.name },
+                "COPIES" to copies,
+                "SURFACE_MOTION" to surfaceMotion,
+            )
     }
 
     private fun surfaceMotion(contract: D3D12RasterMotionContract, value: String, originalDepth: String): String {
-        val contributes = when (contract.composition) {
-            D3D12RasterComposition.REPLACE -> "true"
-            D3D12RasterComposition.SOURCE_OVER -> "$value.a != 0.0"
-            D3D12RasterComposition.PREMULTIPLIED_OVER -> "$value.a != 0.0 || any($value.rgb != 0.0)"
-            D3D12RasterComposition.ADD_ALPHA -> "any(($value.rgb * $value.a) != 0.0)"
-            D3D12RasterComposition.ADD_COLOR,
-            D3D12RasterComposition.ADD -> "any($value.rgb != 0.0)"
-        }
-        val replaces = when (contract.composition) {
-            D3D12RasterComposition.REPLACE -> "true"
-            D3D12RasterComposition.SOURCE_OVER,
-            D3D12RasterComposition.PREMULTIPLIED_OVER -> "$value.a == 1.0"
-            else -> "false"
-        }
         val invalidDepth = when (contract.source) {
             D3D12RasterMotionSource.CELESTIAL_TRANSFORM -> D3D12RasterMotionTuple.CELESTIAL_INVALID
             D3D12RasterMotionSource.OIT_COMPOSITE -> D3D12RasterMotionTuple.OIT_INVALID
             else -> D3D12RasterMotionTuple.SURFACE_INVALID
         }
-        val cameraSurface = if (contract.source == D3D12RasterMotionSource.CAMERA_REPROJECTION) """
-            if (replaces && isfinite(depth)) {
-                output.DXRMRasterMotion = float4(depth, 0.0, ${D3D12RasterMotionTuple.CAMERA_SURFACE}, 1.0);
-            }
-        """.trimIndent() else ""
-        return """
-            float depth = $originalDepth;
-            bool contributes = !all(isfinite($value)) || ($contributes);
-            bool replaces = all(isfinite($value)) && ($replaces);
-            if (!contributes) return output;
-            output.DXRMRasterMotion = float4(isfinite(depth) ? depth : 1.0, 0.0, $invalidDepth, 1.0);
-            $cameraSurface
-        """.trimIndent()
+        return D3D12ShaderSourceFiles.template(
+            "motion/surface_motion.hlsli",
+            "ORIGINAL_DEPTH" to originalDepth,
+            "COLOR" to value,
+            "REPLACE" to if (contract.composition == D3D12RasterComposition.REPLACE) 1 else 0,
+            "SOURCE_OVER" to if (contract.composition == D3D12RasterComposition.SOURCE_OVER) 1 else 0,
+            "PREMULTIPLIED_OVER" to if (contract.composition == D3D12RasterComposition.PREMULTIPLIED_OVER) 1 else 0,
+            "ADD_ALPHA" to if (contract.composition == D3D12RasterComposition.ADD_ALPHA) 1 else 0,
+            "INVALID_DEPTH" to invalidDepth,
+            "CAMERA_REPROJECTION" to if (contract.source == D3D12RasterMotionSource.CAMERA_REPROJECTION) 1 else 0,
+            "CAMERA_SURFACE" to D3D12RasterMotionTuple.CAMERA_SURFACE,
+        )
     }
 
     fun build(shader: D3D12CompiledShader, motionTarget: Int,
@@ -260,22 +184,16 @@ object D3D12RasterMotionShader {
         val vertexId = vertexEntry.arguments.singleOrNull { it.semantic.equals("SV_VertexID", true) }
         if (vertexId != null && vertexId.type != "uint") return null
         val vertexArguments = vertexEntry.arguments.map { it.declaration }.toMutableList()
-        if (vertexId == null) vertexArguments.add("uint DXRMRasterVertexId : SV_VertexID")
+        if (vertexId == null) {
+            vertexArguments.add(D3D12ShaderSourceFiles.read("motion/vertex_id_argument.hlsli").trimEnd())
+        }
         val vertexIdName = vertexId?.name ?: "DXRMRasterVertexId"
         val vertexCalls = vertexEntry.arguments.joinToString(", ") { it.name }
         val vertexMotion = when (source) {
-            D3D12RasterMotionSource.VERTEX_HISTORY -> """
-                uint vertexId = $vertexIdName;
-                if (DXRMRasterHistory.z != 0 && vertexId >= DXRMRasterHistory.x &&
-                    vertexId - DXRMRasterHistory.x < DXRMRasterHistory.y) {
-                    float4 previous = DXRMRasterHistoryBuffer[vertexId - DXRMRasterHistory.x];
-                    if (previous.w > 0.5 && all(isfinite(previous.xyz))) {
-                        output.DXRMRasterPreviousClip = mul(DXRMRasterPreviousViewProjection, float4(previous.xyz, 1.0));
-                        output.DXRMRasterPreviousClip.y *= DXRMRasterJitter.z;
-                        output.DXRMRasterHistoryValid = 1.0;
-                    }
-                }
-            """.trimIndent()
+            D3D12RasterMotionSource.VERTEX_HISTORY -> D3D12ShaderSourceFiles.template(
+                "motion/vertex_history.hlsli",
+                "VERTEX_ID" to vertexIdName,
+            )
             D3D12RasterMotionSource.CELESTIAL_TRANSFORM -> {
                 val positions = vertexEntry.arguments.flatMap { argument ->
                     if (argument.semantic != null) {
@@ -286,33 +204,27 @@ object D3D12RasterMotionShader {
                     }?.map { "${argument.name}.${it.name}" } ?: emptyList()
                 }
                 val position = positions.singleOrNull() ?: return null
-                """
-                    if (DXRMRasterHistory.z != 0 && all(isfinite($position))) {
-                        output.DXRMRasterPreviousClip = mul(DXRMRasterPreviousViewProjection, float4($position, 1.0));
-                        output.DXRMRasterPreviousClip.y *= DXRMRasterJitter.z;
-                        output.DXRMRasterHistoryValid = 1.0;
-                    }
-                """.trimIndent()
+                D3D12ShaderSourceFiles.template(
+                    "motion/celestial_transform.hlsli",
+                    "POSITION" to position,
+                )
             }
             D3D12RasterMotionSource.CAMERA_REPROJECTION,
             D3D12RasterMotionSource.CONTRIBUTION_ONLY,
             D3D12RasterMotionSource.OIT_COMPOSITE -> ""
         }
-        val vertex = renamed(shader.vertexHlsl, vertexEntry) + "\n" + parameters + "\n" + """
-            Buffer<float4> DXRMRasterHistoryBuffer : register(t$historyBinding, space0);
-            struct DXRMRasterVertexOutput {
-                ${vertexFields.joinToString("\n") { it.declaration + ";" }}
-                float4 DXRMRasterPreviousClip : LOC$previousLocation;
-                noperspective float DXRMRasterHistoryValid : LOC${previousLocation + 1};
-            };
-            DXRMRasterVertexOutput main(${vertexArguments.joinToString(", ")}) {
-                ${vertexEntry.result} original = DXRMRasterOriginalMain($vertexCalls);
-                DXRMRasterVertexOutput output = (DXRMRasterVertexOutput)0;
-                ${vertexFields.joinToString("\n") { "output.${it.name} = original.${it.name};" }}
-                $vertexMotion
-                return output;
-            }
-        """.trimIndent()
+        val vertex = renamed(shader.vertexHlsl, vertexEntry) + "\n" + parameters + "\n" + D3D12ShaderSourceFiles.template(
+                "motion/vertex.hlsli",
+                "HISTORY_BINDING" to historyBinding,
+                "FIELDS" to vertexFields.joinToString("\n") { it.declaration + ";" },
+                "VALID_LOCATION" to previousLocation + 1,
+                "PREVIOUS_LOCATION" to previousLocation,
+                "ARGUMENTS" to vertexArguments.joinToString(", "),
+                "RESULT_TYPE" to vertexEntry.result,
+                "CALL_ARGUMENTS" to vertexCalls,
+                "COPIES" to copyOutputs(vertexFields, null),
+                "VERTEX_MOTION" to vertexMotion,
+            )
         val canonical = vertexFields.mapIndexed { index, field ->
             Field(field.declaration.replace(Regex("\\b${Regex.escape(field.name)}\\s*:"), "DXRMRasterInput$index :"),
                 field.type, "DXRMRasterInput$index", field.semantic)
@@ -340,10 +252,12 @@ object D3D12RasterMotionShader {
                 callArguments.add(source)
             } else {
                 val members = fields(shader.fragmentHlsl, argument.type) ?: return null
-                initialization.add("${argument.type} ${argument.name} = (${argument.type})0;")
+                initialization.add(D3D12ShaderSourceFiles.template(
+                    "motion/initialize_argument.hlsli", "TYPE" to argument.type, "NAME" to argument.name,
+                ))
                 for (field in members) {
                     val source = sourceFor(field) ?: return null
-                    initialization.add("${argument.name}.${field.name} = $source;")
+                    initialization.add(assignment("${argument.name}.${field.name}", source))
                 }
                 callArguments.add(argument.name)
             }
@@ -353,7 +267,7 @@ object D3D12RasterMotionShader {
         val missingInputs = canonical.filter { it.semantic.startsWith("LOC") && it.semantic !in originalInputs }
         if (missingInputs.any { !it.type.startsWith("float") }) return null
         val retainInputs = missingInputs.joinToString(" && ") {
-            "all(isfinite(DXRMRasterInput.${it.name}))"
+            D3D12ShaderSourceFiles.template("motion/retain_input.hlsli", "FIELD" to it.name)
         }.ifEmpty { "true" }
         val depth = fragmentFields.singleOrNull {
             it.semantic.equals("SV_Depth", true) || it.semantic.equals("SV_DepthGreaterEqual", true) ||
@@ -365,45 +279,40 @@ object D3D12RasterMotionShader {
             fragmentEntry.semantic != null -> "original"
             else -> "original.${depth.name}"
         }
-        val fragmentCopies = if (fragmentEntry.semantic != null) "output.original = original;" else
-            fragmentFields.joinToString("\n") { "output.${it.name} = original.${it.name};" }
+        val fragmentCopies = copyOutputs(fragmentFields, fragmentEntry.semantic)
         val color = targets.singleOrNull { it.semantic.equals("SV_Target0", true) && it.type == "float4" }
             ?: return null
         val value = if (fragmentEntry.semantic != null) "original" else "original.${color.name}"
         val surfaceMotion = surfaceMotion(contract, value, originalDepth)
         val validDepth = if (source == D3D12RasterMotionSource.CELESTIAL_TRANSFORM)
             "${D3D12RasterMotionTuple.CELESTIAL_VALID}" else "depth"
-        val fragment = renamed(shader.fragmentHlsl, fragmentEntry) + "\n" + parameters + "\n" + """
-            struct DXRMRasterFragmentInput {
-                ${canonical.joinToString("\n") { it.declaration + ";" }}
-                float4 DXRMRasterPreviousClip : LOC$previousLocation;
-                noperspective float DXRMRasterHistoryValid : LOC${previousLocation + 1};
-            };
-            struct DXRMRasterFragmentOutput {
-                ${fragmentFields.joinToString("\n") { it.declaration + ";" }}
-                float4 DXRMRasterMotion : SV_Target$motionTarget;
-            };
-            DXRMRasterFragmentOutput main(${fragmentArguments.joinToString(", ")}) {
-                ${initialization.joinToString("\n")}
-                ${fragmentEntry.result} original = DXRMRasterOriginalMain(${callArguments.joinToString(", ")});
-                DXRMRasterFragmentOutput output = (DXRMRasterFragmentOutput)0;
-                $fragmentCopies
-                $surfaceMotion
-                if (replaces && $retainInputs && DXRMRasterInput.DXRMRasterHistoryValid >= 1.0 && all(isfinite($fragmentMotionInput)) &&
-                    $fragmentMotionInput.w > 0.0001 && isfinite(depth)) {
-                    float2 previousNdc = $fragmentMotionInput.xy / $fragmentMotionInput.w;
-                    float2 previousUv = float2(previousNdc.x * 0.5 + 0.5, 0.5 - previousNdc.y * 0.5);
-                    float2 motion = previousUv * DXRMRasterViewport.zw + DXRMRasterViewport.xy - $pixelPosition.xy;
-                    motion += float2(DXRMRasterJitter.x, -DXRMRasterJitter.y);
-                    if (all(isfinite(motion)) && all(abs(motion) <= 65504.0)) {
-                        output.DXRMRasterMotion = float4(motion, $validDepth, 1.0);
-                    }
-                }
-                return output;
-            }
-        """.trimIndent()
+        val fragment = renamed(shader.fragmentHlsl, fragmentEntry) + "\n" + parameters + "\n" + D3D12ShaderSourceFiles.template(
+                "motion/fragment.hlsli",
+                "INPUT_FIELDS" to canonical.joinToString("\n") { it.declaration + ";" },
+                "VALID_LOCATION" to previousLocation + 1,
+                "PREVIOUS_LOCATION" to previousLocation,
+                "OUTPUT_FIELDS" to fragmentFields.joinToString("\n") { it.declaration + ";" },
+                "MOTION_TARGET" to motionTarget,
+                "ARGUMENTS" to fragmentArguments.joinToString(", "),
+                "INITIALIZATION" to initialization.joinToString("\n"),
+                "RESULT_TYPE" to fragmentEntry.result,
+                "CALL_ARGUMENTS" to callArguments.joinToString(", "),
+                "COPIES" to fragmentCopies,
+                "SURFACE_MOTION" to surfaceMotion,
+                "RETAIN_INPUTS" to retainInputs,
+                "MOTION_INPUT" to fragmentMotionInput,
+                "PIXEL_POSITION" to pixelPosition,
+                "VALID_DEPTH" to validDepth,
+            )
         return D3D12RasterMotionProgram(vertex, fragment, parameterBinding, historyBinding)
     }
+
+    private fun copyOutputs(fields: List<Field>, semantic: String?): String =
+        if (semantic != null) assignment("output.original", "original")
+        else fields.joinToString("\n") { assignment("output.${it.name}", "original.${it.name}") }
+
+    private fun assignment(destination: String, source: String): String =
+        D3D12ShaderSourceFiles.template("motion/assignment.hlsli", "DESTINATION" to destination, "SOURCE" to source)
 
     private fun entry(source: String): Entry? {
         val match = entryPattern.find(source) ?: return null
@@ -438,12 +347,8 @@ object D3D12RasterMotionShader {
         return source.replaceRange(entry.match.range, signature)
     }
 
-    private fun parameters(binding: Int): String = """
-        cbuffer DXRMRasterMotionParams : register(b$binding, space0) {
-            float4x4 DXRMRasterPreviousViewProjection;
-            float4 DXRMRasterViewport;
-            float4 DXRMRasterJitter;
-            uint4 DXRMRasterHistory;
-        };
-    """.trimIndent()
+    private fun parameters(binding: Int): String = D3D12ShaderSourceFiles.template(
+                "motion/parameters.hlsli",
+                "BINDING" to binding,
+            )
 }

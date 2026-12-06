@@ -130,7 +130,7 @@ object D3D12ItemMotionCapture {
                     ItemStackRenderState.FoilType.SPECIAL -> material.itemGlintSpecialRenderType()
                 }
                 val setup = (renderType as RenderTypeMotionAccessor).illusionMotionState()
-                (setup as RenderSetupMotionAccessor).illusionMotionLayering().modifier != null
+                RenderSetupMotionAccessor::class.java.cast(setup).illusionMotionLayering().modifier != null
             }) return
         val existing = identities[entity.id]
         val identity = if (existing?.entity?.get() === entity) existing.token else nextIdentity++.also {

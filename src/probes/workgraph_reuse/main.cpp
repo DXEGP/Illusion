@@ -1,4 +1,5 @@
 #include "mcdr_abi.h"
+#include "../shader_source.h"
 
 #include <array>
 #include <cstdint>
@@ -106,24 +107,12 @@ int main() {
             "Query adapter");
         std::cout << description.data() << '\n';
 
-        constexpr char source[] = R"(
-            struct InputRecord { uint offset; uint value; };
-            cbuffer InputConstants : register(b0) { uint cbvValue; uint cbvPadding[63]; };
-            ByteAddressBuffer input : register(t0);
-            RWByteAddressBuffer output0 : register(u0);
-            RWByteAddressBuffer output1 : register(u1);
-            [Shader("node")][NodeLaunch("thread")][NodeIsProgramEntry]
-            void Entry(ThreadNodeInputRecord<InputRecord> record) {
-                uint value = cbvValue + input.Load(0) + record.Get().value;
-                output0.Store(record.Get().offset, value);
-                output1.Store(record.Get().offset, value);
-            }
-        )";
-        const int32_t dxilBytes = mcdr_dx12CompileShaderDxc(source, sizeof(source) - 1,
+        const auto source = probe::readShader("shaders/reuse.hlsl");
+        const int32_t dxilBytes = mcdr_dx12CompileShaderDxc(source.data(), static_cast<int32_t>(source.size()),
             "", "lib_6_9", nullptr, 0);
         require(dxilBytes > 0, "Compile Work Graph size");
         std::vector<uint8_t> dxil(static_cast<size_t>(dxilBytes));
-        require(mcdr_dx12CompileShaderDxc(source, sizeof(source) - 1, "", "lib_6_9",
+        require(mcdr_dx12CompileShaderDxc(source.data(), static_cast<int32_t>(source.size()), "", "lib_6_9",
             dxil.data(), dxilBytes) == dxilBytes, "Compile Work Graph");
 
         constexpr std::array<uint32_t, 12> normalBindings{0, 0, 0, 1, 0, 0, 2, 0, 0, 2, 1, 0};

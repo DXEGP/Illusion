@@ -13,7 +13,7 @@ internal data class D3D12TerrainVisibilityProgram(
 )
 
 internal class D3D12TerrainProgram(val handle: Long, val pageLimit: Int, val bindings: MCDR_ABI.TerrainGraphBindings,
-    val visibility: D3D12TerrainVisibilityProgram?)
+    val visibility: D3D12TerrainVisibilityProgram?, val candidateLayout: MCDR_ABI.TerrainCandidateLayout)
 class D3D12CompiledRenderPipeline(
     private val info: RenderPipeline,
     private var handle: Long,
@@ -25,6 +25,9 @@ class D3D12CompiledRenderPipeline(
     internal val uniformBindings = bindingLayout.entries.filter { it.type == D3D12BindGroupEntry.Type.UNIFORM_BUFFER }
     private val motionBindingLayouts = HashMap<String, D3D12BindingLayout>()
     private val additionalBindingLayouts = HashMap<String, D3D12BindingLayout>()
+    @Volatile
+    private var closed = false
+    private var retainedPasses = 0
 
     @Synchronized
     internal fun motionBindingLayout(parameterName: String, historyName: String,
@@ -123,7 +126,9 @@ class D3D12CompiledRenderPipeline(
     private var lineQuadPso: Long = 0L
 
     /** 挂上三角形变体（重复挂会先释放旧的）。 */
+    @Synchronized
     fun attachLineQuadVariant(pso: Long) {
+        check(!closed && retainedPasses == 0)
         if (this.lineQuadPso != 0L && this.lineQuadPso != pso) {
             MCDR_ABI.D3D12DestroyPipeline(this.lineQuadPso)
         }
@@ -146,7 +151,7 @@ class D3D12CompiledRenderPipeline(
 
     /** 本实现自己的有效性判据（26.3 的基类只剩 [isClosed]/[close]）。 */
     fun isValid(): Boolean {
-        return this.handle != 0L
+        return !closed && this.handle != 0L
     }
 
     /**
@@ -165,11 +170,30 @@ class D3D12CompiledRenderPipeline(
     }
 
     override fun isClosed(): Boolean {
-        return this.handle == 0L
+        return closed || this.handle == 0L
+    }
+
+    @Synchronized
+    internal fun retainPass() {
+        check(isValid()) { "Cannot record a closed graphics pipeline" }
+        retainedPasses++
+    }
+
+    @Synchronized
+    internal fun releasePass() {
+        check(retainedPasses > 0)
+        retainedPasses--
+        if (retainedPasses == 0 && closed) destroyHandles()
     }
 
     @Synchronized
     override fun close() {
+        if (closed) return
+        closed = true
+        if (retainedPasses == 0) destroyHandles()
+    }
+
+    private fun destroyHandles() {
         if (rasterMotionPso != 0L) MCDR_ABI.D3D12DestroyPipeline(rasterMotionPso)
         rasterMotionPso = 0L
         if (rasterMotionLineQuadPso != 0L) MCDR_ABI.D3D12DestroyPipeline(rasterMotionLineQuadPso)

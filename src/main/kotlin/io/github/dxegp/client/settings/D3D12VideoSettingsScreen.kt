@@ -20,7 +20,6 @@ class D3D12VideoSettingsScreen @JvmOverloads constructor(
     private val parent: Screen,
     private val content: D3D12VideoSettingsContent = D3D12VideoSettingsContent(),
 ) : Screen(Component.translatable("dxr_mc.video.title")) {
-
     private val pages = content.pages()
 
     private val widgets: MutableList<D3D12Widget> = ArrayList()

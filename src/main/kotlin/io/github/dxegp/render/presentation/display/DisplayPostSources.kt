@@ -32,10 +32,8 @@ internal object DisplayPostSources {
         if (compiledSources[pipeline]?.compiled?.get() === compiled) return
         val vertexId = pipeline.shaders[ShaderType.VERTEX]
         val exactColor = source is ShaderManager.Configs && vertexId?.toString() == "minecraft:core/screenquad" &&
-            pipeline.shaderDefines.flags().isEmpty() && pipeline.shaderDefines.values().isEmpty() &&
-            pipeline.primitiveTopology == PrimitiveTopology.TRIANGLES &&
-            vertexId != null && fingerprint(source.getShader(vertexId, ShaderType.VERTEX)) == SCREEN_QUAD &&
-            fingerprint(source.getShader(fragmentId, ShaderType.FRAGMENT)) == expected
+                pipeline.shaderDefines.flags().isEmpty() && pipeline.shaderDefines.values().isEmpty() &&
+                pipeline.primitiveTopology == PrimitiveTopology.TRIANGLES && fingerprint(source.getShader(vertexId, ShaderType.VERTEX)) == SCREEN_QUAD && fingerprint(source.getShader(fragmentId, ShaderType.FRAGMENT)) == expected
         compiledSources[pipeline] = CompiledSource(WeakReference(compiled), exactColor)
     }
 

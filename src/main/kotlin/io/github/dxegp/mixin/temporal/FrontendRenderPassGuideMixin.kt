@@ -27,7 +27,7 @@ internal abstract class FrontendRenderPassGuideMixin : D3D12MeshDrawCapture.Terr
     @Shadow
     private var boundPipeline: FrontendRenderPipeline? = null
 
-    override fun drawTerrainLayer(batches: List<D3D12MeshDrawCapture.Batch>) {
+    override fun drawTerrainLayer(batches: List<D3D12MeshDrawCapture.TerrainBatch>) {
         val terrainBackend = backend as D3D12RenderPassBackend
         terrainBackend.withTerrainLayer(batches) { draw ->
             val bindingSerial = D3D12RasterMotionCapture.worldHistoryBindingSerial()

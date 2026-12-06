@@ -1,0 +1,1 @@
+#define TERRAIN_PAGE_TABLE 1

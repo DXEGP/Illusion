@@ -2,6 +2,7 @@ package io.github.dxegp.render.terrain.mesh
 
 import com.mojang.blaze3d.systems.RenderSystem
 import io.github.dxegp.config.D3D12Settings
+import io.github.dxegp.d3d12.device.D3D12AdapterInfo
 import net.minecraft.client.renderer.chunk.ChunkSectionLayer
 import com.mojang.blaze3d.vertex.StagingBuffer
 import com.mojang.blaze3d.vertex.TlsfAllocator
@@ -22,9 +23,11 @@ internal class D3D12TerrainVertexBuffer(private val layerLabel: String, private 
     UberGpuBuffer<SectionMesh>(layerLabel, GpuBuffer.USAGE_VERTEX, pageSize, alignment, staging), TerrainGeometryAllocationOwner {
     private val pages = D3D12TerrainVertexPages(pageSize.toLong(), alignment, lock)
     private val originals = D3D12TerrainVertexPages(4L * 1024 * 1024, alignment, lock, pages.leases,
-        D3D12TerrainVertexPages.RangeReuse.FRESH_CPU_WRITES)
+        D3D12TerrainVertexPages.RangeReuse.FRESH_CPU_WRITES, growthPageBytes = 16L * 1024 * 1024,
+        indexedExposure = pages.indexedExposure)
     private val compactPages = D3D12TerrainVertexPages(4L * 1024 * 1024, D3D12CompactTerrainVertex.STRIDE, lock,
-        growthPageBytes = 16L * 1024 * 1024)
+        growthPageBytes = 16L * 1024 * 1024,
+        residentLayer = layer.takeIf { (D3D12AdapterInfo.current?.resourceBindingTier ?: 0) >= 3 })
     private val staged = LinkedHashMap<SectionMesh, StagedVertexUpload>()
     private var pendingOriginalBytes = 0L
     private var closed = false
@@ -81,7 +84,8 @@ internal class D3D12TerrainVertexBuffer(private val layerLabel: String, private 
                 }
                 val added = compactPages.upload(mesh, compact.remaining().toLong(), { capacity ->
                     gpuDevice.createBuffer({ "Terrain $layerLabel compact vertices" },
-                        GpuBuffer.USAGE_VERTEX or GpuBuffer.USAGE_COPY_SRC or GpuBuffer.USAGE_COPY_DST, capacity) as D3D12GpuBuffer
+                        GpuBuffer.USAGE_VERTEX or GpuBuffer.USAGE_COPY_SRC or GpuBuffer.USAGE_COPY_DST or
+                            D3D12GpuBuffer.USAGE_TERRAIN_RAW_SRV, capacity) as D3D12GpuBuffer
                 }) { destination ->
                     memory.retainUploadDestination(destination, destination::retainRead)
                     encoder.writeToBuffer(destination.buffer.slice(destination.offset, destination.byteLength), compact.duplicate())
@@ -131,8 +135,17 @@ internal class D3D12TerrainVertexBuffer(private val layerLabel: String, private 
     fun compactAllocation(mesh: SectionMesh): TerrainGeometryAllocations.Allocation? {
         val compact = compactPages.publishedAllocation(mesh) ?: return null
         // RenderPearl callers can write anywhere in an exposed buffer. Their indexed page becomes authoritative.
-        if (pages.indexedBufferExposed(mesh) || originals.indexedBufferExposed(mesh)) return null
+        if (pages.indexedBufferExposed(mesh)) return null
         return compact
+    }
+
+    fun captureResident(mesh: SectionMesh, draw: SectionMesh.SectionDraw, sectionNode: Long, fade: Float,
+        extraction: D3D12MeshDrawCapture.ResidentExtraction): Boolean {
+        val geometry = (mesh as? D3D12SectionGeometryOwner)?.d3d12Geometry ?: return false
+        if (geometry.sectionNode != sectionNode || geometry.snapshot(layer)?.indexCount != draw.indexCount()) return false
+        val compact = compactAllocation(mesh) ?: return false
+        val region = compactPages.regionPage(compact) ?: return false
+        return extraction.add(region, compact, fade)
     }
 
     override fun removeAllocation(allocationKey: SectionMesh) = lock.withLock {

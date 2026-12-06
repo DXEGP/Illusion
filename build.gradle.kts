@@ -117,10 +117,26 @@ kotlin.sourceSets.named("earlyService") {
 kotlin.sourceSets.named("main") {
     kotlin.exclude("io/github/dxegp/bootstrap/earlywindow/service/**")
 }
+val elideKotlinAssertions = listOf(
+    "-Xno-param-assertions", "-Xno-call-assertions", "-Xno-receiver-assertions"
+)
 tasks.named<KotlinCompile>("compileEarlyServiceKotlin") {
-    compilerOptions.freeCompilerArgs.addAll(
-        "-Xno-param-assertions", "-Xno-call-assertions", "-Xno-receiver-assertions"
-    )
+    compilerOptions.freeCompilerArgs.addAll(elideKotlinAssertions)
+}
+
+val mainSources = sourceSets.main.get()
+val mainKotlinSources = kotlin.sourceSets.getByName("main").kotlin
+val releaseSources = sourceSets.create("release") {
+    java.source(mainSources.java)
+    compileClasspath += mainSources.compileClasspath
+}
+kotlin.sourceSets.named("release") {
+    kotlin.source(mainKotlinSources)
+}
+tasks.named<KotlinCompile>("compileReleaseKotlin") {
+    dependsOn(checkD3D12Dependencies)
+    compilerOptions.moduleName.set(tasks.named<KotlinCompile>("compileKotlin").flatMap { it.compilerOptions.moduleName })
+    compilerOptions.freeCompilerArgs.addAll(elideKotlinAssertions)
 }
 
 // P74：致命错误弹窗抑制开关（自动化运行用；正常游玩不要设置，保持可见弹窗）。
@@ -857,7 +873,8 @@ val coreJar = tasks.register<Jar>("coreJar") {
     archiveBaseName.set("illusion-core")
     archiveVersion.set("")
     destinationDirectory.set(layout.buildDirectory.dir("intermediates"))
-    from(sourceSets.main.get().output)
+    from(releaseSources.output.classesDirs)
+    from(tasks.named<ProcessResources>("processResources"))
     exclude("io/github/dxegp/bootstrap/earlywindow/service/**")
     exclude("META-INF/services/net.neoforged.neoforgespi.earlywindow.ImmediateWindowProvider")
     exclude("META-INF/services/net.neoforged.neoforgespi.earlywindow.GraphicsBootstrapper")
@@ -973,8 +990,8 @@ tasks.withType<JavaCompile>().configureEach {
 // ---------------------------------------------------------------------------
 // Kotlin
 // ---------------------------------------------------------------------------
-// The whole JVM side of this mod is Kotlin except the mixins (Mixin cannot
-// target Kotlin classes reliably, and the mixins only touch vanilla types).
+// The JVM implementation and most mixins use Kotlin. The enum initialization
+// hooks and static invokers listed in docs/misc/mixins-and-earlywindow.md use Java.
 //
 // Three rules encoded here, all load-bearing and easy to break by accident:
 //

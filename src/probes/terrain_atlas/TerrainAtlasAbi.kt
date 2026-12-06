@@ -3,6 +3,8 @@ package io.github.dxegp.d3d12.ffi
 import java.nio.ByteBuffer
 
 object MCDR_ABI {
+    internal enum class TerrainCandidateLayout { Sections, Regions, ResidentRegions }
+
     data class BufferState(val usage: Int, val bytes: ByteBuffer, var destroys: Int = 0)
 
     val buffers = linkedMapOf<Long, BufferState>()

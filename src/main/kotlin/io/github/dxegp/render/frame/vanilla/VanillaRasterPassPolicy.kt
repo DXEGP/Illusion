@@ -8,7 +8,6 @@ import io.github.dxegp.d3d12.command.D3D12MotionBindings
 import io.github.dxegp.d3d12.command.D3D12PreparedRasterDispatch
 import io.github.dxegp.d3d12.command.D3D12RasterPassPolicy
 import io.github.dxegp.d3d12.command.D3D12RasterRoute
-import io.github.dxegp.d3d12.command.D3D12TerrainBatch
 import io.github.dxegp.d3d12.command.D3D12TerrainLayer
 import io.github.dxegp.d3d12.resource.D3D12TransientMemory
 import io.github.dxegp.render.compilation.VanillaPipelineSemantics
@@ -80,13 +79,15 @@ internal class VanillaRasterPassPolicy(
         D3D12RasterMotion.neutralBindings(transientMemory, viewportX, viewportY, viewportWidth, viewportHeight)
 
     override fun recordTerrain(layer: D3D12TerrainLayer,
-        record: (D3D12TerrainBatch, Long, D3D12PreparedRasterDispatch) -> Unit) {
+        record: (Long, D3D12PreparedRasterDispatch) -> Unit) {
         D3D12VariableShadingRate.scope(context, layer.pipeline.info().location.toString()) {
             check(D3D12Settings.meshTerrain) { "Selected terrain Work Graph rendering is disabled" }
             val compiled = layer.pipeline
             val batchSlots = checkNotNull(compiled.terrainGraph) { "Missing terrain Work Graph program" }.pageLimit
             val vrsBand = D3D12VariableShadingRate.msBand()
             oitTerrain.record(layer, transientMemory, vrsBand, prepare = {
+                if (layer.batches.size <= batchSlots) return@record D3D12TerrainWorkGraph.prepareBatches(
+                    layer, layer.batches, context, transientMemory, residency, vrsBand)
                 val prepared = ArrayList<D3D12TerrainWorkGraph.Prepared>(layer.batches.size)
                 try {
                     for (start in layer.batches.indices step batchSlots) {
@@ -100,12 +101,11 @@ internal class VanillaRasterPassPolicy(
                 }
             }) { prepared ->
                 val motion = layer.rasterMotionTarget != 0L && compiled.hasTerrainRasterMotionVariant
-                for ([index, page] in layer.batches.withIndex()) {
-                    val batch = page as D3D12MeshDrawCapture.Batch
+                for (batch in prepared) {
                     val pipeline = if (motion) compiled.terrainRasterMotionPipeline(batch.quadsPerMeshlet)
                         else compiled.terrainPipeline(batch.quadsPerMeshlet)
                     check(pipeline != 0L) { "Missing terrain mesh pipeline" }
-                    record(batch, pipeline, prepared[index])
+                    record(pipeline, batch)
                 }
             }
         }

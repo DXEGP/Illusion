@@ -80,241 +80,6 @@ object MCDR_ABI {
     private val LINKER: Linker = Linker.nativeLinker()
     private var LIB: SymbolLookup? = null
     private var LOAD_FAILURE: Throwable? = null
-    private var MH_abiversion: MethodHandle? = null
-    private var MH_abilayout: MethodHandle? = null
-    private var MH_lasterror: MethodHandle? = null
-    private var MH_setlogverbose: MethodHandle? = null
-    private var MH_setloglevel: MethodHandle? = null
-    private var MH_setshutdowntrace: MethodHandle? = null
-    private var MH_setlogfile: MethodHandle? = null
-    private var MH_setenvironment: MethodHandle? = null
-    private var MH_setpixcapture: MethodHandle? = null
-    private var MH_setpixdirectory: MethodHandle? = null
-    private var MH_startpixtiming: MethodHandle? = null
-    private var MH_stoppixtiming: MethodHandle? = null
-    private var MH_debugpanelrender: MethodHandle? = null
-    private var MH_setshadingrate: MethodHandle? = null
-    private var MH_setantialiasing: MethodHandle? = null
-    private var MH_querydlss: MethodHandle? = null
-    /** The 8 SR entry points; all skipOptional. */
-    private var MH_srpick: MethodHandle? = null
-    private var MH_srquerycaps: MethodHandle? = null
-    private var MH_srcreate: MethodHandle? = null
-    private var MH_srresize: MethodHandle? = null
-    private var MH_srprepare: MethodHandle? = null
-    private var MH_srcommit: MethodHandle? = null
-    private var MH_srabort: MethodHandle? = null
-    private var MH_srjitter: MethodHandle? = null
-    private var MH_srdestroy: MethodHandle? = null
-    private var MH_srjitterphase: MethodHandle? = null
-    private var MH_srquery: MethodHandle? = null
-    /** The 5 FG entry points; all skipOptional. */
-    private var MH_fgpick: MethodHandle? = null
-    private var MH_fgquerycaps: MethodHandle? = null
-    private var MH_fgsetmode: MethodHandle? = null
-    private var MH_fgprepare: MethodHandle? = null
-    private var MH_fgabort: MethodHandle? = null
-    private var MH_commitpreparedconfiguration: MethodHandle? = null
-    private var MH_fgpresented: MethodHandle? = null
-    private var MH_fgstatus: MethodHandle? = null
-    private var MH_fgstate: MethodHandle? = null
-    private var MH_fgsetuitexture: MethodHandle? = null
-    private var MH_fgsetuicomposition: MethodHandle? = null
-    private var MH_fguicompositionready: MethodHandle? = null
-    /** Scope shading rate (see [D3D12SetShadingRateNow]). */
-    private var MH_setshadingratenow: MethodHandle? = null
-    private var MH_setshadingratecombiners: MethodHandle? = null
-    /** DLSS switch, independent of the AA mode. */
-    private var MH_setdlssenabled: MethodHandle? = null
-    /** Snapshot the world depth into a native-private D32 texture. */
-    private var MH_snapshotdlssdepth: MethodHandle? = null
-    private var MH_setdlssquality: MethodHandle? = null
-    private var MH_setdlssrenderpreset: MethodHandle? = null
-    private var MH_setdlssoutput: MethodHandle? = null
-    private var MH_reflexframebegin: MethodHandle? = null
-    private var MH_reflexmarker: MethodHandle? = null
-    private var MH_meshsupport: MethodHandle? = null
-    /** Reflex mode + availability. */
-    private var MH_setreflexmode: MethodHandle? = null
-    private var MH_setdlssgmode: MethodHandle? = null
-    private var MH_getdlssgpresented: MethodHandle? = null
-    private var MH_setreflexframelimit: MethodHandle? = null
-    private var MH_sethdrmode: MethodHandle? = null
-    private var MH_setraytracingmode: MethodHandle? = null
-    private var MH_setswapchainoptions: MethodHandle? = null
-    private var MH_gethdrappliedmode: MethodHandle? = null
-    private var MH_reflexavailable: MethodHandle? = null
-    private var MH_dlssavailable: MethodHandle? = null
-    private var MH_createdevice: MethodHandle? = null
-    private var MH_createtexture: MethodHandle? = null
-    private var MH_createCpuInitializedVertexPage: MethodHandle? = null
-    private var MH_createbuffer: MethodHandle? = null
-    private var MH_createsampler: MethodHandle? = null
-    /** Terrain sampler with mip bias; falls back to [MH_createsampler] when absent. */
-    private var MH_createsamplerbias: MethodHandle? = null
-    private var MH_createtextureview: MethodHandle? = null
-    private var MH_destroyresource: MethodHandle? = null
-    private var MH_mapbuffer: MethodHandle? = null
-    private var MH_unmapbuffer: MethodHandle? = null
-    private var MH_enumerateadapters: MethodHandle? = null
-    private var MH_getadapterinfo: MethodHandle? = null
-    private var MH_getqueuehandle: MethodHandle? = null
-    private var MH_getdevicehandle: MethodHandle? = null
-    private var MH_destroydevice: MethodHandle? = null
-    private var MH_createhiddenwindow: MethodHandle? = null
-    private var MH_destroyhiddenwindow: MethodHandle? = null
-    private var MH_gettimestampfrequency: MethodHandle? = null
-    private var MH_createcommandencoder: MethodHandle? = null
-    private var MH_destroycommandencoder: MethodHandle? = null
-    private var MH_begincommandlist: MethodHandle? = null
-    private var MH_begincommandlistwithwait: MethodHandle? = null
-    private var MH_endcommandlist: MethodHandle? = null
-    private var MH_submit: MethodHandle? = null
-    private var MH_submitv1: MethodHandle? = null
-    private var MH_commandrecordingstatusv1: MethodHandle? = null
-    private var MH_settlecommandsubmissionv1: MethodHandle? = null
-    private var MH_destroycommandencodercheckedv1: MethodHandle? = null
-    private var MH_waitforfence: MethodHandle? = null
-    private var MH_getfencevalue: MethodHandle? = null
-    private var MH_gettimestampnow: MethodHandle? = null
-    private var MH_islistopen: MethodHandle? = null
-    private var MH_copybuffer: MethodHandle? = null
-    private var MH_copybufferchecked: MethodHandle? = null
-    private var MH_writetotexture: MethodHandle? = null
-    private var MH_copybuffertotexture: MethodHandle? = null
-    private var MH_copytexturetobuffer: MethodHandle? = null
-    private var MH_copytexturetotexture: MethodHandle? = null
-    private var MH_clearcolortexture: MethodHandle? = null
-    private var MH_cleardepthtexture: MethodHandle? = null
-    private var MH_clearcolortextureregion: MethodHandle? = null
-    private var MH_cleardepthtextureregion: MethodHandle? = null
-    private var MH_beginrenderpass: MethodHandle? = null
-    private var MH_endrenderpass: MethodHandle? = null
-    private var MH_getactivecolortexture: MethodHandle? = null
-    private var MH_createquerypool: MethodHandle? = null
-    private var MH_destroyquerypool: MethodHandle? = null
-    private var MH_writetimestamp: MethodHandle? = null
-    private var MH_readqueryvalue: MethodHandle? = null
-    private var MH_readqueryvalues: MethodHandle? = null
-    private var MH_initasyncrenderer: MethodHandle? = null
-    private var MH_destroyasyncrenderer: MethodHandle? = null
-    private var MH_asyncrenderbeginframe: MethodHandle? = null
-    private var MH_asyncrenderwaitcomplete: MethodHandle? = null
-    private var MH_asyncrenderisrecordingready: MethodHandle? = null
-    private var MH_asyncrenderwaitrecordingready: MethodHandle? = null
-    private var MH_asyncsendcommandsready: MethodHandle? = null
-    private var MH_clearasyncrenderctx: MethodHandle? = null
-    private var MH_applysmaatotexture: MethodHandle? = null
-    private var MH_blittexturetotexture: MethodHandle? = null
-    private var MH_sharpentexturetotexture: MethodHandle? = null
-    private var MH_creategraphicspipeline: MethodHandle? = null
-    private var MH_creategraphicsconstants: MethodHandle? = null
-    private var MH_pushgraphicsconstants: MethodHandle? = null
-    private var MH_ensuregraphicsstate: MethodHandle? = null
-    private var MH_createmeshconstants: MethodHandle? = null
-    private var MH_createmeshrootconstants: MethodHandle? = null
-    private var MH_meshrootsigconstants: MethodHandle? = null
-    private var MH_destroypipeline: MethodHandle? = null
-    private var MH_compileshaderdxc: MethodHandle? = null
-    private var MH_createworkgraph: MethodHandle? = null
-    private var MH_vanillabegin: MethodHandle? = null
-    private var MH_vanillaworld: MethodHandle? = null
-    private var MH_vanillagui: MethodHandle? = null
-    private var MH_vanillapublish: MethodHandle? = null
-    private var MH_vanillaevaluate: MethodHandle? = null
-    private var MH_vanillaworldoutput: MethodHandle? = null
-    private var MH_beginIndependentDisplay: MethodHandle? = null
-    private var MH_begindisplay: MethodHandle? = null
-    private var MH_settledisplay: MethodHandle? = null
-    private var MH_abortdisplay: MethodHandle? = null
-    private var MH_preparedisplay: MethodHandle? = null
-    private var MH_submitdisplay: MethodHandle? = null
-    private var MH_prewarmdisplay: MethodHandle? = null
-    private var MH_vanillareset: MethodHandle? = null
-    private var MH_vanillabegindeclared: MethodHandle? = null
-    private var MH_vanillabeginraster: MethodHandle? = null
-    private var MH_vanillafinishdeclared: MethodHandle? = null
-    private var MH_invalidatereconstructioninputs: MethodHandle? = null
-    private var MH_prewarmframeprep: MethodHandle? = null
-        private var MH_prepareframeprograms: MethodHandle? = null
-    private var MH_prepareframeprogramsv2: MethodHandle? = null
-    private var MH_commitframeprograms: MethodHandle? = null
-    private var MH_abortframeprograms: MethodHandle? = null
-    private var MH_producereactivemask: MethodHandle? = null
-    private var MH_produceprovidermasks: MethodHandle? = null
-    private var MH_produceprovidermasksv2: MethodHandle? = null
-    private var MH_producevrs: MethodHandle? = null
-    private var MH_produceexposure: MethodHandle? = null
-    private var MH_resetframeprep: MethodHandle? = null
-    private var MH_createterrainworkgraph: MethodHandle? = null
-    private var MH_createterrainworkgraphlayer: MethodHandle? = null
-    private var MH_destroyterrainworkgraph: MethodHandle? = null
-    private var MH_prepareterrainworkgraph: MethodHandle? = null
-    private var MH_prepareterrainworkgraphbatches: MethodHandle? = null
-    private var MH_prepareterrainworkgraphlayer: MethodHandle? = null
-    private var MH_terrainocclusionepoch: MethodHandle? = null
-    private var MH_drawterrainworkgraph: MethodHandle? = null
-    private var MH_drawterrainworkgraphv2: MethodHandle? = null
-    private var MH_destroyterrainbatch: MethodHandle? = null
-    private var MH_destroyworkgraph: MethodHandle? = null
-    private var MH_dispatchworkgraph: MethodHandle? = null
-    private var MH_multiDrawIndexedPacked: MethodHandle? = null
-    private var MH_multiDrawIndexedSeparate: MethodHandle? = null
-    private var MH_multiDrawPacked: MethodHandle? = null
-    private var MH_multiDrawSeparate: MethodHandle? = null
-    private var MH_multiDrawBound: MethodHandle? = null
-    private var MH_createmeshpipeline: MethodHandle? = null
-    private var MH_createmeshpipelineroot: MethodHandle? = null
-    private var MH_meshrootsig: MethodHandle? = null
-    private var MH_meshrootsigrelease: MethodHandle? = null
-    private var MH_dispatchmesh: MethodHandle? = null
-    private var MH_meshdrawmeshlets: MethodHandle? = null
-
-    private var MH_createcomputepipeline: MethodHandle? = null
-    private var MH_dispatchcompute: MethodHandle? = null
-    private var MH_createcomputepipelineshadingrate: MethodHandle? = null
-    private var MH_createshadingrateimage: MethodHandle? = null
-    private var MH_dispatchcomputeshadingrate: MethodHandle? = null
-    private var MH_createtexture3: MethodHandle? = null
-    private var MH_dispatchtexture3: MethodHandle? = null
-    private var MH_setshadingrateimage: MethodHandle? = null
-    private var MH_createsurface: MethodHandle? = null
-    private var MH_surfacepresentmodes: MethodHandle? = null
-    private var MH_setexclusivefullscreen: MethodHandle? = null
-    private var MH_configuresurface: MethodHandle? = null
-    private var MH_acquiresurface: MethodHandle? = null
-    private var MH_blitsurface: MethodHandle? = null
-    private var MH_presentsurface: MethodHandle? = null
-    private var MH_getbackbufferhandle: MethodHandle? = null
-    private var MH_issurfacesuboptimal: MethodHandle? = null
-    private var MH_readbacktexturepixels: MethodHandle? = null
-    /** Readback with a known starting state (a GPU-written texture must use this). */
-    private var MH_readbacktexturepixelsin: MethodHandle? = null
-    /** State the DLSS output stopped in last frame (0 = unknown). */
-    private var MH_dlssoutputstate: MethodHandle? = null
-    private var MH_destroysurface: MethodHandle? = null
-    private var MH_setpipeline: MethodHandle? = null
-    private var MH_setrastermotiontarget: MethodHandle? = null
-    private var MH_setscissor: MethodHandle? = null
-    /** 1 = set, 0 = failed. */
-    private var MH_setviewport: MethodHandle? = null
-    private var MH_setvertexbufferrangev1: MethodHandle? = null
-    /** 1 = cleared, 0 = failed. */
-    private var MH_clearstenciltexture: MethodHandle? = null
-    private var MH_setindexbuffer: MethodHandle? = null
-    private var MH_pushdescriptors: MethodHandle? = null
-    private var MH_drawindexed: MethodHandle? = null
-    private var MH_draw: MethodHandle? = null
-    private var MH_drawindexedindirect: MethodHandle? = null
-    private var MH_drawindirect: MethodHandle? = null
-    private var MH_asyncfencecreate: MethodHandle? = null
-    private var MH_asyncfencedestroy: MethodHandle? = null
-    private var MH_asyncfencesignal: MethodHandle? = null
-    private var MH_asyncfencewait: MethodHandle? = null
-    private var MH_asyncfenceiscomplete: MethodHandle? = null
-    private var MH_asyncfenceregistercallback: MethodHandle? = null
-    /** The only upcall stub: native calls it from its own worker thread, so it must be static and live for the process — a collected stub is a dangling function pointer, and an exception escaping it terminates the JVM. */
-    private var STUB_TARGET: MethodHandle? = null
     private var FENCE_STUB: MemorySegment? = null
     init {
         var lib: SymbolLookup? = null
@@ -333,24 +98,704 @@ object MCDR_ABI {
             LIB = loaded
             var bindFailure: Throwable? = null
             try {
-                bindAll()
-                verifyABI()
+                bindFenceStub()
             } catch (t: Throwable) {
                 bindFailure = t
             }
             LOAD_FAILURE = bindFailure
-            if (bindFailure == null) {
-                IllusionLogger.infoMessage(
-                    "MCDR native library loaded (FFM): $LIB_NAME"
-                            + ", ABI v${safeABIVersion()}"
-                )
-                IllusionLogger.infoMessage("struct layouts: ${MCDRLayout.describeSizes()}")
-                IllusionLogger.infoMessage(
-                    "startup log level ${IllusionLogger.level()}"
-                            + " (before the config loads; the effective level comes from [logging] logLevel in config/dxr_mc-client.toml"
-                            + " and is printed again once it does; for development DX12_LOG_VERBOSE=1 forces DEBUG)"
-                )
+        }
+    }
+
+    @JvmField internal val MH_abiversion = linkRequired("mcdrABIVersion", fd(MCDRLayout.I32))
+    @JvmField internal val MH_abilayout = linkRequired("mcdrABILayout", fdv(MCDRLayout.PTR, MCDRLayout.PTR))
+    @JvmField internal val MH_lasterror = linkRequired("mcdrLastError", fd(MCDRLayout.I32, MCDRLayout.PTR, MCDRLayout.I32))
+    @JvmField internal val MH_setlogverbose = linkRequired("mcdrSetLogVerbose", fdv(MCDRLayout.I32))
+    @JvmField internal val MH_setenvironment = skipOptional("mcdr_dx12SetEnvironment", fdv(MCDRLayout.PTR, MCDRLayout.PTR))
+    @JvmField internal val MH_setloglevel = skipOptional("mcdrSetLogLevel", fdv(MCDRLayout.I32))
+    @JvmField internal val MH_setframecallcounters = skipOptional("mcdr_dx12SetFrameCallCounters", MCDRLayout.SET_FRAME_CALL_COUNTERS)
+    @JvmField internal val MH_setshutdowntrace = skipOptional("mcdrSetShutdownTraceAlways", fdv(MCDRLayout.I32))
+    @JvmField internal val MH_setlogfile = skipOptional("mcdrSetLogFile", fd(MCDRLayout.I32, MCDRLayout.PTR))
+    @JvmField internal val MH_setpixcapture = skipOptional("mcdrSetPixCapture", fd(MCDRLayout.I32, MCDRLayout.I32))
+    @JvmField internal val MH_setpixdirectory = skipOptional(
+        "mcdrSetPixDirectory",
+        fd(MCDRLayout.I32, MCDRLayout.PTR),
+    )
+    @JvmField internal val MH_startpixtiming = skipOptional(
+        "mcdrStartPixTimingCapture",
+        fd(MCDRLayout.I32, MCDRLayout.PTR),
+    )
+    @JvmField internal val MH_stoppixtiming = skipOptional("mcdrStopPixTimingCapture", fd(MCDRLayout.I32))
+    @JvmField internal val MH_debugpanelrender = skipOptional("mcdr_debugPanelRenderV1",
+        fd(MCDRLayout.I32, MCDRLayout.PTR, MCDRLayout.PTR, MCDRLayout.I32, MCDRLayout.I32))
+    @JvmField internal val MH_setshadingrate = skipOptional("mcdrSetShadingRate", fd(MCDRLayout.I32, MCDRLayout.I32))
+    @JvmField internal val MH_setantialiasing = skipOptional("mcdrSetAntiAliasing", fd(MCDRLayout.I32, MCDRLayout.I32))
+    @JvmField internal val MH_setshadingratenow = skipOptional("mcdr_dx12SetShadingRateNow", fd(MCDRLayout.I32, MCDRLayout.PTR, MCDRLayout.I32))
+    @JvmField internal val MH_setshadingratecombiners = skipOptional("mcdr_dx12SetShadingRateCombiners", fd(MCDRLayout.I32, MCDRLayout.I32, MCDRLayout.I32))
+    @JvmField internal val MH_querydlss = skipOptional("mcdr_dx12QueryDlss", fd(MCDRLayout.I32, MCDRLayout.PTR, MCDRLayout.I32))
+    @JvmField internal val MH_srpick = skipOptional("mcdr_dx12SrPick", fd(MCDRLayout.I32, MCDRLayout.I32))
+    @JvmField internal val MH_fgprepare = skipOptional("mcdr_dx12FgPrepare", fd(MCDRLayout.I32, MCDRLayout.PTR, MCDRLayout.PTR))
+    @JvmField internal val MH_fgabort = skipOptional("mcdr_dx12FgAbort", fd(MCDRLayout.I32, MCDRLayout.I64))
+    @JvmField internal val MH_commitpreparedconfiguration = skipOptional("mcdr_dx12CommitPreparedConfiguration", fd(MCDRLayout.I32, MCDRLayout.I64, MCDRLayout.I64, MCDRLayout.I32))
+    @JvmField internal val MH_srprepare = skipOptional("mcdr_dx12SrPrepare", fd(MCDRLayout.I32, MCDRLayout.PTR, MCDRLayout.PTR, MCDRLayout.I32, MCDRLayout.I32, MCDRLayout.PTR))
+    @JvmField internal val MH_srcommit = skipOptional("mcdr_dx12SrCommit", fd(MCDRLayout.I32, MCDRLayout.I64))
+    @JvmField internal val MH_srabort = skipOptional("mcdr_dx12SrAbort", fd(MCDRLayout.I32, MCDRLayout.I64))
+    @JvmField internal val MH_srquerycaps = skipOptional("mcdr_dx12SrQueryCaps", fd(MCDRLayout.I32, MCDRLayout.I32, MCDRLayout.PTR))
+    @JvmField internal val MH_srcreate = skipOptional(
+        "mcdr_dx12SrCreate",
+        fd(MCDRLayout.I32, MCDRLayout.PTR, MCDRLayout.I32, MCDRLayout.I32, MCDRLayout.I32, MCDRLayout.I32, MCDRLayout.I32)
+    )
+    @JvmField internal val MH_srresize = skipOptional(
+        "mcdr_dx12SrResize",
+        fd(MCDRLayout.I32, MCDRLayout.PTR, MCDRLayout.I32, MCDRLayout.I32, MCDRLayout.I32, MCDRLayout.I32)
+    )
+    @JvmField internal val MH_srjitter = skipOptional("mcdr_dx12SrJitter", fd(MCDRLayout.I32, MCDRLayout.I32, MCDRLayout.PTR, MCDRLayout.PTR))
+    @JvmField internal val MH_srdestroy = skipOptional("mcdr_dx12SrDestroy", fdv())
+    @JvmField internal val MH_srjitterphase = skipOptional(
+            "mcdr_dx12SrJitterPhaseCount",
+            fd(MCDRLayout.I32, MCDRLayout.I32, MCDRLayout.I32, MCDRLayout.I32),
+        )
+    @JvmField internal val MH_srquery = skipOptional("mcdr_dx12SrQuery", fd(MCDRLayout.I32, MCDRLayout.PTR, MCDRLayout.I32))
+    @JvmField internal val MH_fgpick = skipOptional("mcdr_dx12FgPick", fd(MCDRLayout.I32, MCDRLayout.I32))
+    @JvmField internal val MH_fgquerycaps = skipOptional(
+        "mcdr_dx12FgQueryCaps",
+        fd(MCDRLayout.I32, MCDRLayout.I32, MCDRLayout.PTR)
+    )
+    @JvmField internal val MH_fgsetmode = skipOptional("mcdr_dx12FgSetMode", fd(MCDRLayout.I32, MCDRLayout.PTR))
+    @JvmField internal val MH_fgpresented = skipOptional("mcdr_dx12FgPresented", fd(MCDRLayout.I32))
+    @JvmField internal val MH_fgstatus = skipOptional("mcdr_dx12FgStatus", fd(MCDRLayout.I32, MCDRLayout.PTR, MCDRLayout.I32))
+    @JvmField internal val MH_fgstate = skipOptional("mcdr_dx12FgState", fd(MCDRLayout.I32))
+    @JvmField internal val MH_fgsetuitexture = skipOptional("mcdr_dx12FgSetUiTexture", fdv(MCDRLayout.PTR))
+    @JvmField internal val MH_fgsetuicomposition = skipOptional("mcdr_dx12FgSetUiComposition", fdv(MCDRLayout.I32))
+    @JvmField internal val MH_fguicompositionready = skipOptional("mcdr_dx12FgUiCompositionReady", fd(MCDRLayout.I32))
+    @JvmField internal val MH_setdlssenabled = skipOptional("mcdr_dx12SetDlssEnabled", fd(MCDRLayout.I32, MCDRLayout.I32))
+    @JvmField internal val MH_snapshotdlssdepth = skipOptional("mcdr_dx12SnapshotDlssDepth",
+        fd(MCDRLayout.I32, MCDRLayout.PTR, MCDRLayout.PTR))
+    @JvmField internal val MH_setdlssquality = skipOptional("mcdr_dx12SetDlssQuality", fd(MCDRLayout.I32, MCDRLayout.I32))
+    @JvmField internal val MH_setdlssrenderpreset = skipOptional("mcdr_dx12SetDlssRenderPreset", fd(MCDRLayout.I32, MCDRLayout.I32))
+    @JvmField internal val MH_reflexframebegin = skipOptional("mcdr_dx12ReflexFrameBegin", fdv())
+    @JvmField internal val MH_reflexmarker = skipOptional("mcdr_dx12ReflexMarker", fdv(MCDRLayout.I32))
+    @JvmField internal val MH_meshsupport = skipOptional("mcdr_dx12QueryMeshSupport", fd(
+        MCDRLayout.I32,
+        MCDRLayout.PTR,
+        MCDRLayout.I32
+    ))
+    @JvmField internal val MH_setreflexmode = skipOptional("mcdr_dx12SetReflexMode", fdv(MCDRLayout.I32))
+    @JvmField internal val MH_setdlssgmode = skipOptional("mcdr_dx12SetDlssgMode", fdv(MCDRLayout.I32, MCDRLayout.I32))
+    @JvmField internal val MH_getdlssgpresented = skipOptional("mcdr_dx12GetDlssgPresented", fd(MCDRLayout.I32))
+    @JvmField internal val MH_setreflexframelimit = skipOptional("mcdr_dx12SetReflexFrameLimit", fdv(MCDRLayout.I32))
+    @JvmField internal val MH_sethdrmode = skipOptional("mcdr_dx12SetHdrMode", fdv(MCDRLayout.I32))
+    @JvmField internal val MH_setraytracingmode = skipOptional("mcdr_dx12SetRaytracingMode", fdv(MCDRLayout.I32))
+    @JvmField internal val MH_setswapchainoptions = skipOptional("mcdr_dx12SetSwapchainOptions", fdv(MCDRLayout.I32, MCDRLayout.I32))
+    @JvmField internal val MH_gethdrappliedmode = skipOptional("mcdr_dx12GetHdrAppliedMode", fd(MCDRLayout.I32))
+    @JvmField internal val MH_reflexavailable = skipOptional("mcdr_dx12ReflexAvailable", fd(MCDRLayout.I32))
+    @JvmField internal val MH_dlssavailable = skipOptional("mcdr_dx12DlssAvailable", fd(MCDRLayout.I32))
+    @JvmField internal val MH_setdlssoutput = skipOptional("mcdr_dx12SetDlssOutput",
+        fd(MCDRLayout.I32, MCDRLayout.PTR))
+    @JvmField internal val MH_createdevice = linkRequired("mcdr_dx12CreateDevice", fd(MCDRLayout.I32, MCDRLayout.PTR, MCDRLayout.I32))
+    @JvmField internal val MH_destroydevice = linkRequired("mcdr_dx12DestroyDeviceChecked", fd(MCDRLayout.I32))
+    @JvmField internal val MH_createtexture = linkRequired("mcdr_dx12CreateTexture", fd(
+        MCDRLayout.PTR,
+        MCDRLayout.I32,
+        MCDRLayout.I32,
+        MCDRLayout.I32,
+        MCDRLayout.I32,
+        MCDRLayout.I32,
+        MCDRLayout.I32
+    ))
+    @JvmField internal val MH_createCpuInitializedVertexPage = linkRequired("mcdr_dx12CreateCpuInitializedVertexPage", fd(MCDRLayout.PTR, MCDRLayout.I64))
+    @JvmField internal val MH_createbuffer = linkRequired("mcdr_dx12CreateBuffer", fd(MCDRLayout.PTR, MCDRLayout.I32, MCDRLayout.I64))
+    @JvmField internal val MH_createsampler = linkRequired("mcdr_dx12CreateSampler", fd(
+        MCDRLayout.PTR,
+        MCDRLayout.I32,
+        MCDRLayout.I32,
+        MCDRLayout.I32,
+        MCDRLayout.I32,
+        MCDRLayout.I32,
+        MCDRLayout.F32
+    ))
+    @JvmField internal val MH_createsamplerbias = skipOptional("mcdr_dx12CreateSamplerWithMipBias", fd(
+        MCDRLayout.PTR,
+        MCDRLayout.I32,
+        MCDRLayout.I32,
+        MCDRLayout.I32,
+        MCDRLayout.I32,
+        MCDRLayout.I32,
+        MCDRLayout.F32,
+        MCDRLayout.F32
+    ))
+    @JvmField internal val MH_createtextureview = linkRequired("mcdr_dx12CreateTextureView", fd(
+        MCDRLayout.PTR,
+        MCDRLayout.PTR,
+        MCDRLayout.I32,
+        MCDRLayout.I32
+    ))
+    @JvmField internal val MH_destroyresource = linkRequired("mcdr_dx12DestroyResource", fdv(MCDRLayout.PTR))
+    @JvmField internal val MH_mapbuffer = linkRequired("mcdr_dx12MapBuffer", fd(
+        MCDRLayout.PTR,
+        MCDRLayout.PTR,
+        MCDRLayout.I64,
+        MCDRLayout.I64,
+        MCDRLayout.I32,
+        MCDRLayout.I32,
+        MCDRLayout.PTR
+    ))
+    @JvmField internal val MH_unmapbuffer = linkRequired("mcdr_dx12UnmapBuffer", fdv(MCDRLayout.PTR))
+    @JvmField internal val MH_enumerateadapters = linkRequired("mcdr_dx12EnumerateAdapters", fd(MCDRLayout.I32, MCDRLayout.PTR, MCDRLayout.I32))
+    @JvmField internal val MH_getadapterinfo = linkRequired("mcdr_dx12GetAdapterInfo", fd(MCDRLayout.I32, MCDRLayout.PTR, MCDRLayout.I32))
+    @JvmField internal val MH_getqueuehandle = linkRequired("mcdr_dx12GetQueueHandle", fd(MCDRLayout.I64))
+    @JvmField internal val MH_getdevicehandle = linkRequired("mcdr_dx12GetDeviceHandle", fd(MCDRLayout.I64))
+    @JvmField internal val MH_createhiddenwindow = linkRequired("mcdr_dx12CreateHiddenWindow", fd(MCDRLayout.I64, MCDRLayout.I32, MCDRLayout.I32))
+    @JvmField internal val MH_destroyhiddenwindow = linkRequired("mcdr_dx12DestroyHiddenWindow", fdv(MCDRLayout.I64))
+    @JvmField internal val MH_gettimestampfrequency = linkRequired("MCDR_D3D12_get_timestamp_frequency", fd(MCDRLayout.I64))
+    @JvmField internal val MH_createcommandencoder = linkRequired("MCDR_D3D12_create_command_encoder", fd(MCDRLayout.PTR))
+    @JvmField internal val MH_destroycommandencoder = linkRequired("mcdr_dx12DestroyCommandEncoder", fdv(MCDRLayout.PTR))
+    @JvmField internal val MH_submit = linkRequired("mcdr_dx12Submit", fd(MCDRLayout.I64, MCDRLayout.PTR))
+    @JvmField internal val MH_commandrecordingstatusv1 = linkRequired("mcdr_dx12CommandRecordingStatusV1", fd(MCDRLayout.I32, MCDRLayout.PTR))
+    @JvmField internal val MH_settlecommandsubmissionv1 = linkRequired("mcdr_dx12SettleCommandSubmissionV1",
+        fd(MCDRLayout.I32, MCDRLayout.PTR, MCDRLayout.I64, MCDRLayout.PTR))
+    @JvmField internal val MH_destroycommandencodercheckedv1 = linkRequired("mcdr_dx12DestroyCommandEncoderCheckedV1",
+        fd(MCDRLayout.I32, MCDRLayout.PTR))
+    @JvmField internal val MH_waitforfence = linkRequired("mcdr_dx12WaitForFence", fd(MCDRLayout.I32, MCDRLayout.PTR, MCDRLayout.I64, MCDRLayout.I64))
+    @JvmField internal val MH_getfencevalue = linkRequired("mcdr_dx12GetFenceValue", fd(MCDRLayout.I64, MCDRLayout.PTR))
+    @JvmField internal val MH_gettimestampnow = linkRequired("mcdr_dx12GetTimestampNow", fd(MCDRLayout.I64, MCDRLayout.PTR))
+    @JvmField internal val MH_islistopen = linkRequired("mcdr_dx12IsListOpen", fd(MCDRLayout.I32, MCDRLayout.PTR))
+    @JvmField internal val MH_writetotexture = linkRequired("mcdr_dx12WriteToTextureChecked", fd(MCDRLayout.I32,
+        MCDRLayout.PTR,
+        MCDRLayout.PTR,
+        MCDRLayout.I64,
+        MCDRLayout.I32,
+        MCDRLayout.I32,
+        MCDRLayout.PTR,
+        MCDRLayout.I32,
+        MCDRLayout.I32,
+        MCDRLayout.I32,
+        MCDRLayout.I32
+    ))
+    @JvmField internal val MH_copytexturetobuffer = linkRequired("mcdr_dx12CopyTextureToBuffer",
+        fdv(
+            MCDRLayout.PTR,
+            MCDRLayout.PTR,
+            MCDRLayout.I32,
+            MCDRLayout.I32,
+            MCDRLayout.I32,
+            MCDRLayout.I32,
+            MCDRLayout.I32,
+            MCDRLayout.I32,
+            MCDRLayout.PTR,
+            MCDRLayout.I64
+        ))
+    @JvmField internal val MH_clearcolortexture = linkRequired("mcdr_dx12ClearColorTexture", fdv(
+        MCDRLayout.PTR,
+        MCDRLayout.PTR,
+        MCDRLayout.F32,
+        MCDRLayout.F32,
+        MCDRLayout.F32,
+        MCDRLayout.F32
+    ))
+    @JvmField internal val MH_cleardepthtexture = linkRequired("mcdr_dx12ClearDepthTexture", fdv(MCDRLayout.PTR, MCDRLayout.PTR, MCDRLayout.F64))
+    @JvmField internal val MH_clearcolortextureregion = linkRequired("mcdr_dx12ClearColorTextureRegion",
+        fdv(
+            MCDRLayout.PTR,
+            MCDRLayout.PTR,
+            MCDRLayout.F32,
+            MCDRLayout.F32,
+            MCDRLayout.F32,
+            MCDRLayout.F32,
+            MCDRLayout.I32,
+            MCDRLayout.I32,
+            MCDRLayout.I32,
+            MCDRLayout.I32
+        ))
+    @JvmField internal val MH_cleardepthtextureregion = linkRequired("mcdr_dx12ClearDepthTextureRegion",
+        fdv(
+            MCDRLayout.PTR,
+            MCDRLayout.PTR,
+            MCDRLayout.F64,
+            MCDRLayout.I32,
+            MCDRLayout.I32,
+            MCDRLayout.I32,
+            MCDRLayout.I32
+        ))
+    @JvmField internal val MH_getactivecolortexture = linkRequired("mcdr_dx12GetActiveColorTexture", fd(MCDRLayout.PTR, MCDRLayout.PTR))
+    @JvmField internal val MH_createquerypool = linkRequired("mcdr_dx12CreateQueryPool", fd(MCDRLayout.PTR, MCDRLayout.I32))
+    @JvmField internal val MH_destroyquerypool = linkRequired("mcdr_dx12DestroyQueryPool", fdv(MCDRLayout.PTR))
+    @JvmField internal val MH_writetimestamp = linkRequired("mcdr_dx12WriteTimestamp", fdv(MCDRLayout.PTR, MCDRLayout.PTR, MCDRLayout.I32))
+    @JvmField internal val MH_readqueryvalue = linkRequired("mcdr_dx12ReadQueryValue", fd(MCDRLayout.I64, MCDRLayout.PTR, MCDRLayout.I32))
+    @JvmField internal val MH_readqueryvalues = linkRequired("mcdr_dx12ReadQueryValues", fd(
+        MCDRLayout.I32,
+        MCDRLayout.PTR,
+        MCDRLayout.I32,
+        MCDRLayout.I32,
+        MCDRLayout.PTR
+    ))
+    @JvmField internal val MH_initasyncrenderer = linkRequired("mcdr_dx12InitAsyncRenderer", fdv(MCDRLayout.I32))
+    @JvmField internal val MH_destroyasyncrenderer = linkRequired("mcdr_dx12DestroyAsyncRenderer", fd(MCDRLayout.I32))
+    @JvmField internal val MH_asyncrenderbeginframe = linkRequired("mcdr_dx12AsyncRenderBeginFrame", fd(MCDRLayout.I32, MCDRLayout.PTR))
+    @JvmField internal val MH_asyncrenderwaitcomplete = linkRequired("mcdr_dx12AsyncRenderWaitComplete", fd(
+        MCDRLayout.I32,
+        MCDRLayout.PTR,
+        MCDRLayout.I64
+    ))
+    @JvmField internal val MH_asyncrenderisrecordingready = linkRequired("mcdr_dx12AsyncRenderIsRecordingReady", fd(MCDRLayout.I32, MCDRLayout.PTR))
+    @JvmField internal val MH_asyncrenderwaitrecordingready = linkRequired("mcdr_dx12AsyncRenderWaitRecordingReady", fd(
+        MCDRLayout.I32,
+        MCDRLayout.PTR,
+        MCDRLayout.I64
+    ))
+    @JvmField internal val MH_asyncsendcommandsready = linkRequired("mcdr_dx12AsyncSendCommandsReady", fd(MCDRLayout.I32, MCDRLayout.PTR))
+    @JvmField internal val MH_clearasyncrenderctx = linkRequired("mcdr_dx12ClearAsyncRenderCtx", fdv())
+    @JvmField internal val MH_applysmaatotexture = skipOptional("mcdr_dx12ApplySmaaToTexture",
+        fd(MCDRLayout.I32, MCDRLayout.PTR, MCDRLayout.PTR))
+    @JvmField internal val MH_blittexturetotexture = skipOptional("mcdr_dx12BlitTextureToTexture",
+        fd(MCDRLayout.I32, MCDRLayout.PTR, MCDRLayout.PTR, MCDRLayout.PTR))
+    @JvmField internal val MH_sharpentexturetotexture = skipOptional("mcdr_dx12SharpenTextureToTexture",
+        fd(MCDRLayout.I32, MCDRLayout.PTR, MCDRLayout.PTR, MCDRLayout.PTR, MCDRLayout.F32))
+    private val terrainCreate = fd(MCDRLayout.PTR,
+        MCDRLayout.PTR, MCDRLayout.I32, MCDRLayout.PTR, MCDRLayout.I32,
+        MCDRLayout.PTR, MCDRLayout.I32, MCDRLayout.PTR, MCDRLayout.I32, MCDRLayout.I64, MCDRLayout.PTR, MCDRLayout.I32)
+    @JvmField internal val MH_createterrainworkgraph = linkRequired("mcdr_dx12CreateTerrainWorkGraphV3", terrainCreate)
+    @JvmField internal val MH_createterrainworkgraphlayer = linkRequired("mcdr_dx12CreateTerrainWorkGraphV4", terrainCreate)
+    @JvmField internal val MH_createterrainworkgraphregions = linkRequired("mcdr_dx12CreateTerrainWorkGraphV5",
+        MCDRLayout.CREATE_TERRAIN_WORK_GRAPH_REGIONS)
+    @JvmField internal val MH_createResidentTerrainWorkGraph = linkRequired("mcdr_dx12CreateTerrainWorkGraphV6",
+        MCDRLayout.CREATE_TERRAIN_WORK_GRAPH_REGIONS)
+    @JvmField internal val MH_destroyterrainworkgraph = linkRequired("mcdr_dx12DestroyTerrainWorkGraph", fdv(MCDRLayout.PTR))
+    @JvmField internal val MH_prepareterrainworkgraph = linkRequired("mcdr_dx12PrepareTerrainWorkGraphV2", fd(MCDRLayout.PTR,
+        MCDRLayout.PTR, MCDRLayout.PTR, MCDRLayout.PTR, MCDRLayout.PTR,
+        MCDRLayout.PTR, MCDRLayout.I32, MCDRLayout.I32, MCDRLayout.I32, MCDRLayout.I64))
+    @JvmField internal val MH_prepareterrainworkgraphbatches = linkRequired("mcdr_dx12PrepareTerrainWorkGraphBatches",
+        MCDRLayout.PREPARE_TERRAIN_WORK_GRAPH_BATCHES)
+    @JvmField internal val MH_prepareterrainworkgraphlayer = linkRequired("mcdr_dx12PrepareTerrainWorkGraphLayer",
+        MCDRLayout.PREPARE_TERRAIN_WORK_GRAPH_BATCHES)
+    @JvmField internal val MH_terrainocclusionepoch = linkRequired("mcdr_dx12TerrainOcclusionEpoch", MCDRLayout.TERRAIN_OCCLUSION_EPOCH)
+    @JvmField internal val MH_prepareTerrainLayer = linkRequired("mcdr_dx12PrepareTerrainWorkGraphLayerV2", MCDRLayout.PREPARE_TERRAIN_LAYER)
+    @JvmField internal val MH_drawterrainworkgraph = linkRequired("mcdr_dx12DrawTerrainWorkGraph", fd(MCDRLayout.I32,
+        MCDRLayout.PTR, MCDRLayout.PTR, MCDRLayout.PTR, MCDRLayout.I64))
+    @JvmField internal val MH_destroyterrainbatch = linkRequired("mcdr_dx12DestroyTerrainBatch", fdv(MCDRLayout.PTR))
+    @JvmField internal val MH_vanillabegin = linkRequired("mcdr_dx12VanillaBeginFrame", fd(MCDRLayout.I32, MCDRLayout.PTR, MCDRLayout.PTR))
+    @JvmField internal val MH_vanillaworld = linkRequired("mcdr_dx12VanillaWorldReady", fd(MCDRLayout.I32, MCDRLayout.PTR, MCDRLayout.PTR))
+    @JvmField internal val MH_vanillagui = linkRequired("mcdr_dx12VanillaGuiReady", fd(MCDRLayout.I32, MCDRLayout.PTR, MCDRLayout.PTR))
+    @JvmField internal val MH_vanillapublish = linkRequired("mcdr_dx12VanillaPublishPreparedFrame", fd(MCDRLayout.I32, MCDRLayout.PTR, MCDRLayout.PTR))
+    @JvmField internal val MH_vanillaevaluate = linkRequired("mcdr_dx12VanillaEvaluateReconstruction", fd(MCDRLayout.I32, MCDRLayout.PTR, MCDRLayout.PTR))
+    @JvmField internal val MH_vanillaworldoutput = linkRequired("mcdr_dx12VanillaPrepareWorldOutput", fd(MCDRLayout.I32, MCDRLayout.PTR, MCDRLayout.PTR))
+    @JvmField internal val MH_beginIndependentDisplay = linkRequired("mcdr_dx12BeginIndependentDisplayFrame", fd(MCDRLayout.I32, MCDRLayout.PTR))
+    @JvmField internal val MH_begindisplay = linkRequired("mcdr_dx12BeginDisplayFrame", fd(MCDRLayout.I32, MCDRLayout.PTR))
+    @JvmField internal val MH_settledisplay = linkRequired("mcdr_dx12SettleDisplayFrameV1", fd(
+        MCDRLayout.I32, MCDRLayout.PTR, MCDRLayout.I64, MCDRLayout.PTR))
+    @JvmField internal val MH_abortdisplay = linkRequired("mcdr_dx12AbortDisplayFrame", fd(MCDRLayout.I32, MCDRLayout.PTR))
+    @JvmField internal val MH_preparedisplay = linkRequired("mcdr_dx12PrepareDisplayFrame", fd(MCDRLayout.I32, MCDRLayout.PTR, MCDRLayout.PTR))
+    @JvmField internal val MH_submitdisplay = linkRequired("mcdr_dx12SubmitDisplayFrame", fd(MCDRLayout.I32, MCDRLayout.PTR, MCDRLayout.PTR))
+    @JvmField internal val MH_prewarmdisplay = linkRequired("mcdr_dx12PrewarmDisplayFrame", fd(MCDRLayout.I32,
+        MCDRLayout.PTR, MCDRLayout.I64))
+    @JvmField internal val MH_vanillareset = linkRequired("mcdr_dx12VanillaResetFrame", fd(MCDRLayout.I32, MCDRLayout.PTR))
+    @JvmField internal val MH_vanillabegindeclared = linkRequired("mcdr_dx12VanillaBeginDeclaredPass", fd(MCDRLayout.I32,
+        MCDRLayout.PTR, MCDRLayout.I32, MCDRLayout.PTR, MCDRLayout.I32, MCDRLayout.I32, MCDRLayout.PTR))
+    @JvmField internal val MH_vanillafinishdeclared = linkRequired("mcdr_dx12VanillaFinishDeclaredPass", fd(MCDRLayout.I32,
+        MCDRLayout.PTR, MCDRLayout.PTR))
+    @JvmField internal val MH_vanillabeginraster = linkRequired("mcdr_dx12VanillaBeginRasterPass", fd(MCDRLayout.I32,
+        MCDRLayout.PTR, MCDRLayout.PTR))
+    @JvmField internal val MH_invalidatereconstructioninputs = linkRequired("mcdr_dx12InvalidateReconstructionInputs", fd(MCDRLayout.I32, MCDRLayout.PTR))
+    @JvmField internal val MH_prewarmframeprep = linkRequired("mcdr_dx12PrewarmFrameprep", fd(MCDRLayout.I32,
+        MCDRLayout.PTR, MCDRLayout.I64, MCDRLayout.I32))
+    @JvmField internal val MH_prepareframeprograms = linkRequired("mcdr_dx12PrepareFramePrograms", fd(MCDRLayout.I32,
+        MCDRLayout.PTR, MCDRLayout.I64, MCDRLayout.I32, MCDRLayout.PTR))
+    @JvmField internal val MH_commitframeprograms = linkRequired("mcdr_dx12CommitFramePrograms", fd(MCDRLayout.I32,
+        MCDRLayout.PTR, MCDRLayout.PTR))
+    @JvmField internal val MH_abortframeprograms = linkRequired("mcdr_dx12AbortFramePrograms", fdv(MCDRLayout.PTR))
+    @JvmField internal val MH_producereactivemask = linkRequired("mcdr_dx12ProduceReactiveMask", fd(MCDRLayout.I32,
+        MCDRLayout.PTR, MCDRLayout.PTR, MCDRLayout.PTR, MCDRLayout.PTR,
+        MCDRLayout.I32, MCDRLayout.I32, MCDRLayout.I64, MCDRLayout.I64, MCDRLayout.I64, MCDRLayout.I64))
+    @JvmField internal val MH_produceprovidermasks = linkRequired("mcdr_dx12ProduceProviderMasks", fd(MCDRLayout.I32,
+        MCDRLayout.PTR, MCDRLayout.PTR, MCDRLayout.PTR, MCDRLayout.PTR, MCDRLayout.PTR,
+        MCDRLayout.I32, MCDRLayout.I32, MCDRLayout.I32,
+        MCDRLayout.I64, MCDRLayout.I64, MCDRLayout.I64, MCDRLayout.I64))
+    @JvmField internal val MH_produceprovidermasksv2 = linkRequired("mcdr_dx12ProduceProviderMasksV2", fd(MCDRLayout.I32,
+        MCDRLayout.PTR, MCDRLayout.PTR))
+    @JvmField internal val MH_producevrs = linkRequired("mcdr_dx12ProduceVrs", fd(MCDRLayout.I32,
+        MCDRLayout.PTR, MCDRLayout.PTR, MCDRLayout.PTR, MCDRLayout.PTR, MCDRLayout.PTR,
+        MCDRLayout.I32, MCDRLayout.I32, MCDRLayout.I32, MCDRLayout.I32, MCDRLayout.I32,
+        MCDRLayout.I32, MCDRLayout.I64, MCDRLayout.I64, MCDRLayout.I64, MCDRLayout.I64,
+        MCDRLayout.PTR, MCDRLayout.PTR, MCDRLayout.PTR))
+    @JvmField internal val MH_produceexposure = linkRequired("mcdr_dx12ProduceExposure", fd(MCDRLayout.I32,
+        MCDRLayout.PTR, MCDRLayout.PTR, MCDRLayout.PTR,
+        MCDRLayout.I32, MCDRLayout.I32, MCDRLayout.I32, MCDRLayout.F32))
+    @JvmField internal val MH_resetframeprep = linkRequired("mcdr_dx12ResetFrameprep", fdv(MCDRLayout.PTR))
+    @JvmField internal val MH_createworkgraph = linkRequired("mcdr_dx12CreateWorkGraph", fd(MCDRLayout.PTR,
+        MCDRLayout.I32, MCDRLayout.PTR, MCDRLayout.I32, MCDRLayout.PTR, MCDRLayout.PTR,
+        MCDRLayout.I32, MCDRLayout.PTR, MCDRLayout.I32, MCDRLayout.I64))
+    @JvmField internal val MH_destroyworkgraph = linkRequired("mcdr_dx12DestroyWorkGraph", fdv(MCDRLayout.PTR))
+    @JvmField internal val MH_dispatchworkgraph = linkRequired("mcdr_dx12DispatchWorkGraph", fd(MCDRLayout.I32,
+        MCDRLayout.PTR, MCDRLayout.PTR, MCDRLayout.PTR, MCDRLayout.I32, MCDRLayout.I32,
+        MCDRLayout.PTR, MCDRLayout.PTR, MCDRLayout.PTR, MCDRLayout.I32))
+    @JvmField internal val MH_creategraphicspipeline = linkRequired("mcdr_dx12CreateGraphicsPipeline", fd(MCDRLayout.PTR, MCDRLayout.PTR))
+    @JvmField internal val MH_creategraphicsconstants = linkRequired("mcdr_dx12CreateGraphicsPipelineWithConstants", fd(MCDRLayout.PTR, MCDRLayout.PTR, MCDRLayout.I32))
+    @JvmField internal val MH_meshrootsigconstants = linkRequired("mcdr_dx12CreateMeshRootSignatureWithConstants", fd(MCDRLayout.I64, MCDRLayout.PTR, MCDRLayout.I32, MCDRLayout.I32, MCDRLayout.I32))
+    @JvmField internal val MH_createmeshconstants = linkRequired("mcdr_dx12CreateMeshPipelineWithConstants", fd(MCDRLayout.PTR, MCDRLayout.PTR, MCDRLayout.I32))
+    @JvmField internal val MH_createmeshrootconstants = linkRequired("mcdr_dx12CreateMeshPipelineWithRootConstants", fd(MCDRLayout.PTR, MCDRLayout.PTR, MCDRLayout.I64, MCDRLayout.I32))
+    @JvmField internal val MH_destroypipeline = linkRequired("mcdr_dx12DestroyPipeline", fdv(MCDRLayout.PTR))
+    @JvmField internal val MH_compileshaderdxc = linkRequired("mcdr_dx12CompileShaderDxc", fd(
+        MCDRLayout.I32,
+        MCDRLayout.PTR,
+        MCDRLayout.I32,
+        MCDRLayout.PTR,
+        MCDRLayout.PTR,
+        MCDRLayout.PTR,
+        MCDRLayout.I32
+    ))
+    @JvmField internal val MH_createmeshpipeline = linkRequired("mcdr_dx12CreateMeshPipeline", fd(MCDRLayout.PTR, MCDRLayout.PTR))
+    @JvmField internal val MH_createmeshpipelineroot = linkRequired("mcdr_dx12CreateMeshPipelineWithRootSignature",
+        fd(MCDRLayout.PTR, MCDRLayout.PTR, MCDRLayout.I64))
+    @JvmField internal val MH_meshrootsig = linkRequired("mcdr_dx12CreateMeshRootSignature",
+        fd(MCDRLayout.I64, MCDRLayout.PTR, MCDRLayout.I32, MCDRLayout.I32))
+    @JvmField internal val MH_meshrootsigrelease = linkRequired("mcdr_dx12ReleaseRootSignature", fdv(MCDRLayout.I64))
+    @JvmField internal val MH_createcomputepipeline = linkRequired("mcdr_dx12CreateComputePipeline", fd(MCDRLayout.PTR, MCDRLayout.PTR, MCDRLayout.I32))
+    @JvmField internal val MH_createcomputepipelineshadingrate = linkRequired("mcdr_dx12CreateComputePipelineShadingRate",
+        fd(MCDRLayout.PTR, MCDRLayout.PTR, MCDRLayout.I32))
+    @JvmField internal val MH_createshadingrateimage = linkRequired("mcdr_dx12CreateShadingRateImage",
+        fd(MCDRLayout.PTR, MCDRLayout.I32, MCDRLayout.I32))
+    @JvmField internal val MH_setshadingrateimage = linkRequired("mcdr_dx12SetShadingRateImage",
+        fd(MCDRLayout.I32, MCDRLayout.PTR, MCDRLayout.PTR))
+    @JvmField internal val MH_createtexture3 = linkRequired("mcdr_dx12CreateComputePipelineTexture3",
+        fd(MCDRLayout.PTR, MCDRLayout.PTR, MCDRLayout.I32))
+    @JvmField internal val MH_createsurface = linkRequired("mcdr_dx12CreateSurface", fd(MCDRLayout.PTR, MCDRLayout.I64))
+    @JvmField internal val MH_surfacepresentmodes = linkRequired("mcdr_dx12SurfacePresentModes", fd(MCDRLayout.I32, MCDRLayout.PTR, MCDRLayout.I32))
+    @JvmField internal val MH_setexclusivefullscreen = linkRequired("mcdr_dx12SetExclusiveFullscreen", fd(
+        MCDRLayout.I32,
+        MCDRLayout.PTR,
+        MCDRLayout.I32
+    ))
+    @JvmField internal val MH_configuresurface = linkRequired("mcdr_dx12ConfigureSurface", fd(
+        MCDRLayout.I32,
+        MCDRLayout.PTR,
+        MCDRLayout.I32,
+        MCDRLayout.I32,
+        MCDRLayout.I32
+    ))
+    @JvmField internal val MH_acquiresurface = linkRequired("mcdr_dx12AcquireSurface", fd(MCDRLayout.I32, MCDRLayout.PTR))
+    @JvmField internal val MH_getbackbufferhandle = linkRequired("mcdr_dx12GetBackBufferHandle", fd(MCDRLayout.I64, MCDRLayout.PTR))
+    @JvmField internal val MH_issurfacesuboptimal = linkRequired("mcdr_dx12IsSurfaceSuboptimal", fd(MCDRLayout.I32, MCDRLayout.PTR))
+    @JvmField internal val MH_readbacktexturepixels = linkRequired("mcdr_dx12ReadbackTexturePixels", fd(
+        MCDRLayout.I32,
+        MCDRLayout.PTR,
+        MCDRLayout.PTR
+    ))
+    @JvmField internal val MH_readbacktexturepixelsin = skipOptional("mcdr_dx12ReadbackTexturePixelsIn", fd(
+        MCDRLayout.I32,
+        MCDRLayout.PTR,
+        MCDRLayout.I32,
+        MCDRLayout.PTR
+    ))
+    @JvmField internal val MH_dlssoutputstate = skipOptional("mcdr_dx12DlssOutputState", fd(MCDRLayout.I32))
+    @JvmField internal val MH_destroysurface = linkRequired("mcdr_dx12DestroySurfaceChecked", fd(MCDRLayout.I32, MCDRLayout.PTR))
+    @JvmField internal val MH_setrastermotiontarget = linkRequired("mcdr_dx12SetRasterMotionTarget", fd(MCDRLayout.I32,
+        MCDRLayout.PTR, MCDRLayout.PTR, MCDRLayout.PTR, MCDRLayout.PTR))
+    @JvmField internal val MH_clearstenciltexture = linkRequired("mcdr_dx12ClearStencilTexture", fd(
+        MCDRLayout.I32,
+        MCDRLayout.PTR,
+        MCDRLayout.PTR,
+        MCDRLayout.I32
+    ))
+    @JvmField internal val MH_asyncfencecreate = linkRequired("mcdr_dx12AsyncFenceCreate", fd(MCDRLayout.PTR))
+    @JvmField internal val MH_asyncfencedestroy = linkRequired("mcdr_dx12AsyncFenceDestroy", fdv(MCDRLayout.PTR))
+    @JvmField internal val MH_asyncfencesignal = linkRequired("mcdr_dx12AsyncFenceSignal", fd(MCDRLayout.I32, MCDRLayout.PTR, MCDRLayout.I64))
+    @JvmField internal val MH_asyncfencewait = linkRequired("mcdr_dx12AsyncFenceWait", fd(
+        MCDRLayout.I32,
+        MCDRLayout.PTR,
+        MCDRLayout.I64,
+        MCDRLayout.I64
+    ))
+    @JvmField internal val MH_asyncfenceiscomplete = linkRequired("mcdr_dx12AsyncFenceIsComplete", fd(MCDRLayout.I32, MCDRLayout.PTR, MCDRLayout.I64))
+    @JvmField internal val MH_asyncfenceregistercallback = linkRequired("mcdr_dx12AsyncFenceRegisterCallback", fd(
+        MCDRLayout.I32,
+        MCDRLayout.PTR,
+        MCDRLayout.I64,
+        MCDRLayout.PTR,
+        MCDRLayout.I64,
+        MCDRLayout.I64
+    ))
+
+    @JvmField internal val MH_begincommandlist = linkRequiredDowncall("mcdr_dx12BeginCommandList") { fdv(MCDRLayout.PTR) }
+    @JvmField internal val MH_begincommandlistwithwait = linkRequiredDowncall("mcdr_dx12BeginCommandListWithWait") {
+        fdv(MCDRLayout.PTR, MCDRLayout.I64)
+    }
+    @JvmField internal val MH_endcommandlist = linkRequiredDowncall("mcdr_dx12EndCommandList") { fdv(MCDRLayout.PTR) }
+    @JvmField internal val MH_submitv1 = linkRequiredDowncall("mcdr_dx12SubmitV1") {
+        fd(MCDRLayout.I32, MCDRLayout.PTR, MCDRLayout.PTR)
+    }
+    @JvmField internal val MH_copybuffer = linkRequiredDowncall("mcdr_dx12CopyBuffer") {
+        fdv(
+            MCDRLayout.PTR,
+            MCDRLayout.PTR,
+            MCDRLayout.I64,
+            MCDRLayout.PTR,
+            MCDRLayout.I64,
+            MCDRLayout.I64
+        )
+    }
+    @JvmField internal val MH_copybufferchecked = linkRequiredDowncall("mcdr_dx12CopyBufferChecked") {
+        fd(MCDRLayout.I32,
+            MCDRLayout.PTR, MCDRLayout.PTR, MCDRLayout.I64,
+            MCDRLayout.PTR, MCDRLayout.I64, MCDRLayout.I64)
+    }
+    @JvmField internal val MH_copybuffertotexture = linkRequiredDowncall("mcdr_dx12CopyBufferToTextureChecked") {
+        fd(MCDRLayout.I32,
+            MCDRLayout.PTR,
+            MCDRLayout.PTR,
+            MCDRLayout.I64,
+            MCDRLayout.I32,
+            MCDRLayout.I32,
+            MCDRLayout.PTR,
+            MCDRLayout.I32,
+            MCDRLayout.I32,
+            MCDRLayout.I32,
+            MCDRLayout.I32,
+            MCDRLayout.I32,
+            MCDRLayout.I32
+        )
+    }
+    @JvmField internal val MH_copytexturetotexture = linkRequiredDowncall("mcdr_dx12CopyTextureToTextureChecked") {
+        fd(MCDRLayout.I32,
+            MCDRLayout.PTR,
+            MCDRLayout.PTR,
+            MCDRLayout.PTR,
+            MCDRLayout.I32,
+            MCDRLayout.I32,
+            MCDRLayout.I32,
+            MCDRLayout.I32,
+            MCDRLayout.I32,
+            MCDRLayout.I32,
+            MCDRLayout.I32,
+            MCDRLayout.I32
+        )
+    }
+    @JvmField internal val MH_beginrenderpass = linkRequiredDowncall("mcdr_dx12BeginRenderPass") {
+        fdv(
+            MCDRLayout.PTR,
+            MCDRLayout.PTR,
+            MCDRLayout.I32,
+            MCDRLayout.PTR,
+            MCDRLayout.PTR,
+            MCDRLayout.PTR,
+            MCDRLayout.PTR,
+            MCDRLayout.I32,
+            MCDRLayout.I32,
+            MCDRLayout.F64,
+            MCDRLayout.I32,
+            MCDRLayout.I32,
+            MCDRLayout.I32,
+            MCDRLayout.I32
+        )
+    }
+    @JvmField internal val MH_endrenderpass = linkRequiredDowncall("mcdr_dx12EndRenderPass") { fdv(MCDRLayout.PTR) }
+    @JvmField internal val MH_replayrenderpassv1 = linkRequiredDowncall("mcdr_dx12ReplayRenderPassV1") {
+        MCDRLayout.REPLAY_RENDER_PASS_V1
+    }
+    @JvmField internal val MH_pushgraphicsconstants = linkRequiredDowncall("mcdr_dx12PushGraphicsConstants") {
+        fd(MCDRLayout.I32, MCDRLayout.PTR, MCDRLayout.PTR, MCDRLayout.I32)
+    }
+    @JvmField internal val MH_ensuregraphicsstate = linkRequiredDowncall("mcdr_dx12EnsureGraphicsState") {
+        fd(MCDRLayout.I32, MCDRLayout.PTR)
+    }
+    @JvmField internal val MH_drawTerrainLayer = linkRequiredDowncall("mcdr_dx12DrawTerrainWorkGraphLayer") {
+        MCDRLayout.DRAW_TERRAIN_LAYER
+    }
+    @JvmField internal val MH_drawterrainworkgraphv2 = linkRequiredDowncall("mcdr_dx12DrawTerrainWorkGraphV2") {
+        fd(MCDRLayout.I32,
+            MCDRLayout.PTR, MCDRLayout.PTR, MCDRLayout.PTR, MCDRLayout.I64, MCDRLayout.I64)
+    }
+    @JvmField internal val MH_multiDrawIndexedPacked = linkRequiredDowncall("mcdr_dx12MultiDrawIndexedPacked") {
+        fd(MCDRLayout.I32,
+            MCDRLayout.PTR, MCDRLayout.PTR, MCDRLayout.I32, MCDRLayout.I32, MCDRLayout.I32)
+    }
+    @JvmField internal val MH_multiDrawIndexedSeparate = linkRequiredDowncall("mcdr_dx12MultiDrawIndexedSeparate") {
+        fd(MCDRLayout.I32,
+            MCDRLayout.PTR, MCDRLayout.PTR, MCDRLayout.PTR, MCDRLayout.PTR,
+            MCDRLayout.I32, MCDRLayout.I32, MCDRLayout.I32)
+    }
+    @JvmField internal val MH_multiDrawPacked = linkRequiredDowncall("mcdr_dx12MultiDrawPacked") {
+        fd(MCDRLayout.I32,
+            MCDRLayout.PTR, MCDRLayout.PTR, MCDRLayout.I32, MCDRLayout.I32, MCDRLayout.I32)
+    }
+    @JvmField internal val MH_multiDrawSeparate = linkRequiredDowncall("mcdr_dx12MultiDrawSeparate") {
+        fd(MCDRLayout.I32,
+            MCDRLayout.PTR, MCDRLayout.PTR, MCDRLayout.PTR, MCDRLayout.I32)
+    }
+    @JvmField internal val MH_multiDrawBound = linkRequiredDowncall("mcdr_dx12MultiDrawBound") {
+        fd(MCDRLayout.I32,
+            MCDRLayout.PTR, MCDRLayout.I32, MCDRLayout.PTR, MCDRLayout.I32, MCDRLayout.I32,
+            MCDRLayout.I32, MCDRLayout.PTR, MCDRLayout.I32, MCDRLayout.PTR, MCDRLayout.I32,
+            MCDRLayout.PTR)
+    }
+    @JvmField internal val MH_dispatchmesh = linkRequiredDowncall("mcdr_dx12DispatchMesh") {
+        fd(
+            MCDRLayout.I32,
+            MCDRLayout.PTR,
+            MCDRLayout.I32,
+            MCDRLayout.I32,
+            MCDRLayout.I32
+        )
+    }
+    @JvmField internal val MH_meshdrawmeshlets = linkRequiredDowncall("mcdr_dx12MeshDrawMeshlets") {
+        fd(
+            MCDRLayout.I32,
+            MCDRLayout.PTR,
+            MCDRLayout.PTR,
+            MCDRLayout.I64,
+            MCDRLayout.PTR,
+            MCDRLayout.I64,
+            MCDRLayout.I64,
+            MCDRLayout.PTR,
+            MCDRLayout.I64,
+            MCDRLayout.I64,
+            MCDRLayout.PTR,
+            MCDRLayout.I64,
+            MCDRLayout.I32
+        )
+    }
+    @JvmField internal val MH_dispatchcompute = linkRequiredDowncall("mcdr_dx12DispatchCompute") {
+        fd(
+            MCDRLayout.I32,
+            MCDRLayout.PTR,
+            MCDRLayout.PTR,
+            MCDRLayout.PTR,
+            MCDRLayout.PTR,
+            MCDRLayout.I32,
+            MCDRLayout.I32,
+            MCDRLayout.I32,
+            MCDRLayout.I32
+        )
+    }
+    @JvmField internal val MH_dispatchcomputeshadingrate = linkRequiredDowncall("mcdr_dx12DispatchComputeShadingRate") {
+        fd(
+            MCDRLayout.I32,
+            MCDRLayout.PTR, MCDRLayout.PTR, MCDRLayout.PTR, MCDRLayout.PTR, MCDRLayout.PTR,
+            MCDRLayout.PTR, MCDRLayout.PTR,
+            MCDRLayout.I32, MCDRLayout.I32, MCDRLayout.I32, MCDRLayout.I32
+        )
+    }
+    @JvmField internal val MH_dispatchtexture3 = linkRequiredDowncall("mcdr_dx12DispatchComputeTexture3") {
+        fd(
+            MCDRLayout.I32,
+            MCDRLayout.PTR, MCDRLayout.PTR, MCDRLayout.PTR, MCDRLayout.PTR, MCDRLayout.PTR,
+            MCDRLayout.PTR, MCDRLayout.PTR,
+            MCDRLayout.I32, MCDRLayout.I32, MCDRLayout.I32, MCDRLayout.I32
+        )
+    }
+    @JvmField internal val MH_blitsurface = linkRequiredDowncall("mcdr_dx12BlitSurface") {
+        fdv(MCDRLayout.PTR, MCDRLayout.PTR, MCDRLayout.PTR)
+    }
+    @JvmField internal val MH_presentsurface = linkRequiredDowncall("mcdr_dx12PresentSurface") { fdv(MCDRLayout.PTR) }
+    @JvmField internal val MH_setpipeline = linkRequiredDowncall("mcdr_dx12SetPipeline") {
+        fd(MCDRLayout.I32, MCDRLayout.PTR, MCDRLayout.PTR, MCDRLayout.I32)
+    }
+    @JvmField internal val MH_setscissor = linkRequiredDowncall("mcdr_dx12SetScissor") {
+        fd(
+            MCDRLayout.I32,
+            MCDRLayout.PTR,
+            MCDRLayout.I32,
+            MCDRLayout.I32,
+            MCDRLayout.I32,
+            MCDRLayout.I32
+        )
+    }
+    @JvmField internal val MH_setviewport = linkRequiredDowncall("mcdr_dx12SetViewport") {
+        fd(
+            MCDRLayout.I32,
+            MCDRLayout.PTR,
+            MCDRLayout.I32,
+            MCDRLayout.I32,
+            MCDRLayout.I32,
+            MCDRLayout.I32
+        )
+    }
+    @JvmField internal val MH_setvertexbufferrangev1 = linkRequiredDowncall("mcdr_dx12SetVertexBufferRangeV1") {
+        fd(
+            MCDRLayout.I32,
+            MCDRLayout.PTR,
+            MCDRLayout.I32,
+            MCDRLayout.PTR,
+            MCDRLayout.I64,
+            MCDRLayout.I64,
+            MCDRLayout.I32
+        )
+    }
+    @JvmField internal val MH_setindexbuffer = linkRequiredDowncall("mcdr_dx12SetIndexBuffer") {
+        fd(
+            MCDRLayout.I32,
+            MCDRLayout.PTR,
+            MCDRLayout.PTR,
+            MCDRLayout.I32
+        )
+    }
+    @JvmField internal val MH_pushdescriptors = linkRequiredDowncall("mcdr_dx12PushDescriptors") {
+        fd(
+            MCDRLayout.I32,
+            MCDRLayout.PTR,
+            MCDRLayout.PTR,
+            MCDRLayout.I32
+        )
+    }
+    @JvmField internal val MH_drawindexed = linkRequiredDowncall("mcdr_dx12DrawIndexed") {
+        fd(
+            MCDRLayout.I32,
+            MCDRLayout.PTR,
+            MCDRLayout.I32,
+            MCDRLayout.I32,
+            MCDRLayout.I32,
+            MCDRLayout.I32,
+            MCDRLayout.I32
+        )
+    }
+    @JvmField internal val MH_draw = linkRequiredDowncall("mcdr_dx12Draw") {
+        fd(
+            MCDRLayout.I32,
+            MCDRLayout.PTR,
+            MCDRLayout.I32,
+            MCDRLayout.I32,
+            MCDRLayout.I32,
+            MCDRLayout.I32
+        )
+    }
+    @JvmField internal val MH_drawindexedindirect = linkRequiredDowncall("mcdr_dx12DrawIndexedIndirect") {
+        fd(
+            MCDRLayout.I32,
+            MCDRLayout.PTR,
+            MCDRLayout.PTR,
+            MCDRLayout.I64,
+            MCDRLayout.I32
+        )
+    }
+    @JvmField internal val MH_drawindirect = linkRequiredDowncall("mcdr_dx12DrawIndirect") {
+        fd(
+            MCDRLayout.I32,
+            MCDRLayout.PTR,
+            MCDRLayout.PTR,
+            MCDRLayout.I64,
+            MCDRLayout.I32
+        )
+    }
+
+    init {
+        if (LOAD_FAILURE == null) {
+            try {
+                D3D12SetLogVerbose(LOG_VERBOSE)
+                D3D12SetShutdownTraceAlways(true)
+                verifyABI()
+            } catch (t: Throwable) {
+                LOAD_FAILURE = t
             }
+        }
+        if (LOAD_FAILURE == null) {
+            IllusionLogger.infoMessage(
+                "MCDR native library loaded (FFM): $LIB_NAME"
+                        + ", ABI v${safeABIVersion()}"
+            )
+            IllusionLogger.infoMessage("struct layouts: ${MCDRLayout.describeSizes()}")
+            IllusionLogger.infoMessage(
+                "startup log level ${IllusionLogger.level()}"
+                        + " (before the config loads; the effective level comes from [logging] logLevel in config/dxr_mc-client.toml"
+                        + " and is printed again once it does; for development DX12_LOG_VERBOSE=1 forces DEBUG)"
+            )
         }
     }
     private fun safeABIVersion(): Int {
@@ -372,11 +817,25 @@ object MCDR_ABI {
     fun unavailableReason(): String? {
         return LOAD_FAILURE?.toString()
     }
+    private fun linkRequired(name: String, desc: FunctionDescriptor): MethodHandle? =
+        linkRequiredDowncall(name) { desc }
+
     private fun skip(name: String, desc: FunctionDescriptor): MethodHandle {
         val addr = LIB!!.find(name).orElseThrow {
             IllegalStateException("MCDR export not found: ${name}")
         }
-        return LINKER.downcallHandle(addr, desc)
+        return if (name == "mcdr_dx12ReplayRenderPassV1")
+            LINKER.downcallHandle(addr, desc, Linker.Option.critical(true))
+        else LINKER.downcallHandle(addr, desc)
+    }
+    private inline fun linkRequiredDowncall(name: String, descriptor: () -> FunctionDescriptor): MethodHandle? {
+        if (LOAD_FAILURE != null) return null
+        return try {
+            skip(name, descriptor())
+        } catch (t: Throwable) {
+            LOAD_FAILURE = t
+            null
+        }
     }
     /** Like [skip], but a missing export yields null instead of failing the whole bind (stale DLL = one feature degrades). */
     private fun skipOptional(name: String, desc: FunctionDescriptor): MethodHandle? {
@@ -434,7 +893,7 @@ object MCDR_ABI {
      * This constant, the Kotlin mirrors and the native `layoutTable()` must agree — [verifyABI]
      * aborts before device creation otherwise.
      */
-    const val MCDR_ABI_VERSION: Int = 36
+    const val MCDR_ABI_VERSION: Int = 37
     /** `MCDR_FG_BACKEND_*`, value for value with `mcdr_abi.h`. */
     const val FG_BACKEND_NONE: Int = 0
     const val FG_BACKEND_DLSSG: Int = 1
@@ -526,7 +985,7 @@ object MCDR_ABI {
                 return ""
             }
             val buf = arena.allocate(need.toLong())
-            val written = MH_lasterror!!.invokeExact(buf, need) as Int
+            val written = MH_lasterror.invokeExact(buf, need) as Int
             return if (written > 0) buf.getString(0) else ""
         }
     }
@@ -540,6 +999,15 @@ object MCDR_ABI {
         } catch (ignored: Throwable) {
         }
     }
+    fun D3D12SetFrameCallCounters(enabled: Boolean) {
+        val handle = MH_setframecallcounters ?: return
+        try {
+            handle.invokeExact(if (enabled) 1 else 0)
+        } catch (t: Throwable) {
+            IllusionLogger.warnMessage("Frame call counters: ${t.message}")
+        }
+    }
+
     /** 0=error 1=warning 2=info 3=debug; a DLL predating `mcdrSetLogLevel` falls back to [D3D12SetLogVerbose]. Must run before the device is created. */
     fun D3D12SetLogLevel(level: Int) {
         if (LOAD_FAILURE != null) {
@@ -1456,7 +1924,7 @@ object MCDR_ABI {
                 return "ERROR: native library reported no device summary"
             }
             val buf = arena.allocate(need.toLong())
-            val written = MH_createdevice!!.invokeExact(buf, need) as Int
+            val written = MH_createdevice.invokeExact(buf, need) as Int
             if (written <= 0) {
                 return "ERROR: native library reported no device summary"
             }
@@ -1567,7 +2035,7 @@ object MCDR_ABI {
                 return "[]"
             }
             val buf = arena.allocate(need.toLong())
-            val written = MH_enumerateadapters!!.invokeExact(buf, need) as Int
+            val written = MH_enumerateadapters.invokeExact(buf, need) as Int
             return if (written > 0) buf.getString(0) else "[]"
         }
     }
@@ -1580,7 +2048,7 @@ object MCDR_ABI {
                 return ""
             }
             val buf = arena.allocate(need.toLong())
-            val written = MH_getadapterinfo!!.invokeExact(buf, need) as Int
+            val written = MH_getadapterinfo.invokeExact(buf, need) as Int
             return if (written > 0) buf.getString(0) else ""
         }
     }
@@ -1963,6 +2431,24 @@ object MCDR_ABI {
             throw unexpected(t)
         }
     }
+    internal enum class RenderPassReplay(val value: Int) {
+        CONTINUE(0),
+        END(1),
+    }
+
+    @JvmInline
+    internal value class CommandContextHandle(val address: Long)
+
+    internal fun D3D12ReplayRenderPassV1(ctx: CommandContextHandle, commands: MemorySegment, bytes: Int,
+        replay: RenderPassReplay, declaredPass: Long = 0L) {
+        requireLoaded()
+        val result = try {
+            MH_replayrenderpassv1!!.invokeExact(ptr(ctx.address), commands, bytes, replay.value, ptr(declaredPass)) as Int
+        } catch (failure: Throwable) {
+            throw unexpected(failure)
+        }
+        check(result == 1) { "Render pass command replay failed: ${D3D12LastError()}" }
+    }
     /** First active colour attachment of the open pass; 0 when none. */
     fun D3D12GetActiveColorTexture(ctx: Long): Long {
         requireLoaded()
@@ -2158,7 +2644,7 @@ object MCDR_ABI {
                 return null
             }
             val out = arena.allocate(size.toLong())
-            val written = MH_compileshaderdxc!!.invokeExact(
+            val written = MH_compileshaderdxc.invokeExact(
                 src, utf8.size, entrySeg, profileSeg, out, size) as Int
             if (written != size) {
                 return null
@@ -2177,7 +2663,8 @@ object MCDR_ABI {
             return addr(MH_createmeshconstants!!.invokeExact(packed, pushConstantBytes) as MemorySegment)
         }
     }
-    internal enum class TerrainGraphBindings { RootBuffers, PageTable }
+    internal enum class TerrainGraphBindings { RootBuffers, PageTable, IndirectLayer }
+    internal enum class TerrainCandidateLayout { Sections, Regions, ResidentRegions }
 
     fun D3D12CreateTerrainWorkGraph(nodes: ByteArray, initialize: ByteArray, finalize: ByteArray,
         uniformRegisters: IntArray, budget: Long, reduceDepth: ByteArray?): Long =
@@ -2185,7 +2672,8 @@ object MCDR_ABI {
             uniformRegisters, budget, reduceDepth)
 
     internal fun D3D12CreateTerrainWorkGraph(bindings: TerrainGraphBindings, nodes: ByteArray, initialize: ByteArray,
-        finalize: ByteArray, uniformRegisters: IntArray, budget: Long, reduceDepth: ByteArray?): Long {
+        finalize: ByteArray, uniformRegisters: IntArray, budget: Long, reduceDepth: ByteArray?,
+        candidateLayout: TerrainCandidateLayout = TerrainCandidateLayout.Sections): Long {
         requireLoaded()
         require(nodes.isNotEmpty() && initialize.isNotEmpty() && finalize.isNotEmpty() && budget >= 0L)
         require(uniformRegisters.size <= 28 && uniformRegisters.all { it >= 0 })
@@ -2194,13 +2682,33 @@ object MCDR_ABI {
             val initCode = arena.allocateBytes(initialize)
             val finalCode = arena.allocateBytes(finalize)
             val registers = arena.allocateInts(uniformRegisters)
+            val reduction = reduceDepth?.let { arena.allocateBytes(it) } ?: MemorySegment.NULL
+            val reductionBytes = reduceDepth?.size ?: 0
+            if (candidateLayout != TerrainCandidateLayout.Sections) {
+                val createRegions = when (candidateLayout) {
+                    TerrainCandidateLayout.ResidentRegions -> {
+                        require(bindings != TerrainGraphBindings.RootBuffers)
+                        MH_createResidentTerrainWorkGraph
+                    }
+                    else -> MH_createterrainworkgraphregions
+                }
+                val bindingMode = when (bindings) {
+                    TerrainGraphBindings.RootBuffers -> 0
+                    TerrainGraphBindings.IndirectLayer -> 3
+                    TerrainGraphBindings.PageTable -> if (candidateLayout == TerrainCandidateLayout.ResidentRegions) 2 else 1
+                }
+                return addr(checkNotNull(createRegions).invokeExact(nodeCode, nodes.size, initCode,
+                    initialize.size, finalCode, finalize.size, registers, uniformRegisters.size, budget, reduction,
+                    reductionBytes, bindingMode) as MemorySegment)
+            }
             val create = when (bindings) {
                 TerrainGraphBindings.RootBuffers -> MH_createterrainworkgraph
                 TerrainGraphBindings.PageTable -> MH_createterrainworkgraphlayer
+                TerrainGraphBindings.IndirectLayer -> error("Indirect terrain requires resident regions")
             }
             return addr(checkNotNull(create).invokeExact(nodeCode, nodes.size, initCode,
-                initialize.size, finalCode, finalize.size, registers, uniformRegisters.size, budget, reduceDepth?.let { arena.allocateBytes(it) } ?: MemorySegment.NULL,
-                reduceDepth?.size ?: 0) as MemorySegment)
+                initialize.size, finalCode, finalize.size, registers, uniformRegisters.size, budget,
+                reduction, reductionBytes) as MemorySegment)
         }
     }
 
@@ -2542,16 +3050,19 @@ object MCDR_ABI {
 
     internal fun D3D12PrepareTerrainWorkGraphBatches(bindings: TerrainGraphBindings, ctx: Long, program: Long, buffers: LongArray,
         offsets: LongArray, lengths: LongArray, bindingCount: Int, sectionCounts: IntArray,
-        meshletCapacities: IntArray, layerScope: Long, batches: LongArray): Boolean {
+        meshletCapacities: IntArray, layerScope: Long, batchCount: Int, batches: LongArray): Boolean {
         requireLoaded()
-        val batchCount = batches.size
+        val indirect = bindings == TerrainGraphBindings.IndirectLayer
         val prepare = when (bindings) {
             TerrainGraphBindings.RootBuffers -> MH_prepareterrainworkgraphbatches
             TerrainGraphBindings.PageTable -> MH_prepareterrainworkgraphlayer
+            TerrainGraphBindings.IndirectLayer -> MH_prepareTerrainLayer
         }
         require(batchCount in 1..65535 && bindingCount in 3..32 &&
             batchCount <= sectionCounts.size && batchCount <= meshletCapacities.size)
-        val count = batchCount * bindingCount
+        require(batches.size >= if (indirect) 1 else batchCount)
+        val bindingElements = batchCount * bindingCount
+        val count = bindingElements + if (indirect) batchCount else 0
         require(count <= buffers.size && count <= offsets.size && count <= lengths.size)
         val countBytes = checkedArrayBytes(batchCount, MCDRLayout.I32)
         val batchBytes = checkedArrayBytes(batchCount, MCDRLayout.PTR)
@@ -2573,10 +3084,19 @@ object MCDR_ABI {
             MemorySegment.copy(lengths, 0, sizes, MCDRLayout.I64, 0L, count)
             MemorySegment.copy(sectionCounts, 0, sections, MCDRLayout.I32, 0L, batchCount)
             MemorySegment.copy(meshletCapacities, 0, capacities, MCDRLayout.I32, 0L, batchCount)
+            if (indirect) {
+                val vertices = handles.asSlice(checkedArrayBytes(bindingElements, MCDRLayout.PTR))
+                val byteOffset = checkedArrayBytes(bindingElements, MCDRLayout.I64)
+                val layer = checkNotNull(prepare).invokeExact(ptr(ctx), ptr(program), handles, starts, sizes,
+                    bindingCount, sections, capacities, batchCount, layerScope, vertices,
+                    starts.asSlice(byteOffset), sizes.asSlice(byteOffset)) as MemorySegment
+                batches[0] = addr(layer)
+                return@withScratch batches[0] != 0L
+            }
             val result = checkNotNull(prepare).invokeExact(ptr(ctx), ptr(program), handles,
                 starts, sizes, bindingCount, sections, capacities, batchCount, layerScope, output) as Int
             if (!ok(result)) return@withScratch false
-            for (index in batches.indices) {
+            for (index in 0 until batchCount) {
                 batches[index] = addr(output.getAtIndex(MCDRLayout.PTR, index.toLong()))
             }
             true
@@ -2586,6 +3106,11 @@ object MCDR_ABI {
     internal fun D3D12TerrainOcclusionEpoch(ctx: Long): Long {
         requireLoaded()
         return MH_terrainocclusionepoch!!.invokeExact(ptr(ctx)) as Long
+    }
+
+    internal fun D3D12DrawTerrainLayer(ctx: Long, batch: Long): Boolean {
+        requireLoaded()
+        return ok(checkNotNull(MH_drawTerrainLayer).invokeExact(ptr(ctx), ptr(batch)) as Int)
     }
 
     internal fun D3D12DrawTerrainWorkGraphV2(ctx: Long, batch: Long, vertexBuffer: Long,
@@ -2832,7 +3357,7 @@ object MCDR_ABI {
             }
             return withScratch(checkedArrayBytes(total, MCDRLayout.I32), MCDRLayout.I32.byteAlignment()) { temporary ->
                 val buf = scratchArray(0, total, MCDRLayout.I32, temporary)
-                val written = MH_surfacepresentmodes!!.invokeExact(buf, total) as Int
+                val written = MH_surfacepresentmodes.invokeExact(buf, total) as Int
                 val count = minOf(total, written.coerceAtLeast(0))
                 val out = IntArray(count)
                 for (index in 0 until count) {
@@ -3269,633 +3794,20 @@ object MCDR_ABI {
             IllusionLogger.warnMessage("fence callback failed: ${t}")
         }
     }
-    private fun bindAll() {
-        bindFenceStub()
-        bindMetaAndDevice()
-        bindCommand()
-        bindPipelineSurfaceDraw()
-        bindAsync()
-        D3D12SetLogVerbose(LOG_VERBOSE)
-        D3D12SetShutdownTraceAlways(true)
-    }
-    private fun bindMetaAndDevice() {
-        MH_abiversion = skip("mcdrABIVersion", fd(MCDRLayout.I32))
-        MH_abilayout = skip("mcdrABILayout", fdv(MCDRLayout.PTR, MCDRLayout.PTR))
-        MH_lasterror = skip("mcdrLastError", fd(MCDRLayout.I32, MCDRLayout.PTR, MCDRLayout.I32))
-        MH_setlogverbose = skip("mcdrSetLogVerbose", fdv(MCDRLayout.I32))
-        MH_setenvironment = skipOptional("mcdr_dx12SetEnvironment", fdv(MCDRLayout.PTR, MCDRLayout.PTR))
-        MH_setloglevel = skipOptional("mcdrSetLogLevel", fdv(MCDRLayout.I32))
-        MH_setshutdowntrace = skipOptional("mcdrSetShutdownTraceAlways", fdv(MCDRLayout.I32))
-        MH_setlogfile = skipOptional("mcdrSetLogFile", fd(MCDRLayout.I32, MCDRLayout.PTR))
-        MH_setpixcapture = skipOptional("mcdrSetPixCapture", fd(MCDRLayout.I32, MCDRLayout.I32))
-        MH_setpixdirectory = skipOptional(
-            "mcdrSetPixDirectory",
-            fd(MCDRLayout.I32, MCDRLayout.PTR),
-        )
-        MH_startpixtiming = skipOptional(
-            "mcdrStartPixTimingCapture",
-            fd(MCDRLayout.I32, MCDRLayout.PTR),
-        )
-        MH_stoppixtiming = skipOptional("mcdrStopPixTimingCapture", fd(MCDRLayout.I32))
-        MH_debugpanelrender = skipOptional("mcdr_debugPanelRenderV1",
-            fd(MCDRLayout.I32, MCDRLayout.PTR, MCDRLayout.PTR, MCDRLayout.I32, MCDRLayout.I32))
-        MH_setshadingrate = skipOptional("mcdrSetShadingRate", fd(MCDRLayout.I32, MCDRLayout.I32))
-        MH_setantialiasing = skipOptional("mcdrSetAntiAliasing", fd(MCDRLayout.I32, MCDRLayout.I32))
-        MH_setshadingratenow =
-            skipOptional("mcdr_dx12SetShadingRateNow", fd(MCDRLayout.I32, MCDRLayout.PTR, MCDRLayout.I32))
-        MH_setshadingratecombiners =
-            skipOptional("mcdr_dx12SetShadingRateCombiners", fd(MCDRLayout.I32, MCDRLayout.I32, MCDRLayout.I32))
-        MH_querydlss = skipOptional("mcdr_dx12QueryDlss", fd(MCDRLayout.I32, MCDRLayout.PTR, MCDRLayout.I32))
-        MH_srpick = skipOptional("mcdr_dx12SrPick", fd(MCDRLayout.I32, MCDRLayout.I32))
-        MH_fgprepare = skipOptional("mcdr_dx12FgPrepare", fd(MCDRLayout.I32, MCDRLayout.PTR, MCDRLayout.PTR))
-        MH_fgabort = skipOptional("mcdr_dx12FgAbort", fd(MCDRLayout.I32, MCDRLayout.I64))
-        MH_commitpreparedconfiguration = skipOptional("mcdr_dx12CommitPreparedConfiguration", fd(MCDRLayout.I32, MCDRLayout.I64, MCDRLayout.I64, MCDRLayout.I32))
-        MH_srprepare = skipOptional("mcdr_dx12SrPrepare", fd(MCDRLayout.I32, MCDRLayout.PTR, MCDRLayout.PTR, MCDRLayout.I32, MCDRLayout.I32, MCDRLayout.PTR))
-        MH_srcommit = skipOptional("mcdr_dx12SrCommit", fd(MCDRLayout.I32, MCDRLayout.I64))
-        MH_srabort = skipOptional("mcdr_dx12SrAbort", fd(MCDRLayout.I32, MCDRLayout.I64))
-        MH_srquerycaps = skipOptional("mcdr_dx12SrQueryCaps", fd(MCDRLayout.I32, MCDRLayout.I32, MCDRLayout.PTR))
-        MH_srcreate = skipOptional(
-            "mcdr_dx12SrCreate",
-            fd(MCDRLayout.I32, MCDRLayout.PTR, MCDRLayout.I32, MCDRLayout.I32, MCDRLayout.I32, MCDRLayout.I32, MCDRLayout.I32)
-        )
-        MH_srresize = skipOptional(
-            "mcdr_dx12SrResize",
-            fd(MCDRLayout.I32, MCDRLayout.PTR, MCDRLayout.I32, MCDRLayout.I32, MCDRLayout.I32, MCDRLayout.I32)
-        )
-        MH_srjitter = skipOptional("mcdr_dx12SrJitter", fd(MCDRLayout.I32, MCDRLayout.I32, MCDRLayout.PTR, MCDRLayout.PTR))
-        MH_srdestroy = skipOptional("mcdr_dx12SrDestroy", fdv())
-        MH_srjitterphase =
-            skipOptional(
-                "mcdr_dx12SrJitterPhaseCount",
-                fd(MCDRLayout.I32, MCDRLayout.I32, MCDRLayout.I32, MCDRLayout.I32),
-            )
-        MH_srquery = skipOptional("mcdr_dx12SrQuery", fd(MCDRLayout.I32, MCDRLayout.PTR, MCDRLayout.I32))
-        MH_fgpick = skipOptional("mcdr_dx12FgPick", fd(MCDRLayout.I32, MCDRLayout.I32))
-        MH_fgquerycaps = skipOptional(
-            "mcdr_dx12FgQueryCaps",
-            fd(MCDRLayout.I32, MCDRLayout.I32, MCDRLayout.PTR)
-        )
-        MH_fgsetmode = skipOptional("mcdr_dx12FgSetMode", fd(MCDRLayout.I32, MCDRLayout.PTR))
-        MH_fgpresented = skipOptional("mcdr_dx12FgPresented", fd(MCDRLayout.I32))
-        MH_fgstatus = skipOptional("mcdr_dx12FgStatus", fd(MCDRLayout.I32, MCDRLayout.PTR, MCDRLayout.I32))
-        MH_fgstate = skipOptional("mcdr_dx12FgState", fd(MCDRLayout.I32))
-        MH_fgsetuitexture = skipOptional("mcdr_dx12FgSetUiTexture", fdv(MCDRLayout.PTR))
-        MH_fgsetuicomposition = skipOptional("mcdr_dx12FgSetUiComposition", fdv(MCDRLayout.I32))
-        MH_fguicompositionready = skipOptional("mcdr_dx12FgUiCompositionReady", fd(MCDRLayout.I32))
-        MH_setdlssenabled = skipOptional("mcdr_dx12SetDlssEnabled", fd(MCDRLayout.I32, MCDRLayout.I32))
-        MH_snapshotdlssdepth = skipOptional("mcdr_dx12SnapshotDlssDepth",
-            fd(MCDRLayout.I32, MCDRLayout.PTR, MCDRLayout.PTR))
-        MH_setdlssquality = skipOptional("mcdr_dx12SetDlssQuality", fd(MCDRLayout.I32, MCDRLayout.I32))
-        MH_setdlssrenderpreset =
-            skipOptional("mcdr_dx12SetDlssRenderPreset", fd(MCDRLayout.I32, MCDRLayout.I32))
-        MH_reflexframebegin = skipOptional("mcdr_dx12ReflexFrameBegin", fdv())
-        MH_reflexmarker = skipOptional("mcdr_dx12ReflexMarker", fdv(MCDRLayout.I32))
-        MH_meshsupport = skipOptional("mcdr_dx12QueryMeshSupport", fd(
-            MCDRLayout.I32,
-            MCDRLayout.PTR,
-            MCDRLayout.I32
-        ))
-        MH_setreflexmode = skipOptional("mcdr_dx12SetReflexMode", fdv(MCDRLayout.I32))
-        MH_setdlssgmode = skipOptional("mcdr_dx12SetDlssgMode", fdv(MCDRLayout.I32, MCDRLayout.I32))
-    MH_getdlssgpresented = skipOptional("mcdr_dx12GetDlssgPresented", fd(MCDRLayout.I32))
-        MH_setreflexframelimit = skipOptional("mcdr_dx12SetReflexFrameLimit", fdv(MCDRLayout.I32))
-        MH_sethdrmode = skipOptional("mcdr_dx12SetHdrMode", fdv(MCDRLayout.I32))
-        MH_setraytracingmode = skipOptional("mcdr_dx12SetRaytracingMode", fdv(MCDRLayout.I32))
-        MH_setswapchainoptions =
-            skipOptional("mcdr_dx12SetSwapchainOptions", fdv(MCDRLayout.I32, MCDRLayout.I32))
-        MH_gethdrappliedmode = skipOptional("mcdr_dx12GetHdrAppliedMode", fd(MCDRLayout.I32))
-        MH_reflexavailable = skipOptional("mcdr_dx12ReflexAvailable", fd(MCDRLayout.I32))
-        MH_dlssavailable = skipOptional("mcdr_dx12DlssAvailable", fd(MCDRLayout.I32))
-        MH_setdlssoutput = skipOptional("mcdr_dx12SetDlssOutput",
-            fd(MCDRLayout.I32, MCDRLayout.PTR))
-        MH_createdevice = skip("mcdr_dx12CreateDevice", fd(MCDRLayout.I32, MCDRLayout.PTR, MCDRLayout.I32))
-        MH_destroydevice = skip("mcdr_dx12DestroyDeviceChecked", fd(MCDRLayout.I32))
-        MH_createtexture = skip("mcdr_dx12CreateTexture", fd(
-            MCDRLayout.PTR,
-            MCDRLayout.I32,
-            MCDRLayout.I32,
-            MCDRLayout.I32,
-            MCDRLayout.I32,
-            MCDRLayout.I32,
-            MCDRLayout.I32
-        ))
-        MH_createCpuInitializedVertexPage = skip("mcdr_dx12CreateCpuInitializedVertexPage", fd(MCDRLayout.PTR, MCDRLayout.I64))
-        MH_createbuffer = skip("mcdr_dx12CreateBuffer", fd(MCDRLayout.PTR, MCDRLayout.I32, MCDRLayout.I64))
-        MH_createsampler = skip("mcdr_dx12CreateSampler", fd(
-            MCDRLayout.PTR,
-            MCDRLayout.I32,
-            MCDRLayout.I32,
-            MCDRLayout.I32,
-            MCDRLayout.I32,
-            MCDRLayout.I32,
-            MCDRLayout.F32
-        ))
-        MH_createsamplerbias = skipOptional("mcdr_dx12CreateSamplerWithMipBias", fd(
-            MCDRLayout.PTR,
-            MCDRLayout.I32,
-            MCDRLayout.I32,
-            MCDRLayout.I32,
-            MCDRLayout.I32,
-            MCDRLayout.I32,
-            MCDRLayout.F32,
-            MCDRLayout.F32
-        ))
-        MH_createtextureview = skip("mcdr_dx12CreateTextureView", fd(
-            MCDRLayout.PTR,
-            MCDRLayout.PTR,
-            MCDRLayout.I32,
-            MCDRLayout.I32
-        ))
-        MH_destroyresource = skip("mcdr_dx12DestroyResource", fdv(MCDRLayout.PTR))
-        MH_mapbuffer = skip("mcdr_dx12MapBuffer", fd(
-            MCDRLayout.PTR,
-            MCDRLayout.PTR,
-            MCDRLayout.I64,
-            MCDRLayout.I64,
-            MCDRLayout.I32,
-            MCDRLayout.I32,
-            MCDRLayout.PTR
-        ))
-        MH_unmapbuffer = skip("mcdr_dx12UnmapBuffer", fdv(MCDRLayout.PTR))
-        MH_enumerateadapters = skip("mcdr_dx12EnumerateAdapters", fd(MCDRLayout.I32, MCDRLayout.PTR, MCDRLayout.I32))
-        MH_getadapterinfo = skip("mcdr_dx12GetAdapterInfo", fd(MCDRLayout.I32, MCDRLayout.PTR, MCDRLayout.I32))
-        MH_getqueuehandle = skip("mcdr_dx12GetQueueHandle", fd(MCDRLayout.I64))
-        MH_getdevicehandle = skip("mcdr_dx12GetDeviceHandle", fd(MCDRLayout.I64))
-        MH_createhiddenwindow = skip("mcdr_dx12CreateHiddenWindow", fd(MCDRLayout.I64, MCDRLayout.I32, MCDRLayout.I32))
-        MH_destroyhiddenwindow = skip("mcdr_dx12DestroyHiddenWindow", fdv(MCDRLayout.I64))
-    }
-    private fun bindCommand() {
-        MH_gettimestampfrequency = skip("MCDR_D3D12_get_timestamp_frequency", fd(MCDRLayout.I64))
-        MH_createcommandencoder = skip("MCDR_D3D12_create_command_encoder", fd(MCDRLayout.PTR))
-        MH_destroycommandencoder = skip("mcdr_dx12DestroyCommandEncoder", fdv(MCDRLayout.PTR))
-        MH_begincommandlist = skip("mcdr_dx12BeginCommandList", fdv(MCDRLayout.PTR))
-        MH_begincommandlistwithwait = skip("mcdr_dx12BeginCommandListWithWait", fdv(MCDRLayout.PTR, MCDRLayout.I64))
-        MH_endcommandlist = skip("mcdr_dx12EndCommandList", fdv(MCDRLayout.PTR))
-        MH_submit = skip("mcdr_dx12Submit", fd(MCDRLayout.I64, MCDRLayout.PTR))
-        MH_submitv1 = skip("mcdr_dx12SubmitV1", fd(MCDRLayout.I32, MCDRLayout.PTR, MCDRLayout.PTR))
-        MH_commandrecordingstatusv1 = skip("mcdr_dx12CommandRecordingStatusV1", fd(MCDRLayout.I32, MCDRLayout.PTR))
-        MH_settlecommandsubmissionv1 = skip("mcdr_dx12SettleCommandSubmissionV1",
-            fd(MCDRLayout.I32, MCDRLayout.PTR, MCDRLayout.I64, MCDRLayout.PTR))
-        MH_destroycommandencodercheckedv1 = skip("mcdr_dx12DestroyCommandEncoderCheckedV1",
-            fd(MCDRLayout.I32, MCDRLayout.PTR))
-        MH_waitforfence = skip("mcdr_dx12WaitForFence", fd(MCDRLayout.I32, MCDRLayout.PTR, MCDRLayout.I64, MCDRLayout.I64))
-        MH_getfencevalue = skip("mcdr_dx12GetFenceValue", fd(MCDRLayout.I64, MCDRLayout.PTR))
-        MH_gettimestampnow = skip("mcdr_dx12GetTimestampNow", fd(MCDRLayout.I64, MCDRLayout.PTR))
-        MH_islistopen = skip("mcdr_dx12IsListOpen", fd(MCDRLayout.I32, MCDRLayout.PTR))
-        MH_copybuffer = skip("mcdr_dx12CopyBuffer", fdv(
-            MCDRLayout.PTR,
-            MCDRLayout.PTR,
-            MCDRLayout.I64,
-            MCDRLayout.PTR,
-            MCDRLayout.I64,
-            MCDRLayout.I64
-        ))
-        MH_copybufferchecked = skip("mcdr_dx12CopyBufferChecked", fd(MCDRLayout.I32,
-            MCDRLayout.PTR, MCDRLayout.PTR, MCDRLayout.I64,
-            MCDRLayout.PTR, MCDRLayout.I64, MCDRLayout.I64))
-        MH_writetotexture = skip("mcdr_dx12WriteToTextureChecked", fd(MCDRLayout.I32,
-            MCDRLayout.PTR,
-            MCDRLayout.PTR,
-            MCDRLayout.I64,
-            MCDRLayout.I32,
-            MCDRLayout.I32,
-            MCDRLayout.PTR,
-            MCDRLayout.I32,
-            MCDRLayout.I32,
-            MCDRLayout.I32,
-            MCDRLayout.I32
-        ))
-        MH_copybuffertotexture = skip("mcdr_dx12CopyBufferToTextureChecked",
-            fd(MCDRLayout.I32,
-                MCDRLayout.PTR,
-                MCDRLayout.PTR,
-                MCDRLayout.I64,
-                MCDRLayout.I32,
-                MCDRLayout.I32,
-                MCDRLayout.PTR,
-                MCDRLayout.I32,
-                MCDRLayout.I32,
-                MCDRLayout.I32,
-                MCDRLayout.I32,
-                MCDRLayout.I32,
-                MCDRLayout.I32
-            ))
-        MH_copytexturetobuffer = skip("mcdr_dx12CopyTextureToBuffer",
-            fdv(
-                MCDRLayout.PTR,
-                MCDRLayout.PTR,
-                MCDRLayout.I32,
-                MCDRLayout.I32,
-                MCDRLayout.I32,
-                MCDRLayout.I32,
-                MCDRLayout.I32,
-                MCDRLayout.I32,
-                MCDRLayout.PTR,
-                MCDRLayout.I64
-            ))
-        MH_copytexturetotexture = skip("mcdr_dx12CopyTextureToTextureChecked",
-            fd(MCDRLayout.I32,
-                MCDRLayout.PTR,
-                MCDRLayout.PTR,
-                MCDRLayout.PTR,
-                MCDRLayout.I32,
-                MCDRLayout.I32,
-                MCDRLayout.I32,
-                MCDRLayout.I32,
-                MCDRLayout.I32,
-                MCDRLayout.I32,
-                MCDRLayout.I32,
-                MCDRLayout.I32
-            ))
-        MH_clearcolortexture = skip("mcdr_dx12ClearColorTexture", fdv(
-            MCDRLayout.PTR,
-            MCDRLayout.PTR,
-            MCDRLayout.F32,
-            MCDRLayout.F32,
-            MCDRLayout.F32,
-            MCDRLayout.F32
-        ))
-        MH_cleardepthtexture = skip("mcdr_dx12ClearDepthTexture", fdv(MCDRLayout.PTR, MCDRLayout.PTR, MCDRLayout.F64))
-        MH_clearcolortextureregion = skip("mcdr_dx12ClearColorTextureRegion",
-            fdv(
-                MCDRLayout.PTR,
-                MCDRLayout.PTR,
-                MCDRLayout.F32,
-                MCDRLayout.F32,
-                MCDRLayout.F32,
-                MCDRLayout.F32,
-                MCDRLayout.I32,
-                MCDRLayout.I32,
-                MCDRLayout.I32,
-                MCDRLayout.I32
-            ))
-        MH_cleardepthtextureregion = skip("mcdr_dx12ClearDepthTextureRegion",
-            fdv(
-                MCDRLayout.PTR,
-                MCDRLayout.PTR,
-                MCDRLayout.F64,
-                MCDRLayout.I32,
-                MCDRLayout.I32,
-                MCDRLayout.I32,
-                MCDRLayout.I32
-            ))
-        MH_beginrenderpass = skip("mcdr_dx12BeginRenderPass",
-            fdv(
-                MCDRLayout.PTR,
-                MCDRLayout.PTR,
-                MCDRLayout.I32,
-                MCDRLayout.PTR,
-                MCDRLayout.PTR,
-                MCDRLayout.PTR,
-                MCDRLayout.PTR,
-                MCDRLayout.I32,
-                MCDRLayout.I32,
-                MCDRLayout.F64,
-                MCDRLayout.I32,
-                MCDRLayout.I32,
-                MCDRLayout.I32,
-                MCDRLayout.I32
-            ))
-        MH_endrenderpass = skip("mcdr_dx12EndRenderPass", fdv(MCDRLayout.PTR))
-        MH_getactivecolortexture = skip("mcdr_dx12GetActiveColorTexture", fd(MCDRLayout.PTR, MCDRLayout.PTR))
-        MH_createquerypool = skip("mcdr_dx12CreateQueryPool", fd(MCDRLayout.PTR, MCDRLayout.I32))
-        MH_destroyquerypool = skip("mcdr_dx12DestroyQueryPool", fdv(MCDRLayout.PTR))
-        MH_writetimestamp = skip("mcdr_dx12WriteTimestamp", fdv(MCDRLayout.PTR, MCDRLayout.PTR, MCDRLayout.I32))
-        MH_readqueryvalue = skip("mcdr_dx12ReadQueryValue", fd(MCDRLayout.I64, MCDRLayout.PTR, MCDRLayout.I32))
-        MH_readqueryvalues = skip("mcdr_dx12ReadQueryValues", fd(
-            MCDRLayout.I32,
-            MCDRLayout.PTR,
-            MCDRLayout.I32,
-            MCDRLayout.I32,
-            MCDRLayout.PTR
-        ))
-        MH_initasyncrenderer = skip("mcdr_dx12InitAsyncRenderer", fdv(MCDRLayout.I32))
-        MH_destroyasyncrenderer = skip("mcdr_dx12DestroyAsyncRenderer", fd(MCDRLayout.I32))
-        MH_asyncrenderbeginframe = skip("mcdr_dx12AsyncRenderBeginFrame", fd(MCDRLayout.I32, MCDRLayout.PTR))
-        MH_asyncrenderwaitcomplete = skip("mcdr_dx12AsyncRenderWaitComplete", fd(
-            MCDRLayout.I32,
-            MCDRLayout.PTR,
-            MCDRLayout.I64
-        ))
-        MH_asyncrenderisrecordingready = skip("mcdr_dx12AsyncRenderIsRecordingReady", fd(MCDRLayout.I32, MCDRLayout.PTR))
-        MH_asyncrenderwaitrecordingready = skip("mcdr_dx12AsyncRenderWaitRecordingReady", fd(
-            MCDRLayout.I32,
-            MCDRLayout.PTR,
-            MCDRLayout.I64
-        ))
-        MH_asyncsendcommandsready = skip("mcdr_dx12AsyncSendCommandsReady", fd(MCDRLayout.I32, MCDRLayout.PTR))
-        MH_clearasyncrenderctx = skip("mcdr_dx12ClearAsyncRenderCtx", fdv())
-        MH_applysmaatotexture = skipOptional("mcdr_dx12ApplySmaaToTexture",
-            fd(MCDRLayout.I32, MCDRLayout.PTR, MCDRLayout.PTR))
-        MH_blittexturetotexture = skipOptional("mcdr_dx12BlitTextureToTexture",
-            fd(MCDRLayout.I32, MCDRLayout.PTR, MCDRLayout.PTR, MCDRLayout.PTR))
-        MH_sharpentexturetotexture = skipOptional("mcdr_dx12SharpenTextureToTexture",
-            fd(MCDRLayout.I32, MCDRLayout.PTR, MCDRLayout.PTR, MCDRLayout.PTR, MCDRLayout.F32))
-    }
-    private fun bindPipelineSurfaceDraw() {
-        MH_multiDrawIndexedPacked = skip("mcdr_dx12MultiDrawIndexedPacked", fd(MCDRLayout.I32,
-            MCDRLayout.PTR, MCDRLayout.PTR, MCDRLayout.I32, MCDRLayout.I32, MCDRLayout.I32))
-        MH_multiDrawIndexedSeparate = skip("mcdr_dx12MultiDrawIndexedSeparate", fd(MCDRLayout.I32,
-            MCDRLayout.PTR, MCDRLayout.PTR, MCDRLayout.PTR, MCDRLayout.PTR,
-            MCDRLayout.I32, MCDRLayout.I32, MCDRLayout.I32))
-        MH_multiDrawPacked = skip("mcdr_dx12MultiDrawPacked", fd(MCDRLayout.I32,
-            MCDRLayout.PTR, MCDRLayout.PTR, MCDRLayout.I32, MCDRLayout.I32, MCDRLayout.I32))
-        MH_multiDrawSeparate = skip("mcdr_dx12MultiDrawSeparate", fd(MCDRLayout.I32,
-            MCDRLayout.PTR, MCDRLayout.PTR, MCDRLayout.PTR, MCDRLayout.I32))
-        MH_multiDrawBound = skip("mcdr_dx12MultiDrawBound", fd(MCDRLayout.I32,
-            MCDRLayout.PTR, MCDRLayout.I32, MCDRLayout.PTR, MCDRLayout.I32, MCDRLayout.I32,
-            MCDRLayout.I32, MCDRLayout.PTR, MCDRLayout.I32, MCDRLayout.PTR, MCDRLayout.I32,
-            MCDRLayout.PTR))
-        val terrainCreate = fd(MCDRLayout.PTR,
-            MCDRLayout.PTR, MCDRLayout.I32, MCDRLayout.PTR, MCDRLayout.I32,
-            MCDRLayout.PTR, MCDRLayout.I32, MCDRLayout.PTR, MCDRLayout.I32, MCDRLayout.I64, MCDRLayout.PTR, MCDRLayout.I32)
-        MH_createterrainworkgraph = skip("mcdr_dx12CreateTerrainWorkGraphV3", terrainCreate)
-        MH_createterrainworkgraphlayer = skip("mcdr_dx12CreateTerrainWorkGraphV4", terrainCreate)
-        MH_destroyterrainworkgraph = skip("mcdr_dx12DestroyTerrainWorkGraph", fdv(MCDRLayout.PTR))
-        MH_prepareterrainworkgraph = skip("mcdr_dx12PrepareTerrainWorkGraphV2", fd(MCDRLayout.PTR,
-            MCDRLayout.PTR, MCDRLayout.PTR, MCDRLayout.PTR, MCDRLayout.PTR,
-            MCDRLayout.PTR, MCDRLayout.I32, MCDRLayout.I32, MCDRLayout.I32, MCDRLayout.I64))
-        MH_prepareterrainworkgraphbatches = skip("mcdr_dx12PrepareTerrainWorkGraphBatches",
-            MCDRLayout.PREPARE_TERRAIN_WORK_GRAPH_BATCHES)
-        MH_prepareterrainworkgraphlayer = skip("mcdr_dx12PrepareTerrainWorkGraphLayer",
-            MCDRLayout.PREPARE_TERRAIN_WORK_GRAPH_BATCHES)
-        MH_terrainocclusionepoch = skip("mcdr_dx12TerrainOcclusionEpoch", MCDRLayout.TERRAIN_OCCLUSION_EPOCH)
-        MH_drawterrainworkgraph = skip("mcdr_dx12DrawTerrainWorkGraph", fd(MCDRLayout.I32,
-            MCDRLayout.PTR, MCDRLayout.PTR, MCDRLayout.PTR, MCDRLayout.I64))
-        MH_drawterrainworkgraphv2 = skip("mcdr_dx12DrawTerrainWorkGraphV2", fd(MCDRLayout.I32,
-            MCDRLayout.PTR, MCDRLayout.PTR, MCDRLayout.PTR, MCDRLayout.I64, MCDRLayout.I64))
-        MH_destroyterrainbatch = skip("mcdr_dx12DestroyTerrainBatch", fdv(MCDRLayout.PTR))
-        MH_vanillabegin = skip("mcdr_dx12VanillaBeginFrame", fd(MCDRLayout.I32, MCDRLayout.PTR, MCDRLayout.PTR))
-        MH_vanillaworld = skip("mcdr_dx12VanillaWorldReady", fd(MCDRLayout.I32, MCDRLayout.PTR, MCDRLayout.PTR))
-        MH_vanillagui = skip("mcdr_dx12VanillaGuiReady", fd(MCDRLayout.I32, MCDRLayout.PTR, MCDRLayout.PTR))
-        MH_vanillapublish = skip("mcdr_dx12VanillaPublishPreparedFrame", fd(MCDRLayout.I32, MCDRLayout.PTR, MCDRLayout.PTR))
-        MH_vanillaevaluate = skip("mcdr_dx12VanillaEvaluateReconstruction", fd(MCDRLayout.I32, MCDRLayout.PTR, MCDRLayout.PTR))
-        MH_vanillaworldoutput = skip("mcdr_dx12VanillaPrepareWorldOutput", fd(MCDRLayout.I32, MCDRLayout.PTR, MCDRLayout.PTR))
-        MH_beginIndependentDisplay = skip("mcdr_dx12BeginIndependentDisplayFrame", fd(MCDRLayout.I32, MCDRLayout.PTR))
-        MH_begindisplay = skip("mcdr_dx12BeginDisplayFrame", fd(MCDRLayout.I32, MCDRLayout.PTR))
-        MH_settledisplay = skip("mcdr_dx12SettleDisplayFrameV1", fd(
-            MCDRLayout.I32, MCDRLayout.PTR, MCDRLayout.I64, MCDRLayout.PTR))
-        MH_abortdisplay = skip("mcdr_dx12AbortDisplayFrame", fd(MCDRLayout.I32, MCDRLayout.PTR))
-        MH_preparedisplay = skip("mcdr_dx12PrepareDisplayFrame", fd(MCDRLayout.I32, MCDRLayout.PTR, MCDRLayout.PTR))
-        MH_submitdisplay = skip("mcdr_dx12SubmitDisplayFrame", fd(MCDRLayout.I32, MCDRLayout.PTR, MCDRLayout.PTR))
-        MH_prewarmdisplay = skip("mcdr_dx12PrewarmDisplayFrame", fd(MCDRLayout.I32,
-            MCDRLayout.PTR, MCDRLayout.I64))
-        MH_vanillareset = skip("mcdr_dx12VanillaResetFrame", fd(MCDRLayout.I32, MCDRLayout.PTR))
-        MH_vanillabegindeclared = skip("mcdr_dx12VanillaBeginDeclaredPass", fd(MCDRLayout.I32,
-            MCDRLayout.PTR, MCDRLayout.I32, MCDRLayout.PTR, MCDRLayout.I32, MCDRLayout.I32, MCDRLayout.PTR))
-        MH_vanillafinishdeclared = skip("mcdr_dx12VanillaFinishDeclaredPass", fd(MCDRLayout.I32,
-            MCDRLayout.PTR, MCDRLayout.PTR))
-        MH_vanillabeginraster = skip("mcdr_dx12VanillaBeginRasterPass", fd(MCDRLayout.I32,
-            MCDRLayout.PTR, MCDRLayout.PTR))
-        MH_invalidatereconstructioninputs = skip("mcdr_dx12InvalidateReconstructionInputs", fd(MCDRLayout.I32, MCDRLayout.PTR))
-        MH_prewarmframeprep = skip("mcdr_dx12PrewarmFrameprep", fd(MCDRLayout.I32,
-            MCDRLayout.PTR, MCDRLayout.I64, MCDRLayout.I32))
-        MH_prepareframeprograms = skip("mcdr_dx12PrepareFramePrograms", fd(MCDRLayout.I32,
-            MCDRLayout.PTR, MCDRLayout.I64, MCDRLayout.I32, MCDRLayout.PTR))
-        MH_commitframeprograms = skip("mcdr_dx12CommitFramePrograms", fd(MCDRLayout.I32,
-            MCDRLayout.PTR, MCDRLayout.PTR))
-        MH_abortframeprograms = skip("mcdr_dx12AbortFramePrograms", fdv(MCDRLayout.PTR))
-        MH_producereactivemask = skip("mcdr_dx12ProduceReactiveMask", fd(MCDRLayout.I32,
-            MCDRLayout.PTR, MCDRLayout.PTR, MCDRLayout.PTR, MCDRLayout.PTR,
-            MCDRLayout.I32, MCDRLayout.I32, MCDRLayout.I64, MCDRLayout.I64, MCDRLayout.I64, MCDRLayout.I64))
-        MH_produceprovidermasks = skip("mcdr_dx12ProduceProviderMasks", fd(MCDRLayout.I32,
-            MCDRLayout.PTR, MCDRLayout.PTR, MCDRLayout.PTR, MCDRLayout.PTR, MCDRLayout.PTR,
-            MCDRLayout.I32, MCDRLayout.I32, MCDRLayout.I32,
-            MCDRLayout.I64, MCDRLayout.I64, MCDRLayout.I64, MCDRLayout.I64))
-        MH_produceprovidermasksv2 = skip("mcdr_dx12ProduceProviderMasksV2", fd(MCDRLayout.I32,
-            MCDRLayout.PTR, MCDRLayout.PTR))
-        MH_producevrs = skip("mcdr_dx12ProduceVrs", fd(MCDRLayout.I32,
-            MCDRLayout.PTR, MCDRLayout.PTR, MCDRLayout.PTR, MCDRLayout.PTR, MCDRLayout.PTR,
-            MCDRLayout.I32, MCDRLayout.I32, MCDRLayout.I32, MCDRLayout.I32, MCDRLayout.I32,
-            MCDRLayout.I32, MCDRLayout.I64, MCDRLayout.I64, MCDRLayout.I64, MCDRLayout.I64,
-            MCDRLayout.PTR, MCDRLayout.PTR, MCDRLayout.PTR))
-        MH_produceexposure = skip("mcdr_dx12ProduceExposure", fd(MCDRLayout.I32,
-            MCDRLayout.PTR, MCDRLayout.PTR, MCDRLayout.PTR,
-            MCDRLayout.I32, MCDRLayout.I32, MCDRLayout.I32, MCDRLayout.F32))
-        MH_resetframeprep = skip("mcdr_dx12ResetFrameprep", fdv(MCDRLayout.PTR))
-        MH_createworkgraph = skip("mcdr_dx12CreateWorkGraph", fd(MCDRLayout.PTR,
-            MCDRLayout.I32, MCDRLayout.PTR, MCDRLayout.I32, MCDRLayout.PTR, MCDRLayout.PTR,
-            MCDRLayout.I32, MCDRLayout.PTR, MCDRLayout.I32, MCDRLayout.I64))
-        MH_destroyworkgraph = skip("mcdr_dx12DestroyWorkGraph", fdv(MCDRLayout.PTR))
-        MH_dispatchworkgraph = skip("mcdr_dx12DispatchWorkGraph", fd(MCDRLayout.I32,
-            MCDRLayout.PTR, MCDRLayout.PTR, MCDRLayout.PTR, MCDRLayout.I32, MCDRLayout.I32,
-            MCDRLayout.PTR, MCDRLayout.PTR, MCDRLayout.PTR, MCDRLayout.I32))
-        MH_creategraphicspipeline = skip("mcdr_dx12CreateGraphicsPipeline", fd(MCDRLayout.PTR, MCDRLayout.PTR))
-        MH_creategraphicsconstants = skip("mcdr_dx12CreateGraphicsPipelineWithConstants", fd(MCDRLayout.PTR, MCDRLayout.PTR, MCDRLayout.I32))
-        MH_meshrootsigconstants = skip("mcdr_dx12CreateMeshRootSignatureWithConstants", fd(MCDRLayout.I64, MCDRLayout.PTR, MCDRLayout.I32, MCDRLayout.I32, MCDRLayout.I32))
-        MH_pushgraphicsconstants = skip("mcdr_dx12PushGraphicsConstants", fd(MCDRLayout.I32, MCDRLayout.PTR, MCDRLayout.PTR, MCDRLayout.I32))
-        MH_ensuregraphicsstate = skip("mcdr_dx12EnsureGraphicsState", fd(MCDRLayout.I32, MCDRLayout.PTR))
-        MH_createmeshconstants = skip("mcdr_dx12CreateMeshPipelineWithConstants", fd(MCDRLayout.PTR, MCDRLayout.PTR, MCDRLayout.I32))
-        MH_createmeshrootconstants = skip("mcdr_dx12CreateMeshPipelineWithRootConstants", fd(MCDRLayout.PTR, MCDRLayout.PTR, MCDRLayout.I64, MCDRLayout.I32))
-        MH_destroypipeline = skip("mcdr_dx12DestroyPipeline", fdv(MCDRLayout.PTR))
-        MH_compileshaderdxc = skip("mcdr_dx12CompileShaderDxc", fd(
-            MCDRLayout.I32,
-            MCDRLayout.PTR,
-            MCDRLayout.I32,
-            MCDRLayout.PTR,
-            MCDRLayout.PTR,
-            MCDRLayout.PTR,
-            MCDRLayout.I32
-        ))
-        MH_createmeshpipeline = skip("mcdr_dx12CreateMeshPipeline", fd(MCDRLayout.PTR, MCDRLayout.PTR))
-        MH_createmeshpipelineroot = skip("mcdr_dx12CreateMeshPipelineWithRootSignature",
-            fd(MCDRLayout.PTR, MCDRLayout.PTR, MCDRLayout.I64))
-        MH_meshrootsig = skip("mcdr_dx12CreateMeshRootSignature",
-            fd(MCDRLayout.I64, MCDRLayout.PTR, MCDRLayout.I32, MCDRLayout.I32))
-        MH_meshrootsigrelease = skip("mcdr_dx12ReleaseRootSignature", fdv(MCDRLayout.I64))
-        MH_dispatchmesh = skip("mcdr_dx12DispatchMesh", fd(
-            MCDRLayout.I32,
-            MCDRLayout.PTR,
-            MCDRLayout.I32,
-            MCDRLayout.I32,
-            MCDRLayout.I32
-        ))
-        MH_meshdrawmeshlets = skip("mcdr_dx12MeshDrawMeshlets", fd(
-            MCDRLayout.I32,
-            MCDRLayout.PTR,
-            MCDRLayout.PTR,
-            MCDRLayout.I64,
-            MCDRLayout.PTR,
-            MCDRLayout.I64,
-            MCDRLayout.I64,
-            MCDRLayout.PTR,
-            MCDRLayout.I64,
-            MCDRLayout.I64,
-            MCDRLayout.PTR,
-            MCDRLayout.I64,
-            MCDRLayout.I32
-        ))
-        MH_createcomputepipeline = skip("mcdr_dx12CreateComputePipeline", fd(MCDRLayout.PTR, MCDRLayout.PTR, MCDRLayout.I32))
-        MH_dispatchcompute = skip("mcdr_dx12DispatchCompute", fd(
-            MCDRLayout.I32,
-            MCDRLayout.PTR,
-            MCDRLayout.PTR,
-            MCDRLayout.PTR,
-            MCDRLayout.PTR,
-            MCDRLayout.I32,
-            MCDRLayout.I32,
-            MCDRLayout.I32,
-            MCDRLayout.I32
-        ))
-        MH_createcomputepipelineshadingrate = skip("mcdr_dx12CreateComputePipelineShadingRate",
-            fd(MCDRLayout.PTR, MCDRLayout.PTR, MCDRLayout.I32))
-        MH_createshadingrateimage = skip("mcdr_dx12CreateShadingRateImage",
-            fd(MCDRLayout.PTR, MCDRLayout.I32, MCDRLayout.I32))
-        MH_dispatchcomputeshadingrate = skip("mcdr_dx12DispatchComputeShadingRate", fd(
-            MCDRLayout.I32,
-            MCDRLayout.PTR, MCDRLayout.PTR, MCDRLayout.PTR, MCDRLayout.PTR, MCDRLayout.PTR,
-            MCDRLayout.PTR, MCDRLayout.PTR,
-            MCDRLayout.I32, MCDRLayout.I32, MCDRLayout.I32, MCDRLayout.I32
-        ))
-        MH_setshadingrateimage = skip("mcdr_dx12SetShadingRateImage",
-            fd(MCDRLayout.I32, MCDRLayout.PTR, MCDRLayout.PTR))
-        MH_createtexture3 = skip("mcdr_dx12CreateComputePipelineTexture3",
-            fd(MCDRLayout.PTR, MCDRLayout.PTR, MCDRLayout.I32))
-        MH_dispatchtexture3 = skip("mcdr_dx12DispatchComputeTexture3", fd(
-            MCDRLayout.I32,
-            MCDRLayout.PTR, MCDRLayout.PTR, MCDRLayout.PTR, MCDRLayout.PTR, MCDRLayout.PTR,
-            MCDRLayout.PTR, MCDRLayout.PTR,
-            MCDRLayout.I32, MCDRLayout.I32, MCDRLayout.I32, MCDRLayout.I32
-        ))
-        MH_createsurface = skip("mcdr_dx12CreateSurface", fd(MCDRLayout.PTR, MCDRLayout.I64))
-        MH_surfacepresentmodes = skip("mcdr_dx12SurfacePresentModes", fd(MCDRLayout.I32, MCDRLayout.PTR, MCDRLayout.I32))
-        MH_setexclusivefullscreen = skip("mcdr_dx12SetExclusiveFullscreen", fd(
-            MCDRLayout.I32,
-            MCDRLayout.PTR,
-            MCDRLayout.I32
-        ))
-        MH_configuresurface = skip("mcdr_dx12ConfigureSurface", fd(
-            MCDRLayout.I32,
-            MCDRLayout.PTR,
-            MCDRLayout.I32,
-            MCDRLayout.I32,
-            MCDRLayout.I32
-        ))
-        MH_acquiresurface = skip("mcdr_dx12AcquireSurface", fd(MCDRLayout.I32, MCDRLayout.PTR))
-        MH_blitsurface = skip("mcdr_dx12BlitSurface", fdv(MCDRLayout.PTR, MCDRLayout.PTR, MCDRLayout.PTR))
-        MH_presentsurface = skip("mcdr_dx12PresentSurface", fdv(MCDRLayout.PTR))
-        MH_getbackbufferhandle = skip("mcdr_dx12GetBackBufferHandle", fd(MCDRLayout.I64, MCDRLayout.PTR))
-        MH_issurfacesuboptimal = skip("mcdr_dx12IsSurfaceSuboptimal", fd(MCDRLayout.I32, MCDRLayout.PTR))
-        MH_readbacktexturepixels = skip("mcdr_dx12ReadbackTexturePixels", fd(
-            MCDRLayout.I32,
-            MCDRLayout.PTR,
-            MCDRLayout.PTR
-        ))
-        MH_readbacktexturepixelsin = skipOptional("mcdr_dx12ReadbackTexturePixelsIn", fd(
-            MCDRLayout.I32,
-            MCDRLayout.PTR,
-            MCDRLayout.I32,
-            MCDRLayout.PTR
-        ))
-        MH_dlssoutputstate = skipOptional("mcdr_dx12DlssOutputState", fd(MCDRLayout.I32))
-        MH_destroysurface = skip("mcdr_dx12DestroySurfaceChecked", fd(MCDRLayout.I32, MCDRLayout.PTR))
-        MH_setpipeline = skip("mcdr_dx12SetPipeline", fd(MCDRLayout.I32, MCDRLayout.PTR, MCDRLayout.PTR, MCDRLayout.I32))
-        MH_setrastermotiontarget = skip("mcdr_dx12SetRasterMotionTarget", fd(MCDRLayout.I32,
-            MCDRLayout.PTR, MCDRLayout.PTR, MCDRLayout.PTR, MCDRLayout.PTR))
-        MH_setscissor = skip("mcdr_dx12SetScissor", fd(
-            MCDRLayout.I32,
-            MCDRLayout.PTR,
-            MCDRLayout.I32,
-            MCDRLayout.I32,
-            MCDRLayout.I32,
-            MCDRLayout.I32
-        ))
-        MH_setviewport = skip("mcdr_dx12SetViewport", fd(
-            MCDRLayout.I32,
-            MCDRLayout.PTR,
-            MCDRLayout.I32,
-            MCDRLayout.I32,
-            MCDRLayout.I32,
-            MCDRLayout.I32
-        ))
-        MH_clearstenciltexture = skip("mcdr_dx12ClearStencilTexture", fd(
-            MCDRLayout.I32,
-            MCDRLayout.PTR,
-            MCDRLayout.PTR,
-            MCDRLayout.I32
-        ))
-        MH_setvertexbufferrangev1 = skip("mcdr_dx12SetVertexBufferRangeV1", fd(
-            MCDRLayout.I32,
-            MCDRLayout.PTR,
-            MCDRLayout.I32,
-            MCDRLayout.PTR,
-            MCDRLayout.I64,
-            MCDRLayout.I64,
-            MCDRLayout.I32
-        ))
-        MH_setindexbuffer = skip("mcdr_dx12SetIndexBuffer", fd(
-            MCDRLayout.I32,
-            MCDRLayout.PTR,
-            MCDRLayout.PTR,
-            MCDRLayout.I32
-        ))
-        MH_pushdescriptors = skip("mcdr_dx12PushDescriptors", fd(
-            MCDRLayout.I32,
-            MCDRLayout.PTR,
-            MCDRLayout.PTR,
-            MCDRLayout.I32
-        ))
-        MH_drawindexed = skip("mcdr_dx12DrawIndexed", fd(
-            MCDRLayout.I32,
-            MCDRLayout.PTR,
-            MCDRLayout.I32,
-            MCDRLayout.I32,
-            MCDRLayout.I32,
-            MCDRLayout.I32,
-            MCDRLayout.I32
-        ))
-        MH_draw = skip("mcdr_dx12Draw", fd(
-            MCDRLayout.I32,
-            MCDRLayout.PTR,
-            MCDRLayout.I32,
-            MCDRLayout.I32,
-            MCDRLayout.I32,
-            MCDRLayout.I32
-        ))
-        MH_drawindexedindirect = skip("mcdr_dx12DrawIndexedIndirect", fd(
-            MCDRLayout.I32,
-            MCDRLayout.PTR,
-            MCDRLayout.PTR,
-            MCDRLayout.I64,
-            MCDRLayout.I32
-        ))
-        MH_drawindirect = skip("mcdr_dx12DrawIndirect", fd(
-            MCDRLayout.I32,
-            MCDRLayout.PTR,
-            MCDRLayout.PTR,
-            MCDRLayout.I64,
-            MCDRLayout.I32
-        ))
-    }
+
+
+
+
     private fun bindFenceStub() {
         try {
-            STUB_TARGET = MethodHandles.lookup().findStatic(MCDR_ABI::class.java, "onFenceComplete",
+            val target = MethodHandles.lookup().findStatic(MCDR_ABI::class.java, "onFenceComplete",
                 MethodType.methodType(Void.TYPE, Long::class.javaPrimitiveType, Long::class.javaPrimitiveType, Int::class.javaPrimitiveType))
+            FENCE_STUB = LINKER.upcallStub(target, fdv(MCDRLayout.I64, MCDRLayout.I64, MCDRLayout.I32), ARENA)
         } catch (e: ReflectiveOperationException) {
             throw IllegalStateException("cannot resolve the fence upcall target", e)
         }
-        FENCE_STUB = LINKER.upcallStub(STUB_TARGET!!, fdv(MCDRLayout.I64, MCDRLayout.I64, MCDRLayout.I32), ARENA)
     }
     /** Binds the native fence manager and its completion callback. */
-    private fun bindAsync() {
-        MH_asyncfencecreate = skip("mcdr_dx12AsyncFenceCreate", fd(MCDRLayout.PTR))
-        MH_asyncfencedestroy = skip("mcdr_dx12AsyncFenceDestroy", fdv(MCDRLayout.PTR))
-        MH_asyncfencesignal = skip("mcdr_dx12AsyncFenceSignal", fd(MCDRLayout.I32, MCDRLayout.PTR, MCDRLayout.I64))
-        MH_asyncfencewait = skip("mcdr_dx12AsyncFenceWait", fd(
-            MCDRLayout.I32,
-            MCDRLayout.PTR,
-            MCDRLayout.I64,
-            MCDRLayout.I64
-        ))
-        MH_asyncfenceiscomplete = skip("mcdr_dx12AsyncFenceIsComplete", fd(MCDRLayout.I32, MCDRLayout.PTR, MCDRLayout.I64))
-        MH_asyncfenceregistercallback = skip("mcdr_dx12AsyncFenceRegisterCallback", fd(
-            MCDRLayout.I32,
-            MCDRLayout.PTR,
-            MCDRLayout.I64,
-            MCDRLayout.PTR,
-            MCDRLayout.I64,
-            MCDRLayout.I64
-        ))
-    }
+
 }
 

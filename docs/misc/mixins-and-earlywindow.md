@@ -21,7 +21,7 @@ mixin 处理的是接口拿到**之前**、以及接口给不了的东西：
 - 静态上下文里没人递给你的对象（`GameRenderer#preloadUiShader` 里的 `ResourceManager`）。
 - 私有类型（`ShaderManager$PendingResults` 是私有 record，写不进方法描述符，只能包它的构造）。
 
-生产 mixin 分布在 `src/main/java/io/github/dxegp/mixin/` 和 `src/main/kotlin/io/github/dxegp/mixin/`，实际注册清单以 `src/main/resources/dxr_mc.mixins.json` 为准。选项加载与保存由 Kotlin `options/OptionsRenderOptionsMixin.kt` 统一接线。
+生产 mixin 以 `src/main/kotlin/io/github/dxegp/mixin/` 为主，实际注册清单见 `src/main/resources/dxr_mc.mixins.json`。图形后端枚举初始化和两个静态 invoker 接口保留在 `src/main/java/io/github/dxegp/mixin/options/`，原因见 §3.7。
 
 ### 1.2 判据：什么必须留在 mixin
 
@@ -120,19 +120,17 @@ file="META-INF/accesstransformer.cfg"
 | Mixin | 目标（类#方法） | 注入点 | 目的 |
 | --- | --- | --- | --- |
 | `render\FrontendGpuDeviceCompilePipelineMixin` | `FrontendGpuDevice#compilePipeline(RenderPipeline,ShaderSource,Executor)` | `@Inject` HEAD | 把 `ShaderSource` 与管线登记进 `D3D12PipelineBridge`：26.3 的 `CreateInfo` 只有 SPIR-V 与状态，后端还要 GLSL 源、shaderDefines 与 mesh 变体判据 |
-| `render\ShaderManagerRequiredFailureMixin` | `ShaderManager#apply(GpuDevice,PendingResults)` | `@WrapOperation` at `@At("NEW") target=java/lang/RuntimeException` | message 以 `Failed to load required shader programs` 开头时打 ERROR 并 `Minecraft#delayCrash`，把静默黑屏升级成崩溃 |
-| `render\GameRendererPreloadUiShaderMixin` | `GameRenderer#preloadUiShader`（static） | `@Inject` HEAD | 捕获那一刻的 `ResourceManager` 交给 `D3D12FallbackShaderSource`，供缺失管线回退 |
+| `backend\ShaderManagerRequiredFailureMixin` | `ShaderManager#apply(GpuDevice,PendingResults)` | `@WrapOperation` at `@At("NEW") target=java/lang/RuntimeException` | 必需管线加载失败时记录 ERROR。已有管线缓存时保留缓存，首次加载失败时调用 `Minecraft#delayCrash` |
+| `backend\GameRendererPreloadUiShaderMixin` | `GameRenderer#preloadUiShader`（static） | `@Inject` HEAD、`@WrapOperation`（INVOKE `RenderSystem#setFallbackPipelineCache`） | 保存启动用的 `ResourceManager`，预热 D3D12 的 UI 管线 |
 
-两个坑写在代码注释里，改动前必读：26.3 的 `preloadUiShader` 是静态方法，**注入处理器也必须是 `static`**，
-否则 APPLY 阶段直接 fatal；`ShaderManager$PendingResults` 是私有 record，签名里写不出这个参数类型，
-所以 `ShaderManagerRequiredFailureMixin` 只能包 `NEW`，不能包整个 `apply`。
+`preloadUiShader` 的处理器在 Kotlin companion 中用 `@JvmStatic` 生成静态入口。`ShaderManager$PendingResults` 是私有 record，必需管线失败的处理器通过包装异常构造取得错误消息。
 
 ### 3.4 渲染目标尺寸（3）
 
 | Mixin | 目标（类#方法） | 注入点 | 目的 |
 | --- | --- | --- | --- |
 | `render\MainTargetRenderScaleMixin` | `MainTarget#allocateColorAttachment` / `#allocateDepthAttachment` | `@WrapOperation`（INVOKE `GpuDevice#createTexture`） | 主目标附件按渲染比例分配，但不动 `RenderTarget.width/height` 的逻辑尺寸 |
-| `render\RenderTargetCreateBuffersScaleMixin` | `RenderTarget#createBuffers` | 同一 INVOKE，`@WrapOperation` | 覆盖窗口 resize 路径；只对 `(Object) this instanceof MainTarget` 生效 |
+| `resolution\RenderTargetCreateBuffersScaleMixin` | `RenderTarget#createBuffers` | 同一 INVOKE，`@WrapOperation` | 窗口 resize 时只缩放 `MainTarget` 的附件 |
 | `render\LevelRendererWorldTargetsScaleMixin` | `LevelRenderer#render` | `@ModifyExpressionValue`（FIELD `RenderTarget.width` / `.height`，remap=false）×2 | 世界层辅助目标改用 `worldLayerSize`，与主目标附件同尺寸 |
 
 这三条合起来是一件事：**只有颜色/深度附件的真实分配按比例缩，`RenderTarget` 对外报告的逻辑尺寸一直是窗口尺寸。**
@@ -174,7 +172,7 @@ file="META-INF/accesstransformer.cfg"
 | --- | --- | --- | --- |
 | `options\PreferredGraphicsApiMixin` | `PreferredGraphicsApi`（`<clinit>` / `values` / `getBackendsToTry`） | `@Inject` TAIL + `@ModifyReturnValue` ×2 | 往原版枚举里追加 `D3D12` 常量、把 `CODEC` 重建为 `StringRepresentable.fromEnum(values)`、让后端尝试列表只含我们的条目 |
 | `options\PreferredGraphicsApiAccessor` | `PreferredGraphicsApi#<init>` | `@Invoker("<init>")`，方法体抛 `AssertionError` | 造枚举常量；AT 救不了枚举构造器，只能这样 |
-| `options\OptionsMixin` | `Options#<init>` | `@ModifyArg`（`OptionInstance` 七参构造 index=1） | 给图形后端选项换 tooltip |
+| `options\OptionsMixin` | `Options#lambda$new$8(PreferredGraphicsApi)` | `@WrapOperation`（INVOKE `CommonComponents#joinLines`） | 沿用原版提示和重启提示，仅在 D3D12 项追加说明 |
 | `options\OptionsRenderOptionsMixin.kt` | `Options#load` / `#save`；`#isRestartRequiredToApplyVideoSettings` | `@WrapOperation` 收集原版读取的 `dxrMc` 行；`@Inject` TAIL ×2；`@Inject` RETURN cancellable | 单个 Kotlin mixin：loadSavedSettings 一次加载 AA 和其余渲染选项；save 读取各业务的可保存配置；HDR 待重启时返回 true |
 | `options\OptionsGraphicsPresetMixin` | `Options#applyGraphicsPreset` | `@Inject` INVOKE `GraphicsPreset#apply` shift=AFTER | 画质预设联动抗锯齿（fast=off、fancy=SMAA、fabulous=TAA、custom 不动） |
 | `options\OptionsScreenVideoMixin` | `OptionsScreen#openScreenButton` | `@Inject` HEAD, cancellable | 标题等于 `VIDEO` 且 HDR 可用时，换成自绘的视频设置界面 |
@@ -182,10 +180,8 @@ file="META-INF/accesstransformer.cfg"
 | `options\OptionInstanceAccessor` | `OptionInstance#tooltip` | `@Accessor` | 读回 tooltip（26.3 的 `caption` / `toString` 已 public，只有 tooltip 还是私有） |
 | `options\TooltipAccessor` | `Tooltip#message` | `@Accessor` | 拿未换行的原始文本，换行由自己 `Font.split` |
 
-几条设计约束藏在注释里：
-
-- `@ModifyArg` 包装 `TooltipSupplier` 时必须用**原始类型**：泛型 lambda 会对非图形选项也 emit `checkcast`，
-  一次 ClassCastException 就够让游戏起不来。
+- `PreferredGraphicsApiMixin` 的静态处理器在枚举类初始化期间运行。原版初始化 `CODEC` 时就调用 `values()`，这时 Kotlin companion 字段还为空，因此用 Java 静态处理器。
+- `PreferredGraphicsApiAccessor` 和 `VideoSettingsScreenOptionsAccessor` 提供 Java 静态 invoker 给 Kotlin 调用。`@JvmStatic` companion 的 Kotlin 调用会落到 companion 实例方法，绕过 Mixin 改写的静态入口。
 - `getBackendsToTry` 必须返回**单条目** `new GpuBackend[]{ new D3D12Backend() }`：返回多条目会让
   `BackendCreationException` 被吞掉、静默回退 OpenGL；失败改由 `D3D12Fatal` 重置 `preferredGraphicsBackend` 并崩溃。
 - OptionsRenderOptionsMixin 在 loadSavedSettings 内一次加载 AA、比例、VRS、DLSS、Reflex、HDR、FG、SR，全部读入后再归一化 requested 并初始化 persistent；AA 没有独立 mixin。保存 AA/比例/DLSS/SR/FG 时统一读取 settingsToSave，临时 resize applied 不覆盖磁盘偏好，详见 [渲染配置](../rendering/render-configuration.md)。

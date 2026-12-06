@@ -17,7 +17,7 @@ internal enum class FfmEmptyAllocation {
  * non-null address, so that choice is explicit at the call site. The byte count is checked before allocation; no
  * caller may silently truncate a variable-size target.
  */
-internal inline fun Arena.allocateFfmArray(
+internal fun Arena.allocateFfmArray(
     count: Int,
     element: MemoryLayout,
     emptyPolicy: FfmEmptyAllocation = FfmEmptyAllocation.NULL,
@@ -30,13 +30,13 @@ internal inline fun Arena.allocateFfmArray(
     return allocate(bytes.coerceAtLeast(1L), element.byteAlignment())
 }
 
-internal inline fun Arena.allocateBytes(data: ByteArray): MemorySegment {
+internal fun Arena.allocateBytes(data: ByteArray): MemorySegment {
     val segment = allocate(data.size.toLong().coerceAtLeast(1L), ValueLayout.JAVA_BYTE.byteAlignment())
     MemorySegment.copy(data, 0, segment, ValueLayout.JAVA_BYTE, 0, data.size)
     return segment
 }
 
-internal inline fun Arena.allocateInts(data: IntArray): MemorySegment {
+internal fun Arena.allocateInts(data: IntArray): MemorySegment {
     val segment = allocateFfmArray(data.size, ValueLayout.JAVA_INT)
     if (data.isNotEmpty()) MemorySegment.copy(data, 0, segment, ValueLayout.JAVA_INT, 0, data.size)
     return segment

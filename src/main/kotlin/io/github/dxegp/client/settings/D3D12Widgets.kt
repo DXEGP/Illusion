@@ -289,7 +289,7 @@ class D3D12OptionWidget<T : Any>(
 
     @Suppress("CAST_NEVER_SUCCEEDS")
     fun tooltipText(): Component? {
-        val supplier = (option as OptionInstanceAccessor).`dxr_mc$tooltipSupplier`() ?: return null
+        val supplier = (option as OptionInstanceAccessor).`dxr_mc$tooltipSupplier`()
         val tooltip = supplier.apply(displayValue()) ?: return null
         return (tooltip as TooltipAccessor).`dxr_mc$message`()
     }

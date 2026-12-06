@@ -65,11 +65,4 @@ internal object D3D12CompactTerrainVertex {
         return (((quantized + bias) and 32767) or ((bias ushr 31) shl 15)).toShort()
     }
 
-    fun shaderInput(name: String): String = when (name) {
-        "Position" -> "compactPosition(address)"
-        "Color" -> "meshReadUNorm8(address + 8u, 4u)"
-        "UV0" -> "compactUV(address)"
-        "UV2" -> "int2(meshReadUInt8(address + 16u, 2u).xy) - 8"
-        else -> throw IllegalArgumentException("Compact terrain has no source for $name")
-    }
 }

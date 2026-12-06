@@ -7,7 +7,7 @@ import java.util.concurrent.atomic.AtomicLong
 import java.nio.ByteBuffer
 
 class D3D12SectionGeometry(renderedLayers: Map<ChunkSectionLayer, MeshData>, meshQuads: Int = D3D12Settings.meshQuads,
-    layerSources: Map<ChunkSectionLayer, D3D12TerrainLayerSources>? = null) {
+    layerSources: Map<ChunkSectionLayer, D3D12TerrainLayerSources>? = null, internal val sectionNode: Long? = null) {
     class LayerUpload(
         val generation: Long,
         val layer: String,

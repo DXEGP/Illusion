@@ -14,6 +14,7 @@ import io.github.dxegp.d3d12.resource.D3D12GpuBuffer
 import io.github.dxegp.d3d12.resource.D3D12TransientMemory
 import io.github.dxegp.d3d12.shader.D3D12CompiledShader
 import io.github.dxegp.d3d12.shader.NagaVertexAdapter
+import io.github.dxegp.d3d12.shader.D3D12ShaderSourceFiles
 import java.nio.ByteOrder
 
 object D3D12TerrainWorkGraph {
@@ -33,6 +34,8 @@ object D3D12TerrainWorkGraph {
             private set
         var meshletCapacities = IntArray(0)
             private set
+        var outputs = LongArray(0)
+            private set
 
         fun ensure(count: Int, pages: Int): BindingScratch {
             if (handles.size < count) {
@@ -43,6 +46,7 @@ object D3D12TerrainWorkGraph {
             if (sectionCounts.size < pages) {
                 sectionCounts = IntArray(pages)
                 meshletCapacities = IntArray(pages)
+                outputs = LongArray(pages)
             }
             return this
         }
@@ -66,14 +70,11 @@ object D3D12TerrainWorkGraph {
             pipeline.colorTargetStates.any { it?.blendFunction()?.isPresent == true })
     }
 
-    internal class Prepared(private var batch: Long, private val vertexBytes: Long,
+    internal class Prepared(private var batch: Long, val quadsPerMeshlet: Int,
+        private val vertex: D3D12GpuBuffer? = null, private val vertexBytes: Long = 0L,
     ) : D3D12PreparedRasterDispatch {
-        override fun draw(context: Long, vertexBuffer: D3D12GpuBuffer, vertexOffset: Long): Boolean {
-            check(MCDR_ABI.D3D12DrawTerrainWorkGraphV2(context, batch, vertexBuffer.handle(), vertexOffset, vertexBytes)) {
-                "Terrain Work Graph draw failed: ${MCDR_ABI.D3D12LastError()}"
-            }
-            return true
-        }
+        override fun draw(context: Long): Boolean = if (vertex == null) MCDR_ABI.D3D12DrawTerrainLayer(context, batch)
+            else MCDR_ABI.D3D12DrawTerrainWorkGraphV2(context, batch, vertex.handle(), 0L, vertexBytes)
 
         override fun close() {
             if (batch != 0L) MCDR_ABI.D3D12DestroyTerrainBatch(batch)
@@ -84,15 +85,15 @@ object D3D12TerrainWorkGraph {
     internal fun source(shader: D3D12CompiledShader, backfaceCull: Boolean): Source? {
         (val source, val uniforms1 = uniforms) = NagaVertexAdapter.adapt(shader) ?: return null
         val uniforms = cameraMembers.map { uniforms1[it] ?: return null }
-        val hlsl = buildString {
-            appendLine(source)
-            for ([index, macro] in listOf("TERRAIN_CAMERA_BLOCK", "TERRAIN_CAMERA_OFFSET",
-                "TERRAIN_MODEL_VIEW", "TERRAIN_PROJECTION").withIndex()) {
-                appendLine("#define $macro ${uniforms[index]}")
-            }
-            appendLine("#define TERRAIN_BACKFACE_CULL ${if (backfaceCull) 1 else 0}")
-            append(resource("terrain_workgraph.hlsl"))
-        }
+        val camera = D3D12ShaderSourceFiles.template(
+            "terrain/terrain_graph_camera.hlsli",
+            "CAMERA_BLOCK" to uniforms[0],
+            "CAMERA_OFFSET" to uniforms[1],
+            "MODEL_VIEW" to uniforms[2],
+            "PROJECTION" to uniforms[3],
+            "BACKFACE_CULL" to if (backfaceCull) 1 else 0,
+        )
+        val hlsl = "$source\n$camera\n${resource("terrain_workgraph.hlsl")}"
         val buffers = cbuffer.findAll(shader.vertexHlsl).associateBy { it.groupValues[3] }
         val visibility = ArrayList<D3D12TerrainVisibilityUniform>(uniforms.size)
         for (uniform in uniforms) {
@@ -107,17 +108,16 @@ object D3D12TerrainWorkGraph {
         return Source(hlsl, visibility)
     }
 
-    fun resource(name: String): String = checkNotNull(javaClass.getResourceAsStream(
-        "/assets/illusion/shaders/terrain/$name")) { "Missing terrain shader $name" }
-        .bufferedReader().use { it.readText() }
+    fun resource(name: String): String = D3D12ShaderSourceFiles.read("terrain/$name")
 
     internal fun prepareBatches(layer: D3D12TerrainLayer, batches: List<D3D12TerrainBatch>, ctx: Long,
         staging: D3D12TransientMemory, residency: D3D12MeshletResidency, vrsBand: FloatArray): List<Prepared> {
         RenderSystem.assertOnRenderThread()
+        if (batches.isEmpty()) return emptyList()
         val compiled = layer.pipeline
         val graph = checkNotNull(compiled.terrainGraph)
         check(!requiresOrderedDraw(compiled.info()))
-        check(batches.size in 1..graph.pageLimit)
+        check(batches.size <= graph.pageLimit)
         val location = compiled.info().location.toString()
         val geometryLayer = when {
             location.contains("solid_terrain") -> "SOLID"
@@ -128,14 +128,20 @@ object D3D12TerrainWorkGraph {
         val cull = D3D12Settings.meshTerrainCull
         val uniformBindings = compiled.uniformBindings
         val uniformCount = uniformBindings.size
-        val bindingCount = uniformCount + 3
-        val bindings = bindingScratch.get().ensure(batches.size * bindingCount, batches.size)
-        val vertexBytes = LongArray(batches.size)
+        val bindingCount = uniformCount + when (graph.candidateLayout) {
+            MCDR_ABI.TerrainCandidateLayout.ResidentRegions -> 4
+            else -> 3
+        }
+        val indirect = graph.bindings == MCDR_ABI.TerrainGraphBindings.IndirectLayer
+        val vertexStart = batches.size * bindingCount
+        val bindings = bindingScratch.get().ensure(vertexStart + if (indirect) batches.size else 0, batches.size)
+        var maximumQuads = 0
         for ([pageIndex, page] in batches.withIndex()) {
-            val batch = page as D3D12MeshDrawCapture.Batch
+            val batch = page as D3D12MeshDrawCapture.TerrainBatch
             val vertex = batch.vertexBuffer as D3D12GpuBuffer
             check(batch.requiredVertexBytes in 1L..vertex.size()) { "Invalid terrain vertex page range" }
-            val tables = checkNotNull(batch.prepareTables(geometryLayer, vertex, 0L, ctx, staging, residency)) {
+            val tables = checkNotNull(batch.prepareTables(geometryLayer, vertex, 0L, ctx, staging, residency,
+                graph.candidateLayout)) {
                 "Missing terrain page tables"
             }
             val globals = staging.writeIntoStagingBlock(48L, 256L) { destination ->
@@ -151,6 +157,7 @@ object D3D12TerrainWorkGraph {
                     uniformCount -> globals
                     uniformCount + 1 -> tables.sections
                     uniformCount + 2 -> tables.meshlets
+                    uniformCount + 3 -> checkNotNull(tables.membership)
                     else -> {
                         val name = uniformBindings[bindingIndex].name
                         checkNotNull(layer.uniforms[name]) { "Missing terrain uniform $name" }
@@ -163,18 +170,27 @@ object D3D12TerrainWorkGraph {
                 bindings.offsets[index] = slice.offset()
                 bindings.lengths[index] = slice.length()
             }
-            vertexBytes[pageIndex] = batch.requiredVertexBytes
+            if (indirect) {
+                bindings.handles[vertexStart + pageIndex] = vertex.handle()
+                bindings.offsets[vertexStart + pageIndex] = 0L
+                bindings.lengths[vertexStart + pageIndex] = batch.requiredVertexBytes
+                maximumQuads = maxOf(maximumQuads, batch.quadsPerMeshlet)
+            }
             bindings.sectionCounts[pageIndex] = tables.sectionCount
             bindings.meshletCapacities[pageIndex] = tables.meshletCount
         }
         val occlusionScope = if (cull && geometryLayer != "SOLID" &&
             compiled.info().depthStencilState?.depthTest() == CompareOp.GREATER_THAN_OR_EQUAL) layer.scope else 0L
-        val handles = LongArray(batches.size)
         check(MCDR_ABI.D3D12PrepareTerrainWorkGraphBatches(graph.bindings, ctx, graph.handle,
             bindings.handles, bindings.offsets, bindings.lengths, bindingCount,
-            bindings.sectionCounts, bindings.meshletCapacities, occlusionScope, handles)) {
+            bindings.sectionCounts, bindings.meshletCapacities, occlusionScope, batches.size, bindings.outputs)) {
             "Terrain Work Graph preparation failed: ${MCDR_ABI.D3D12LastError()}"
         }
-        return handles.indices.map { index -> Prepared(handles[index], vertexBytes[index]) }
+        if (indirect) return listOf(Prepared(bindings.outputs[0], maximumQuads))
+        return batches.mapIndexed { index, page ->
+            val batch = page as D3D12MeshDrawCapture.TerrainBatch
+            Prepared(bindings.outputs[index], batch.quadsPerMeshlet, batch.vertexBuffer as D3D12GpuBuffer,
+                batch.requiredVertexBytes)
+        }
     }
 }

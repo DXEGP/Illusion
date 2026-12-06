@@ -39,11 +39,11 @@
 
 普通与强制不透明的模型输出都在实际目标层登记源 quad。`modelSurface(quad)` 返回该面的声明朝向和材质，包括图集与 sprite 资源键、染色索引、发光、AO 和着色朝向覆盖。没有对应模型面的序号返回 `null`。模型出面时只登记来源和材质。模组完成追加和修改后，区块编译线程按层从最终 `MeshData` 一次编码 20 B 顶点。
 
-D3D12 后台编译的普通不透明层与裁切层把原始 28 B 顶点直接写到 4 MiB 的 CPU 可见 CUSTOM 页，只把 20 B 顶点复制到 mesh/WG 设备页。原版切片保留 `VERTEX | COPY_SRC | COPY_DST`，上传完成后可在持有 dispatcher 锁的线程同步取得。页一旦通过原版接口交给调用方，该页的几何改走 indexed，以便后续绘制读到模组写入；后台也停止向该页写入新几何。透明层、自定义索引和同步构建继续使用常规设备页。
+D3D12 后台编译的普通不透明层与裁切层把原始 28 B 顶点直接写到 CPU 可见 CUSTOM 页（常规首页 4 MiB，增长页 16 MiB，单笔超大分配按需扩容），只把 20 B 顶点复制到 mesh/WG 设备页。原版切片保留 `VERTEX | COPY_SRC | COPY_DST`，上传完成后可在持有 dispatcher 锁的线程同步取得。页一旦通过原版接口交给调用方，该页的几何改走 indexed，以便后续绘制读到模组写入；后台也停止向该 CPU 可见页写入新几何。两种 indexed 页在同一把 dispatcher 锁下按 SectionMesh 身份记录已暴露页的驻留份数；发布与退休时更新，提取时只查一次。透明层、自定义索引和同步构建继续使用常规设备页。
 
 每层每次处理上传最多从稀疏的压缩页迁移一个范围，限 1 MiB，目标取已有页中的空闲范围。复制命令持有两端的租约，先前已提取的帧保有旧范围。允许无序绘制的 mesh/WG 层在 dispatcher 的 `copyLock` 内读取当前页映射，直接按页分批。有序透明、线框及缺少压缩范围的层继续使用 indexed 绘制。
 
-相邻帧仍可见的分配沿用提取时持有的读取引用。离开可见集时释放提取引用，已提交的 GPU 命令按批次另行持有各分配，直到对应 fence 完成。
+相邻帧仍可见的分配沿用提取时持有的读取引用。分配发布后，读取方在 owner 锁内直接检查退休状态和引用数。退休后已有读者可把引用交给提交队列；引用归零后再读取会报错。离开可见集时释放提取引用，已提交的 GPU 命令按批次另行持有各分配，直到对应 fence 完成。
 
 - `SectionCompilerSourcesMixin` 在 D3D12 区块编译结束时按层生成 meshlet 和 20 B 顶点。编译结果在安装前持有这份几何，取消时随 `Results.release()` 释放。`CompiledSectionGeometryMixin` 在构造末尾接收产物并清空结果中的引用。上传重试和透明索引重排复用同一份描述符。
 - 原版只有在全部上传完成后才激活 mesh。绘制采集直接读取实际参与绘制的 mesh，见 §2.3；
@@ -205,7 +205,7 @@ MS 的顶点属性来自最终 naga manifest，由 `NagaVertexAdapter` 生成稳
   `depth(GpuFormat.D32_FLOAT.ordinal, writeDepth, depthTest)`、`topology(cull, polygonMode)`。
 
 - 每条生产地形管线缓存一个 `TerrainProgram` 和三个容量的 visible MS PSO。
-- Resource Binding Tier 3 的同一地形层通过描述符页表一次派发。较低绑定等级每组最多四页。间接绘制按页执行。
+- Resource Binding Tier 3 为地形 backing buffer 保留 SRV/UAV。prepare 同时提交所有页的顶点范围。GPU 从根 SRV `t18` 读页元数据，按非空可见列表写出命令数和间接命令。每条命令携带页索引、起始 meshlet 和 DispatchMesh 参数；一层只调用一次 ExecuteIndirect。层内混合 16、32、64 quad 的页时，按该层最大值绑定 mesh PSO。较低绑定等级每组最多四页，按页绘制。
 - OIT 的深度范围、透射率和颜色累积在可见性输入版本一致时共用同一份地形可见列表。视角、深度或区块页变化时重算。
 - 每组读取 `D3D12Settings.meshTerrainCull`，写入 b8；开关只改变工作图剔除，不重新编译或切换 AS。
 - `SectionEntry` 写出 32 B 区段记录，对可见区段派发 `MeshletRange`。后者读取静态描述符，执行 meshlet 剔除，每个有可见项的 wave 原子领取一次连续槽位，按 wave 前缀写入可见表。关闭剔除时仍生成间接参数，容量溢出时终结器将该批绘制数量清零。
@@ -226,8 +226,8 @@ MS 的顶点属性来自最终 naga manifest，由 `NagaVertexAdapter` 生成稳
 - `tryMeshletDraw` 的前置条件（任一不满足就明确抛出错误）：
   mesh 派发开关、已绑定管线、存在 mesh 变体、能按参数偏移找到捕获的 MDI 批、
   `drawCount` 一致、层名可识别、slot 0 顶点缓冲存在、顶点切片偏移已知、段表 / meshlet 表完整。
-- `prepare()` 上传每段 40 B 的候选范围与 32 B globals；可见 work 由 GPU 生成，CPU 不逐 meshlet 展开。
-  globals 起点 256 B 对齐，前 16 B 为 meshlet 数、剔除开关、实例数和保留 uint。
+- Tier 3 使用 V6。每个顶点页按 4×4×4 个 section 的空间划分 region，把 40 B 驻留 section 行与 32 B region 边界放进可跨帧读取的 GPU 表。页布局变化或 meshlet atlas 更换后才发布新表。新表优先追加到本页 upload buffer 的未写范围，起点按 256 B 对齐，提交实际表长。一个缓冲最多容纳四版，额外预留最多 512 KiB；容量用尽时换缓冲，已提交的读者持有原缓冲直到 fence 完成。每帧另传各 region 的 64 位可达掩码、fade 起始索引和被选 section 的 fade。WG 对空掩码直接返回，随后检查 region、section 和 meshlet。SOLID 使用视锥，具有有效深度的后续层还使用 Hi-Z。较低绑定层级沿用原入口。
+  globals 为 48 B，起点 256 B 对齐，前 16 B 为 meshlet 容量、剔除开关、驻留 section 行数和保留 uint。
   `D3D12MeshletResidency` 归 encoder 所有，按不可变 LayerUpload 身份缓存 DEFAULT heap 偏移。
   同一捕获批次复用去重后的几何列表；全部几何已驻留时直接返回 atlas，不创建缺失项列表或安排复制。
   首次使用才复制静态内容；跨帧与 OIT pass 复用。增长时压缩弱引用中仍存活的几何，

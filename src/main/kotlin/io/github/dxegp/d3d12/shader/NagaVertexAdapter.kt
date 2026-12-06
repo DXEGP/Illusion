@@ -21,15 +21,16 @@ object NagaVertexAdapter {
         }
         if (arguments.size != inputs.size) return null
         val renamed = source.replaceRange(entry.range, entry.value.replace(" main(", " dxrVertexMain("))
-        val wrapper = buildString {
-            appendLine("struct D3D12VertexInput {")
-            for (input in shader.vertexInputs) appendLine("    ${input.hlslType} input${input.location};")
-            appendLine("};")
-            appendLine("typedef ${entry.groupValues[1]} D3D12VertexOutput;")
-            appendLine("D3D12VertexOutput vs_main(D3D12VertexInput input) {")
-            appendLine("    return dxrVertexMain(${arguments.joinToString(", ")});")
-            appendLine("}")
-        }
+        val wrapper = D3D12ShaderSourceFiles.template(
+            "terrain/naga_vertex_adapter.hlsli",
+            "INPUT_FIELDS" to shader.vertexInputs.joinToString("\n") {
+                D3D12ShaderSourceFiles.template(
+                    "terrain/naga_vertex_input.hlsli", "TYPE" to it.hlslType, "LOCATION" to it.location,
+                )
+            },
+            "OUTPUT_TYPE" to entry.groupValues[1],
+            "ARGUMENTS" to arguments.joinToString(", "),
+        )
         val uniforms = mutableMapOf<String, String>()
         val blocks = Regex("cbuffer\\s+\\w+\\s*:[^{]+\\{([^}]+)}", RegexOption.DOT_MATCHES_ALL)
         for (block in blocks.findAll(source)) {

@@ -2,12 +2,12 @@ package io.github.dxegp.render.frame.vanilla
 
 import com.mojang.renderpearl.api.buffers.GpuBufferSlice
 import com.mojang.renderpearl.api.commands.RenderPassDescriptor
-import com.mojang.renderpearl.backend.api.RenderPassBackend
 import io.github.dxegp.d3d12.command.D3D12CommandRecording
 import io.github.dxegp.d3d12.command.D3D12CommandRecordingFactory
 import io.github.dxegp.d3d12.command.D3D12CommandScope
 import io.github.dxegp.d3d12.command.D3D12PreparedBufferUpload
 import io.github.dxegp.d3d12.command.D3D12RenderPassBackend
+import io.github.dxegp.d3d12.command.D3D12RenderPassCommands
 import io.github.dxegp.d3d12.device.D3D12Device
 import io.github.dxegp.d3d12.ffi.MCDR_ABI
 import io.github.dxegp.d3d12.resource.D3D12GpuTexture
@@ -80,13 +80,6 @@ private class VanillaCommandRecording(private val scope: D3D12CommandScope) : D3
             MCDR_ABI.D3D12VanillaBeginRasterPass(context)
         else 0L
 
-    override fun finishRasterPass(context: Long, token: Long) {
-        if (token == 0L) return
-        check(MCDR_ABI.D3D12VanillaFinishDeclaredPass(context, token)) {
-            "Raster declaration commit failed: ${MCDR_ABI.D3D12LastError()}"
-        }
-    }
-
     override fun failRasterPass(context: Long, token: Long) {
         if (token == 0L && (scope != D3D12CommandScope.FRAME || !VanillaFrameCoordinator.isRasterPassActive())) return
         check(MCDR_ABI.D3D12VanillaResetFrame(context) == 1) {
@@ -99,7 +92,8 @@ private class VanillaCommandRecording(private val scope: D3D12CommandScope) : D3
         context: Long,
         descriptor: RenderPassDescriptor,
         transientMemory: D3D12TransientMemory,
-    ): RenderPassBackend {
+        commands: D3D12RenderPassCommands,
+    ): D3D12RenderPassBackend {
         val colors = descriptor.colorAttachments()
         val firstColor = colors.firstOrNull()?.textureView()?.texture()?.let { it as D3D12GpuTexture }
         val depth = descriptor.depthAttachment()?.textureView()?.texture()?.let { it as D3D12GpuTexture }
@@ -109,7 +103,7 @@ private class VanillaCommandRecording(private val scope: D3D12CommandScope) : D3
         val area = descriptor.renderArea
         val residency = meshletResidency ?: D3D12MeshletResidency().also { meshletResidency = it }
         return D3D12RenderPassBackend(
-            device, context, area, area.width(), area.height(), hasDepth, colorHandle,
+            device, context, commands, area, area.width(), area.height(), hasDepth, colorHandle,
             hasDepth && firstColor?.usage() == 13,
             VanillaRasterPassPolicy(context, transientMemory, residency, rasterSemantics, oitTerrainVisibility),
             if (colors.size == 1) D3D12RasterMotion.attachment(colorHandle, depthHandle) else 0L,

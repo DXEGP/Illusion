@@ -117,6 +117,7 @@ class D3D12CommandEncoderBackend internal constructor(
     }
 
     private val ctx: Long
+    private val renderPassCommands: D3D12RenderPassCommands
 
     /** GUI 的防御性 `RSSetShadingRate` 复位要用同一条列表的上下文（只给同包调用方）。 */
     internal fun nativeCtx(): Long = nativeHandle()
@@ -144,6 +145,7 @@ class D3D12CommandEncoderBackend internal constructor(
             if (recordingRejection !== failure) throw failure
         }
         check(!submissionFailed) { "Command submission result is unknown; resources remain retained" }
+        if (recordingRejection == null) renderPassCommands.flush()
         return action(ctx)
     }
     internal fun abortDisplayFrame(): Boolean = contextControl { nativeContext ->
@@ -172,7 +174,7 @@ class D3D12CommandEncoderBackend internal constructor(
     private val transientMemory: D3D12TransientMemory
     private val pendingCallbacks = mutableListOf<Runnable>()
     private val submittedCallbacks = ArrayDeque<Pair<Long, List<Runnable>>>()
-    private var currentRenderPass: RenderPassBackend? = null
+    private var currentRenderPass: D3D12RenderPassBackend? = null
     private var declaredRenderPassToken = 0L
     /**
      * 本帧提交已交给渲染线程、尚未结算。改由 [ensureListOpen] 结算 —— 中间隔着 MC 的 extract，
@@ -194,9 +196,13 @@ class D3D12CommandEncoderBackend internal constructor(
             try { recording.close() } catch (cleanup: Throwable) { failure.addSuppressed(cleanup) }
             throw failure
         }
+        renderPassCommands = D3D12RenderPassCommands(MCDR_ABI.CommandContextHandle(ctx))
         try {
-            this.transientMemory = D3D12TransientMemory(this.ctx, Runnable { this.ensureListOpen() })
+            this.transientMemory = D3D12TransientMemory(
+                this.ctx, Runnable { this.openCommandList() }, Runnable { renderPassCommands.flush() },
+            )
             retainUntilCommandsClosed(recording)
+            retainUntilCommandsClosed(renderPassCommands)
             MCDR_ABI.D3D12BeginCommandList(this.ctx)
             check(MCDR_ABI.D3D12IsListOpen(this.ctx)) { "Initial command list could not be opened" }
         } catch (failure: Throwable) {
@@ -222,6 +228,11 @@ class D3D12CommandEncoderBackend internal constructor(
      * 懒加载打开命令列表（幂等）。列表未打开时会 allocator reset —— 内部按 fenceValue-2 等 GPU 释放该 allocator。
      */
     private fun ensureListOpen() {
+        openCommandList()
+        renderPassCommands.flush()
+    }
+
+    private fun openCommandList() {
         check(!commandsDestroyed && !closing) { "Command encoder is closed" }
         recordingRejection?.let { throw it }
         settleCommandWork()
@@ -368,6 +379,7 @@ class D3D12CommandEncoderBackend internal constructor(
     }
 
     override fun createRenderPass(descriptor: RenderPassDescriptor): RenderPassBackend {
+        check(currentRenderPass == null) { "A render pass is already open" }
         val colorAttachments: List<RenderPassDescriptor.Attachment<Optional<Vector4fc>>?> =
             descriptor.colorAttachments()
         val colorCount = colorAttachments.size
@@ -435,7 +447,7 @@ class D3D12CommandEncoderBackend internal constructor(
             throw failure
         }
         val pass = try {
-            recording.createRenderPass(this.device, this.ctx, descriptor, this.transientMemory)
+            recording.createRenderPass(this.device, this.ctx, descriptor, this.transientMemory, renderPassCommands)
         } catch (failure: Throwable) {
             val token = declaredRenderPassToken
             abortRasterPass(token, failure)
@@ -455,12 +467,12 @@ class D3D12CommandEncoderBackend internal constructor(
         return MCDR_ABI.dx12BlitTextureToTexture(this.ctx, src.handle(), dst.handle())
     }
     override fun submitRenderPass() {
+        if (currentRenderPass == null) return
         val token = declaredRenderPassToken
         try {
-            MCDR_ABI.D3D12EndRenderPass(this.ctx)
-            recording.finishRasterPass(this.ctx, token)
+            renderPassCommands.finish(token)
         } catch (failure: Throwable) {
-            resetFailedRasterPass(token, failure)
+            abortRasterPass(token, failure)
             throw failure
         } finally {
             declaredRenderPassToken = 0L
@@ -469,6 +481,7 @@ class D3D12CommandEncoderBackend internal constructor(
     }
 
     private fun abortRasterPass(token: Long, failure: Throwable) {
+        renderPassCommands.discard()
         try { MCDR_ABI.D3D12EndRenderPass(this.ctx) }
         catch (cleanup: Throwable) { failure.addSuppressed(cleanup) }
         resetFailedRasterPass(token, failure)
@@ -484,6 +497,7 @@ class D3D12CommandEncoderBackend internal constructor(
         declaredRenderPassToken = 0L
         if (!hadRenderPass) return
         try {
+            renderPassCommands.discard()
             MCDR_ABI.D3D12EndRenderPass(this.ctx)
         } finally {
             currentRenderPass = null
@@ -641,7 +655,8 @@ class D3D12CommandEncoderBackend internal constructor(
 
     override fun submit() {
         check(!commandsDestroyed && !closing) { "Command encoder is closed" }
-        ensureListOpen()
+        if (currentRenderPass != null) submitRenderPass()
+        openCommandList()
 
         val fenceBefore = MCDR_ABI.D3D12GetFenceValue(this.ctx)
 
@@ -702,19 +717,7 @@ class D3D12CommandEncoderBackend internal constructor(
         }
         settleCommandsForClosure()
         if (this.device == null) this.closing = true
-        if (this.currentRenderPass != null) {
-            val token = declaredRenderPassToken
-            try {
-                MCDR_ABI.D3D12EndRenderPass(this.ctx)
-                recording.finishRasterPass(this.ctx, token)
-            } catch (failure: Throwable) {
-                resetFailedRasterPass(token, failure)
-                throw failure
-            } finally {
-                declaredRenderPassToken = 0L
-                this.currentRenderPass = null
-            }
-        }
+        if (this.currentRenderPass != null) submitRenderPass()
         MCDR_ABI.D3D12EndCommandList(this.ctx)
         if (this.device == null) {
             destroyCommandsAndReleaseResources()

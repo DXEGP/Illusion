@@ -10,6 +10,7 @@ $NativeRoot = (Resolve-Path -LiteralPath $NativeRoot).Path
 if (-not $RuntimeDirectory) { $RuntimeDirectory = Join-Path $projectRoot 'run/dxrmc' }
 $reportDirectory = Join-Path $projectRoot ('build/reports/workgraph/terrain-nodes/' + (Get-Date -Format 'yyyyMMdd-HHmmss'))
 New-Item -ItemType Directory -Path $reportDirectory | Out-Null
+Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'shaders') -Destination $reportDirectory -Recurse
 $runtimeFiles = @((Join-Path $NativeRoot 'target/x64_Release/MCDR.dll'))
 foreach ($name in @('D3D12Core.dll', 'dxcompiler.dll', 'dxil.dll')) {
     $runtimeFiles += Join-Path $RuntimeDirectory $name
@@ -22,7 +23,9 @@ $manifest | Export-Csv -LiteralPath (Join-Path $reportDirectory 'runtime-manifes
 $oldShader = Join-Path $PSScriptRoot 'five-node-reference.hlsl'
 $newShader = Join-Path $projectRoot 'src/main/resources/assets/illusion/shaders/terrain/terrain_workgraph.hlsl'
 $argumentsShader = Join-Path $projectRoot 'src/main/resources/assets/illusion/shaders/terrain/terrain_arguments.hlsl'
-@($newShader, $oldShader, $argumentsShader, (Join-Path (Split-Path $newShader) "terrain_depth_pyramid.hlsl"), (Join-Path $PSScriptRoot 'main.cpp')) | ForEach-Object {
+@($newShader, $oldShader, $argumentsShader, (Join-Path (Split-Path $newShader) "terrain_depth_pyramid.hlsl"),
+    (Join-Path (Split-Path $newShader) "terrain_layer_metadata.hlsl"), (Join-Path $PSScriptRoot 'main.cpp')) +
+    @(Get-ChildItem -LiteralPath (Join-Path $PSScriptRoot 'shaders') -File | Select-Object -ExpandProperty FullName) | ForEach-Object {
     [pscustomobject]@{ File = $_; SHA256 = (Get-FileHash -LiteralPath $_ -Algorithm SHA256).Hash }
 } | Export-Csv -LiteralPath (Join-Path $reportDirectory 'source-manifest.csv')
 $vcvars = 'C:/Program Files/Microsoft Visual Studio/18/Community/VC/Auxiliary/Build/vcvars64.bat'

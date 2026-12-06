@@ -1,0 +1,1 @@
+    vin.input@LOCATION@ = TERRAIN_INPUT_@INPUT@;

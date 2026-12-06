@@ -74,6 +74,10 @@ naga 前端与最终 DXIL 都已有处理/缓存环节；native DXIL 磁盘缓�
 
 地形静态 atlas 按不可变几何缓存，CPU 提交紧凑候选范围，GPU 生成可见工作记录。mesh 变体的组内输出、剔除粒度和 occupancy 收益仍需实测。
 
+原版地形仍由 RenderPearl 打开 RenderPass，地形接管只在原版图层绘制处提交 WG 批次。NeoForge 的 `SubmitCustomGeometryEvent` 使用原版实体提交队列，`AfterOpaqueBlocks` 与三个 `OitTranslucent` 阶段使用原版当阶段的附件和 RenderPass。
+
+26.3 的 `AddSectionGeometryEvent` 写入原版图层的 BLOCK builder，传入的数据含位置、颜色、UV 和光照。区块编译在最终顶点范围内分别记录模型、流体和追加几何。模型的材质与声明面向通过源 quad 索引关联，当前光栅 shader 从 20 B 压缩顶点读取基础属性。独立的光影包属性流随属性生产者和 shader 消费者接入。 [地形模组兼容性检查](../../src/probes/terrain_compat/README.md)
+
 ## 3. 两类异步不能混为一谈
 
 **异步提交已接入。** 主线程组织并录制命令，native 线程负责提交和呈现；它不意味着所有 draw 都并行录制，也不代表有独立 compute/copy queue 并行执行。

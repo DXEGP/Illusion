@@ -13,8 +13,7 @@ import org.spongepowered.asm.mixin.injection.At
 @Mixin(VideoSettingsScreen::class)
 abstract class VideoSettingsInactivityFpsMixin {
     private companion object {
-        @JvmStatic
-        @WrapOperation(method = ["displayOptions"], at = [At(value = "INVOKE",
+        @JvmStatic @WrapOperation(method = ["displayOptions"], at = [At(value = "INVOKE",
             target = "Lnet/minecraft/client/Options;inactivityFpsLimit()Lnet/minecraft/client/OptionInstance;")])
         private fun illusionInactivityFpsOption(options: Options,
             original: Operation<OptionInstance<InactivityFpsLimit>>): OptionInstance<*> =

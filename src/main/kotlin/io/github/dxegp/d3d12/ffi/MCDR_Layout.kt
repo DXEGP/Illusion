@@ -35,10 +35,18 @@ object MCDRLayout {
     @JvmField
     val PTR: AddressLayout = ValueLayout.ADDRESS
 
+    internal val SET_FRAME_CALL_COUNTERS: FunctionDescriptor = FunctionDescriptor.ofVoid(I32)
+    internal val REPLAY_RENDER_PASS_V1: FunctionDescriptor = FunctionDescriptor.of(I32, PTR, PTR, I32, I32, PTR)
     internal val PREPARE_TERRAIN_WORK_GRAPH_BATCHES: FunctionDescriptor = FunctionDescriptor.of(
         I32, PTR, PTR, PTR, PTR, PTR, I32, PTR, PTR, I32, I64, PTR,
     )
     internal val TERRAIN_OCCLUSION_EPOCH: FunctionDescriptor = FunctionDescriptor.of(I64, PTR)
+    internal val PREPARE_TERRAIN_LAYER: FunctionDescriptor = FunctionDescriptor.of(
+        PTR, PTR, PTR, PTR, PTR, PTR, I32, PTR, PTR, I32, I64, PTR, PTR, PTR,
+    )
+    internal val DRAW_TERRAIN_LAYER: FunctionDescriptor = FunctionDescriptor.of(I32, PTR, PTR)
+    internal val CREATE_TERRAIN_WORK_GRAPH_REGIONS: FunctionDescriptor = FunctionDescriptor.of(PTR,
+        PTR, I32, PTR, I32, PTR, I32, PTR, I32, I64, PTR, I32, I32)
 
     @JvmField
     val SR_DISPATCH: MemoryLayout = MemoryLayout.structLayout(

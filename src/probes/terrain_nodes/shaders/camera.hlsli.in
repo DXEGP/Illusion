@@ -1,0 +1,9 @@
+#define TERRAIN_CAMERA_BLOCK int3(0,0,0)
+#define TERRAIN_CAMERA_OFFSET float3(0,0,0)
+#define TERRAIN_MODEL_VIEW float4x4(1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1)
+#define TERRAIN_BACKFACE_CULL {}
+#if {}
+#define TERRAIN_PROJECTION float4x4(0.02,0,0,0,0,0.02,0,0,0,0,0.02,0,0,0,0.4,1)
+#else
+#define TERRAIN_PROJECTION float4x4(0.025,0,0,0,0,0.025,0,0,0,0,1,0,0,0,0,1)
+#endif

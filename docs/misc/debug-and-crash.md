@@ -343,6 +343,8 @@ int formatLogPrefix(char* out, size_t outSize, const char* level, const char* lo
 | `debugWindow` | `false` | 显示 D3D12 诊断面板 | 改配置后即时生效。F10 可在本次游戏中开关，键位在 `选项 → 控制 → DXRMC` 修改。 |
 | `pixCaptureFrames` | `600`（60..20000） | 一次按键抓多少帧 | 60 fps 下 600 帧约 10 秒，开内存事件后文件可达数百 MB |
 | `debugLayer` | `false` | 带 D3D12 调试层建设备 | 逐调用校验，帧率代价大；**Agility SDK 的 D3D12Core 生效时会被忽略**（inbox 校验层对不上）；`gameRestart()` |
+| `frameCallCounters` | `false` | 统计 MCDR 的 D3D12 调用 | 每 300 次成功 Present 输出一次均值，单位为次/帧。 |
+| `frameJvmAllocations` | `false` | 统计 D3D12 渲染线程的 JVM 分配 | 每 300 次 `Minecraft.renderFrame` 返回，记录平均和最大每帧字节数。把 `[logging] logLevel` 设为 `"INFO"` 即可查看 `JVM alloc:` 日志。 |
 | `profiling` | `false` | 逐帧/逐批次计时（对应已弃用的 `DX12_PROF=1` 环境变量）：记录、PSO 绑定、pass 提交的 CPU 毫秒 | 每批几次计时读取；`gameRestart()` 类的一次性读取 |
 | `dumpHlsl` | `false` | 把每次翻译出的 HLSL 落盘到游戏目录下 `dxrmc/hlsl/` | 最多 60 对；stage 行为异常时是唯一的现场 |
 | `skipGlSwap` | `false` | 让残留的 GL surface `present()` 变空操作 | 只在 `[renderer] glContext = true` 时才有意义 |
@@ -352,6 +354,8 @@ int formatLogPrefix(char* out, size_t outSize, const char* level, const char* lo
 | `noCrashPopup` | `false` | 抑制致命错误对话框，只写崩溃报告 | 自动化运行必备（对话框是模态的，会一直等一个不会到来的点击） |
 
 资源、工作图和 ABI 的行为验证位于 `src/probes/`，不在 `D3D12Backend.createDevice` 启动路径执行。
+
+JVM 分配量取 `ThreadMXBean` 的渲染线程计数差，范围从 `renderFrame` 入口到返回。后台区块线程、原生内存和 VRAM 不在计数范围内。做对照时给两次运行使用同一场景、采样开关和日志级别，只比较稳定场景内完整的 300 帧窗口。
 
 按 F10 切换游戏右上方的诊断面板，标题界面、加载、设置、暂停和世界内都可用。左上角保留给着色器编译进度。按住键只切换一次，正在编辑键位时暂停响应。控制设置可改成其他键、组合键或鼠标按钮。
 

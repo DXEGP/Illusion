@@ -265,6 +265,8 @@ val token = MCDR_ABI.D3D12GetFenceValue(ctx) + 1
 `StagedVertexBuffer.endFrame` / `MappableRingBuffer.rotate` 这类调用是在帧**中间**取 token 的。
 用全局序列会让 token 提前「已完成」，缓冲提前回收 —— 表现为随机的画面错位，且极难复现。
 
+原版 `StagedVertexBuffer` 按 fence 完成状态把缓冲移到 `available`。D3D12 每个原版池会将至多两个 256 KiB 的可用缓冲留给后续帧。帧尾关闭其它闲置缓冲，池关闭时由原版关闭全部缓冲。
+
 ### 3.8 设备关闭的固定顺序
 
 ```mermaid

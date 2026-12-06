@@ -164,6 +164,7 @@ class D3D12GpuBuffer private constructor(private val usageFlags: Int, private va
             MCDR_ABI.D3D12CreateCpuInitializedVertexPage(capacity))
 
         internal const val USAGE_STORAGE = 1024
+        internal const val USAGE_TERRAIN_RAW_SRV = 0x10000
 
         /**
          * `Map` 失败最常见的原因是设备已被移除（`0x887A0005`）：那一刻起每个 GPU 调用都会失败，

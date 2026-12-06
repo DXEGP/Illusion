@@ -12,6 +12,7 @@ $reportDirectory = Join-Path $projectRoot ('build/reports/workgraph/reuse/' + (G
 New-Item -ItemType Directory -Path $reportDirectory | Out-Null
 $nativeDll = Join-Path $nativeRoot 'target/x64_Release/MCDR.dll'
 Copy-Item -LiteralPath $nativeDll -Destination $reportDirectory
+Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'shaders') -Destination $reportDirectory -Recurse
 $manifest = @([pscustomobject]@{
     File = 'MCDR.dll'
     SHA256 = (Get-FileHash -LiteralPath $nativeDll -Algorithm SHA256).Hash

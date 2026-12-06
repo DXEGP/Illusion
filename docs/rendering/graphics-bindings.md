@@ -6,6 +6,10 @@
 
 Naga immediate block 当前支持标量、向量和结构体成员；数组由 Naga validator 明确拒绝。预处理不得给 `layout(push_constant)` 添加普通 UBO binding。vertex/fragment 声明当前要求完整布局相同，只有一阶段声明时以该布局为准。
 
-Work Graph、compute、外部 SDK 改写命令列表后，恢复 draw heap 并撤销 PSO/SRV 缓存。draw 前 `EnsureGraphicsState` 恢复所选 pipeline；资源绑定及常量随恢复重新写入。此检查增加一次 FFM 调用，实际开销纳入场景测量；不以未测量的估计宣称性能收益。
+普通 draw 在 native 消费绑定时检查命令列表状态。Work Graph、compute 或外部 SDK 改写状态后，native 按当前管线恢复图形根参数、视口、裁剪和输入装配。JVM 只在绑定或管线变更时提交描述符包。图形 push constants 仍按所选布局校验。
+
+普通 VS/PS 使用项目统一的图形 profile，当前为 `vs_6_9` 和 `ps_6_9`。SM 6.6 引入了描述符堆直接索引。普通管线共享设备级 63 DWORD 根签名。按声明顺序分别密排 CBV 与 SRV。前 14 个 CBV 直接绑定，额外 CBV 使用从 b14 开始的表。纹理视图创建时取得全局 SRV 索引，typed buffer 以偏移、长度和格式区分视图。着色器通过位于 b0/space2 的索引块读取 ResourceDescriptorHeap。每个命令上下文按三个提交槽保存上传页，槽位 Fence 完成后才从页首重新写入。
+
+普通 Pass 把管线、裁剪、绑定、常量和绘制写入 encoder 复用的堆外命令流。纯普通 Pass 在结束时一次回放；插入时间戳、地形或外部录制操作时，先回放前面的命令，再执行该操作。
 
 验证包括实际 b0/space1 红/绿像素输出、插入 compute 后恢复图形状态、错误长度与上限拒绝，以及 Naga 声明、成员布局、寄存器冲突测试。地形生产 WG/间接 MS 探针在新根签名实现上重新通过；含自定义 vertex push constants 的 terrain WG 语义尚未验证。

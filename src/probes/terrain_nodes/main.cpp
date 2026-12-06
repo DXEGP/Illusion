@@ -1,10 +1,13 @@
 #include "mcdr_abi.h"
+#include "../shader_source.h"
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
+#include <format>
 #include <fstream>
 #include <iostream>
 #include <iomanip>
@@ -18,6 +21,7 @@ namespace {
 namespace fs = std::filesystem;
 using Words = std::vector<uint32_t>;
 using Work = std::pair<uint32_t, uint32_t>;
+using probe::readShader;
 constexpr uint32_t canary = 0xa57c39e1u;
 
 std::string lastError() {
@@ -30,10 +34,9 @@ void require(bool success, const std::string& operation) {
     if (!success) throw std::runtime_error(operation + ": " + lastError());
 }
 
-std::string readText(const fs::path& path) {
-    std::ifstream input(path, std::ios::binary);
-    require(input.good(), "Read " + path.string());
-    return {std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>()};
+template<class... Args>
+std::string formatShader(const fs::path& path, Args... values) {
+    return std::vformat(readShader(path), std::make_format_args(values...));
 }
 
 std::vector<uint8_t> compile(const std::string& source, const char* entry,
@@ -192,6 +195,7 @@ struct Section {
     bool sectionBounds;
     std::vector<uint32_t> directions;
     std::vector<bool> expectedCull;
+    int32_t z = 0;
 };
 
 struct Case {
@@ -214,7 +218,7 @@ Input buildInput(const Case& test, uint32_t backfaceCull) {
     for (uint32_t section = 0; section < test.sections.size(); ++section) {
         const auto& spec = test.sections[section];
         const std::array<uint32_t, 10> candidate{100u + section, 200u + section, descriptor,
-            spec.count, static_cast<uint32_t>(spec.x), 0u, 0u, 300u + section, 400u + section,
+            spec.count, static_cast<uint32_t>(spec.x), 0u, static_cast<uint32_t>(spec.z), 300u + section, 400u + section,
             spec.sectionBounds ? 1u : 0u};
         input.candidates.insert(input.candidates.end(), candidate.begin(), candidate.end());
         for (uint32_t index = 0; index < spec.count; ++index) {
@@ -229,6 +233,28 @@ Input buildInput(const Case& test, uint32_t backfaceCull) {
         descriptor += spec.count;
     }
     return input;
+}
+
+void appendRegionBounds(Input& input, const Case& test) {
+    for (size_t first = 0; first < test.sections.size(); first += 64) {
+        const size_t end = std::min(first + 64, test.sections.size());
+        int32_t lo = test.sections[first].x;
+        int32_t hi = lo;
+        int32_t near = test.sections[first].z;
+        int32_t far = near;
+        bool bounded = end - first >= 16;
+        for (size_t index = first; index < end; ++index) {
+            const auto& section = test.sections[index];
+            lo = std::min(lo, section.x);
+            hi = std::max(hi, section.x);
+            near = std::min(near, section.z);
+            far = std::max(far, section.z);
+            bounded = bounded && section.sectionBounds;
+        }
+        input.candidates.insert(input.candidates.end(), {
+            static_cast<uint32_t>(lo), 0u, static_cast<uint32_t>(near), bounded ? 1u : 0u,
+            static_cast<uint32_t>(hi), 0u, static_cast<uint32_t>(far), 0u});
+    }
 }
 
 std::set<Work> checkVisibleWork(const Case& test, const Input& input, const Words& initial,
@@ -299,12 +325,10 @@ std::set<Work> dispatchCase(DeviceRun& gpu, void* program, const Case& test,
     return checkVisibleWork(test, input, initial, result, label);
 }
 
-std::string shaderPrefix(uint32_t backfaceCull) {
-    return "#define TERRAIN_CAMERA_BLOCK int3(0,0,0)\n"
-        "#define TERRAIN_CAMERA_OFFSET float3(0,0,0)\n"
-        "#define TERRAIN_MODEL_VIEW float4x4(1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1)\n"
-        "#define TERRAIN_PROJECTION float4x4(0.025,0,0,0,0,0.025,0,0,0,0,1,0,0,0,0,1)\n"
-        "#define TERRAIN_BACKFACE_CULL " + std::to_string(backfaceCull) + "\n";
+enum class CameraProjection { Default, Depth };
+
+std::string shaderPrefix(uint32_t backfaceCull, CameraProjection projection = CameraProjection::Default) {
+    return formatShader("shaders/camera.hlsli.in", backfaceCull, projection == CameraProjection::Depth ? 1 : 0);
 }
 
 void checkGroupedPages(DeviceRun& gpu, const std::string& shader, const fs::path& reports) {
@@ -346,7 +370,7 @@ void checkGroupedPages(DeviceRun& gpu, const std::string& shader, const fs::path
         {1, 1}, {2, 2}, {3, 3}, {4, 4}, {4, 2},
     }};
     for (const auto& [slots, recordCount] : variants) {
-        const auto source = "#define TERRAIN_BATCH_SLOTS " + std::to_string(slots) + "\n" + shaderPrefix(1) + shader;
+        const auto source = formatShader("shaders/batch-slots.hlsli.in", slots) + shaderPrefix(1) + shader;
         const auto dxil = compile(source, "", "lib_6_9", reports / ("grouped-" + std::to_string(slots) + ".dxil"));
         const uint32_t bindingCount = 1 + slots * 3;
         auto* program = gpu.createProgram(dxil, "Terrain", "SectionEntry", 32,
@@ -386,35 +410,18 @@ void checkGroupedPages(DeviceRun& gpu, const std::string& shader, const fs::path
 
 void checkPageTable(const std::string& shader, const fs::path& args, const fs::path& reports) {
     DeviceRun gpu;
-    const auto nodes = compile("#define TERRAIN_PAGE_TABLE 1\n#define TERRAIN_HIZ 1\n" + shaderPrefix(1) + shader,
+    const auto nodes = compile(readShader("shaders/page-table.hlsli") + readShader("shaders/hiz.hlsli") +
+        readShader("shaders/spatial-regions.hlsli") +
+        shaderPrefix(1, CameraProjection::Depth) + shader,
         "", "lib_6_9", reports / "page-table-hiz.dxil");
-    const auto arguments = readText(args);
-    const auto initialize = compile(arguments, "InitializeTerrain", "cs_6_9", reports / "page-table-init.dxil");
-    const auto finalize = compile(arguments + R"(
-[numthreads(64, 1, 1)]
-void ValidatePageVisibility(uint3 thread : SV_DispatchThreadID) {
-    if (thread.x == 0u) {
-        uint meshlets = asuint(terrainVrsBand.x);
-        uint x = asuint(terrainVrsBand.y);
-        for (uint i = 0u; i < terrainSectionCount; ++i) {
-            uint base = 32u + 32u * i;
-            uint4 stream = terrainVisible.Load4(base);
-            uint4 origin = terrainVisible.Load4(base + 16u);
-            if (any(stream != uint4(terrainReserved + i, 200u + i, 3u + meshlets * i, meshlets))
-                || any(origin != uint4(x, 0u, 0u, 300u + i))) {
-                uint ignored;
-                terrainVisible.InterlockedOr(4u, 8u, ignored);
-            }
-        }
-    }
-    FinalizeTerrainArguments(thread);
-}
-)", "ValidatePageVisibility", "cs_6_9", reports / "page-table-validate.dxil");
-    const auto reduce = compile(readText(args.parent_path() / "terrain_depth_pyramid.hlsl"),
+    const auto arguments = readShader(args);
+    const auto initialize = compile(arguments + readShader("shaders/page-table-init.hlsl"), "InitializeCheckedTerrain", "cs_6_9", reports / "page-table-init.dxil");
+    const auto finalize = compile(arguments + readShader("shaders/page-table-validate.hlsl"), "ValidatePageVisibility", "cs_6_9", reports / "page-table-validate.dxil");
+    const auto reduce = compile(readShader(args.parent_path() / "terrain_depth_pyramid.hlsl"),
         "ReduceTerrainDepthMips", "cs_6_9", reports / "page-table-reduce.dxil");
-    auto* program = mcdr_dx12CreateTerrainWorkGraphV4(nodes.data(), static_cast<int>(nodes.size()),
+    auto* program = mcdr_dx12CreateTerrainWorkGraphV5(nodes.data(), static_cast<int>(nodes.size()),
         initialize.data(), static_cast<int>(initialize.size()), finalize.data(), static_cast<int>(finalize.size()),
-        nullptr, 0, 1u << 24, reduce.data(), static_cast<int>(reduce.size()));
+        nullptr, 0, 1u << 24, reduce.data(), static_cast<int>(reduce.size()), 1);
     require(program != nullptr, "Create terrain page table program");
     constexpr uint32_t pageCount = 9;
     constexpr uint32_t bindingCount = 3;
@@ -429,27 +436,30 @@ void ValidatePageVisibility(uint3 thread : SV_DispatchThreadID) {
     std::array<uint32_t, pageCount> sectionCounts{}, capacities{};
     Words expected(2 * pageCount);
     for (uint32_t page = 0; page < pageCount; ++page) {
-        const uint32_t sections = page == 6 ? 65u : page % 3u + 1u;
-        const uint32_t meshlets = page == 6 ? 1u : page + 1u;
-        const bool usesDepth = page == 7u || page == 8u;
-        const uint32_t x = usesDepth ? 0u : 10u;
-        const uint32_t direction = page == 2u ? 1u : usesDepth ? 64u : 2u;
+        const bool testRegion = page >= 6u;
+        const bool behindOccluder = page >= 7u;
+        const uint32_t sections = page >= 6u ? 65u : page % 3u + 1u;
+        const uint32_t meshlets = page >= 6u ? 1u : page + 1u;
+        const uint32_t x = testRegion ? 0u : 10u;
+        const uint32_t direction = page == 2u ? 1u : testRegion ? 64u : 2u;
         const uint32_t count = sections * meshlets;
         const uint32_t capacity = page == 4u ? count - 1u : count;
         const uint32_t tag = 1024u * (page + 1u);
-        const Case spec{"page " + std::to_string(page), std::vector<Section>(sections,
-            {meshlets, static_cast<int32_t>(x), false, {direction}, {direction != 1u}}), capacity, 1};
+        Case spec{"page " + std::to_string(page), std::vector<Section>(sections,
+            {meshlets, static_cast<int32_t>(x), testRegion, {direction}, {direction != 1u}, behindOccluder ? 0 : 28}),
+            capacity, 1};
+        if (testRegion) {
+            for (uint32_t section = 0; section < sections; ++section)
+                spec.sections[section].x += 16 * static_cast<int32_t>(section & 1u);
+        }
+        if (page == 8u) {
+            spec.sections[0].sectionBounds = false;
+            spec.sections[0].directions = {192u};
+        }
         auto input = buildInput(spec, 1);
+        appendRegionBounds(input, spec);
         for (uint32_t section = 0; section < sections; ++section) {
             input.candidates[section * 10u] = tag + section;
-        }
-        if (usesDepth) {
-            // Reversed depth tests against the same pyramid with meshlets at two different depths.
-            const auto z = (page == 7u ? 8u : 15u) << 16u;
-            for (size_t word = 12; word < input.atlas.size(); word += 4) {
-                input.atlas[word] = z;
-                input.atlas[word + 1] = z | 0xffffu | (64u << 24u);
-            }
         }
         Words globals(64, 0u);
         globals[0] = capacity;
@@ -458,6 +468,8 @@ void ValidatePageVisibility(uint3 thread : SV_DispatchThreadID) {
         globals[3] = tag;
         globals[4] = meshlets;
         globals[5] = x;
+        globals[6] = behindOccluder ? 2u : testRegion ? 1u : 0u;
+        globals[7] = page == 7u ? 1u : 0u;
         sectionCounts[page] = sections;
         capacities[page] = capacity;
         const auto binding = page * bindingCount;
@@ -467,7 +479,7 @@ void ValidatePageVisibility(uint3 thread : SV_DispatchThreadID) {
         lengths[binding] = globals.size() * 4u;
         lengths[binding + 1] = input.candidates.size() * 4u;
         lengths[binding + 2] = input.atlas.size() * 4u;
-        expected[page * 2] = page == 7u ? 0u : static_cast<uint32_t>(input.expected.size());
+        expected[page * 2] = page == 7u ? 0u : page == 8u ? 1u : static_cast<uint32_t>(input.expected.size());
         expected[page * 2 + 1] = expected[page * 2] > capacity ? 3u : 0u;
     }
     gpu.begin();
@@ -486,6 +498,11 @@ void ValidatePageVisibility(uint3 thread : SV_DispatchThreadID) {
     mcdr_dx12BeginRenderPass(gpu.context, nullptr, 0, nullptr, nullptr, nullptr,
         depth, 0, 1, 0.9, 0, 0, width, height);
     std::array<void*, pageCount> batches{};
+    auto shortLengths = lengths;
+    shortLengths[1] -= 32u;
+    require(mcdr_dx12PrepareTerrainWorkGraphLayer(gpu.context, program, buffers.data(), offsets.data(),
+        shortLengths.data(), bindingCount, sectionCounts.data(), capacities.data(), pageCount, 1, batches.data()) == 0,
+        "Reject a region table missing its last bound");
     require(mcdr_dx12PrepareTerrainWorkGraphLayer(gpu.context, program, buffers.data(), offsets.data(),
         lengths.data(), bindingCount, sectionCounts.data(), capacities.data(), pageCount, 1, batches.data()) == 1,
         "Dispatch nine terrain pages");
@@ -506,25 +523,256 @@ void ValidatePageVisibility(uint3 thread : SV_DispatchThreadID) {
                 + ", expected " + std::to_string(expected[offset]) + "/" + std::to_string(expected[offset + 1]));
     }
     mcdr_dx12DestroyTerrainWorkGraph(program);
-    std::cout << "PASS one terrain graph dispatch for nine pages: counts, overflow, section tables and Hi-Z\n";
+    std::cout << "PASS one terrain graph dispatch for nine pages: counts, overflow, section tables, Hi-Z region and unbounded section\n";
+}
+
+void checkResidentRegionPages(const std::string& shader, const fs::path& args, const fs::path& reports) {
+    DeviceRun gpu;
+    const auto source = readShader("shaders/page-table.hlsli") + readShader("shaders/resident-regions.hlsli") +
+        shaderPrefix(0, CameraProjection::Depth) + shader;
+    const auto arguments = readShader(args);
+    const auto initialize = compile(arguments + readShader("shaders/resident-init.hlsl"), "InitializeResidentProbe", "cs_6_9", reports / "resident-region-init.dxil");
+    const auto finalize = compile(arguments + readShader("shaders/resident-validate.hlsl"), "ValidateResidentProbe", "cs_6_9", reports / "resident-region-validate.dxil");
+    const auto reduce = compile(readShader(args.parent_path() / "terrain_depth_pyramid.hlsl"),
+        "ReduceTerrainDepthMips", "cs_6_9", reports / "resident-region-reduce.dxil");
+    constexpr uint32_t sectionCount = 70;
+    Case spec{"resident regions", std::vector<Section>(sectionCount, {1, 0, true, {64}, {true}, 28}), 8, 1};
+    for (uint32_t section = 3; section < 67; ++section) spec.sections[section].x = 16;
+    for (uint32_t section = 67; section < sectionCount; ++section) spec.sections[section].z = 0;
+    spec.sections.back() = {1, -32, false, {192}, {true}, 0};
+    auto input = buildInput(spec, 0);
+    constexpr uint32_t bounded = 0x80000000u;
+    input.candidates.insert(input.candidates.end(), {
+        0, 0, 28, 0, 0, 0, 28, bounded | 3u,
+        16, 0, 28, 3, 16, 0, 28, bounded | 64u,
+        0, 0, 0, 67, 0, 0, 0, bounded | 2u,
+        static_cast<uint32_t>(-32), 0, 0, 69, static_cast<uint32_t>(-32), 0, 0, 1u
+    });
+    auto* candidateUpload = gpu.createBuffer(2 | 4, input.candidates);
+    constexpr int32_t rawSrv = 0x10000;
+    auto* candidates = gpu.createBuffer(rawSrv | 4 | 8, input.candidates);
+    Words atlasBacking(4, UINT32_MAX);
+    atlasBacking.insert(atlasBacking.end(), input.atlas.begin(), input.atlas.end());
+    auto* atlas = gpu.createBuffer(rawSrv | 2 | 4, atlasBacking);
+    const auto candidateBytes = input.candidates.size() * 4u;
+    gpu.begin();
+    require(mcdr_dx12CopyBufferChecked(gpu.context, candidateUpload, 0, candidates, 0, candidateBytes) == 1,
+        "Publish stable resident regions");
+    gpu.submitAndWait();
+
+    std::array<Words, 3> memberships{{
+        {0, 0, 0, 0x80000021u, 0x80000001u, 0, 3, 0, 5, 1, 0, 7},
+        {2, 0, 0, 1u << 11u, 1u << 5u, 1, 0, 0, 3, 0, 0, 3},
+        {0, 0, 0, 1, 0, UINT32_MAX, 0, 0, 0, 0, 0, 0}
+    }};
+    const std::array<std::vector<uint32_t>, 3> selected{{{3, 8, 34, 35, 66, 67, 68, 69}, {1, 14, 40}, {3}}};
+    std::array<std::array<uint64_t, 3>, 2> membershipOffsets{};
+    Words staging(4, UINT32_MAX);
+    for (uint32_t page = 0; page < memberships.size(); ++page) {
+        for (const auto section : selected[page])
+            memberships[page].push_back(std::bit_cast<uint32_t>(0.125f + float(section) / 128.0f + float(page) * 0.125f));
+        membershipOffsets[0][page] = staging.size() * sizeof(uint32_t);
+        staging.insert(staging.end(), memberships[page].begin(), memberships[page].end());
+    }
+    for (size_t index = memberships.size(); index > 0; --index) {
+        const auto page = index - 1;
+        membershipOffsets[1][page] = staging.size() * sizeof(uint32_t);
+        staging.insert(staging.end(), memberships[page].begin(), memberships[page].end());
+    }
+    auto* membership = gpu.createBuffer(rawSrv | 2 | 4, staging);
+
+    constexpr uint32_t pageCount = 3;
+    constexpr uint32_t bindingCount = 4;
+    constexpr int width = 63, height = 37;
+    auto* depth = mcdr_dx12CreateTexture(15, 51, width, height, 1, 1);
+    require(depth != nullptr, "Create resident region D32");
+    gpu.buffers.push_back(depth);
+    constexpr unsigned recordings = 6;
+    auto* readback = gpu.createBuffer(1 | 8, Words(4 * pageCount * recordings));
+    mcdr_vanilla_frame_input frame{};
+    frame.schemaVersion = MCDR_VANILLA_FRAME_SCHEMA_VERSION;
+    frame.structSize = sizeof(frame);
+    frame.identity = {1, 1, 1, 1};
+    frame.historyGeneration = 1;
+    frame.renderWidth = frame.displayWidth = width;
+    frame.renderHeight = frame.displayHeight = height;
+    frame.preExposure = frame.viewSpaceToMeters = 1;
+    frame.motionConvention = frame.depthConvention = frame.colorEncoding = 1;
+    frame.settings.renderScalePercent = 100;
+    frame.settings.jitterSamples = 1;
+    for (const bool hiz : {false, true}) {
+        const auto nodes = compile((hiz ? readShader("shaders/hiz.hlsli") : "") + source, "", "lib_6_9",
+            reports / (hiz ? "resident-regions-hiz.dxil" : "resident-regions.dxil"));
+        auto* program = mcdr_dx12CreateTerrainWorkGraphV6(nodes.data(), static_cast<int>(nodes.size()),
+            initialize.data(), static_cast<int>(initialize.size()), finalize.data(), static_cast<int>(finalize.size()),
+            nullptr, 0, 64u * 1024u * 1024u, hiz ? reduce.data() : nullptr, hiz ? static_cast<int>(reduce.size()) : 0, 2);
+        require(program != nullptr, "Create V6 resident region program");
+        constexpr std::array<uint32_t, pageCount> sectionCounts{sectionCount, sectionCount, sectionCount};
+        constexpr std::array<uint32_t, pageCount> capacities{8, 3, 1};
+        std::array<uint64_t, bindingCount * pageCount> offsets{};
+        std::array<uint64_t, bindingCount * pageCount> lengths{};
+        std::array<void*, bindingCount * pageCount> buffers{};
+        for (uint32_t page = 0; page < pageCount; ++page) {
+            Words globals(64, 0u);
+            globals[0] = capacities[page];
+            globals[1] = 1;
+            globals[2] = sectionCount;
+            globals[3] = page;
+            globals[4] = std::bit_cast<uint32_t>(hiz ? 1.0f : 0.0f);
+            const auto binding = page * bindingCount;
+            buffers[binding] = gpu.createBuffer(2 | 4, globals);
+            buffers[binding + 1] = candidates;
+            buffers[binding + 2] = atlas;
+            buffers[binding + 3] = membership;
+            offsets[binding + 2] = 16;
+            lengths[binding] = globals.size() * 4u;
+            lengths[binding + 1] = candidateBytes;
+            lengths[binding + 2] = input.atlas.size() * 4u;
+            lengths[binding + 3] = memberships[page].size() * 4u;
+        }
+        if (!hiz) {
+            const auto prefix = readShader("shaders/layer-indirect.hlsli") +
+                readShader(args.parent_path() / "terrain_layer_metadata.hlsl") + "\n";
+            const auto layerGraph = compile(prefix + source, "", "lib_6_9", reports / "layer.dxil");
+            const auto init = compile(prefix + arguments, "InitializeTerrainLayer", "cs_6_9", reports / "layer-init.dxil");
+            const auto finish = compile(prefix + arguments, "FinalizeTerrainLayerArguments", "cs_6_9", reports / "layer-final.dxil");
+            auto* layerProgram = mcdr_dx12CreateTerrainWorkGraphV6(layerGraph.data(), static_cast<int>(layerGraph.size()),
+                init.data(), static_cast<int>(init.size()), finish.data(), static_cast<int>(finish.size()),
+                nullptr, 0, 64u * 1024u * 1024u, nullptr, 0, 3);
+            require(layerProgram != nullptr, "Create indirect terrain program");
+            const auto mesh = compile(prefix + readShader("shaders/layer-test-ms.hlsl"), "main", "ms_6_9", reports / "layer-test-ms.dxil");
+            const auto pixel = compile(readShader("shaders/layer-test-ps.hlsl"), "main", "ps_6_9", reports / "layer-test-ps.dxil");
+            mcdr_color_target_desc target{};
+            target.format = 4;
+            target.writeMask = 15;
+            mcdr_mesh_pipeline_desc descriptor{};
+            descriptor.msData = mesh.data();
+            descriptor.msLen = static_cast<int>(mesh.size());
+            descriptor.psData = pixel.data();
+            descriptor.psLen = static_cast<int>(pixel.size());
+            descriptor.colorCount = 1;
+            descriptor.colorTargets = &target;
+            const auto root = mcdr_dx12CreateMeshRootSignature(nullptr, 0, 3);
+            require(root != 0, "Create indirect terrain mesh root");
+            auto* pipeline = mcdr_dx12CreateMeshPipelineWithRootSignature(&descriptor, root);
+            require(pipeline != nullptr, "Create indirect terrain mesh pipeline");
+            mcdr_dx12ReleaseRootSignature(root);
+            auto* targetTexture = mcdr_dx12CreateTexture(15, 4, 64, 4, 1, 1);
+            require(targetTexture != nullptr, "Create layer draw color target");
+            gpu.buffers.push_back(targetTexture);
+            auto* pixels = gpu.createBuffer(1 | 8, Words(256));
+            auto* vertexPage = gpu.createBuffer(rawSrv | 2 | 4, {99, 0, 1, 2});
+            std::array<void*, pageCount> vertices{vertexPage, vertexPage, vertexPage};
+            std::array<uint64_t, pageCount> vertexOffsets{4, 8, 12}, vertexBytes{4, 4, 4};
+            for (unsigned page = 0; page < pageCount; ++page)
+                offsets[page * bindingCount + 3] = membershipOffsets[0][page];
+            gpu.begin();
+            require(mcdr_dx12VanillaBeginFrame(gpu.context, &frame) == 1, "Begin indirect terrain frame");
+            constexpr int clear = 1;
+            constexpr std::array<float, 4> black{};
+            mcdr_dx12BeginRenderPass(gpu.context, &targetTexture, 1, nullptr, &clear, black.data(),
+                nullptr, 0, 0, 0.0, 0, 0, 64, 4);
+            auto prepare = [&] {
+                return mcdr_dx12PrepareTerrainWorkGraphLayerV2(gpu.context, layerProgram, buffers.data(), offsets.data(),
+                    lengths.data(), bindingCount, sectionCounts.data(), capacities.data(), pageCount, 0,
+                    vertices.data(), vertexOffsets.data(), vertexBytes.data());
+            };
+            vertexOffsets[2] = 16;
+            require(!prepare(), "Reject layer vertex range past end");
+            vertexOffsets[2] = 12;
+            auto* layer = prepare();
+            require(layer != nullptr, "Prepare three terrain pages");
+            require(mcdr_dx12SetPipeline(gpu.context, pipeline, 0) == 1, "Bind layer mesh pipeline");
+            require(mcdr_dx12PushDescriptors(gpu.context, nullptr, 0) == 1, "Bind indirect terrain heap");
+            require(mcdr_dx12DrawTerrainWorkGraphLayer(gpu.context, layer) == 1, "Draw mixed layer");
+            mcdr_dx12DestroyTerrainBatch(layer);
+            require(!mcdr_dx12DrawTerrainWorkGraphLayer(gpu.context, layer), "Reject retired layer");
+            mcdr_dx12EndRenderPass(gpu.context);
+            mcdr_dx12CopyTextureToBuffer(gpu.context, targetTexture, 0, 0, 0, 0, 64, 4, pixels, 0);
+            gpu.submitAndWait();
+            const auto colors = gpu.read(pixels, 256);
+            require(colors[66] == UINT32_MAX && colors[82] == UINT32_MAX && colors[98] == 0,
+                "Two live pages drawn at vertex slice positions, empty page skipped");
+            mcdr_dx12DestroyPipeline(pipeline);
+            mcdr_dx12DestroyTerrainWorkGraph(layerProgram);
+            std::cout << "PASS indirect layer: two live pages, one empty page, vertex ranges and retired handle\n";
+        }
+        std::array<std::array<void*, pageCount>, 3> live{};
+        for (unsigned recording = 0; recording < recordings; ++recording) {
+            gpu.begin();
+            auto& batches = live[recording % live.size()];
+            const auto stale = batches.front();
+            for (auto* batch : batches) if (batch) mcdr_dx12DestroyTerrainBatch(batch);
+            mcdr_dx12BeginRenderPass(gpu.context, nullptr, 0, nullptr, nullptr, nullptr,
+                depth, 0, 1, 0.9, 0, 0, width, height);
+            const auto writes = mcdr_dx12TerrainDescriptorWriteCountV1();
+            require(mcdr_dx12PrepareTerrainWorkGraphLayer(gpu.context, program, nullptr, nullptr,
+                nullptr, bindingCount, nullptr, nullptr, 0, 1, nullptr) == 1, "Skip empty terrain layer");
+            for (uint32_t page = 0; page < pageCount; ++page)
+                offsets[page * bindingCount + 3] = membershipOffsets[recording % 2][page];
+            auto shortLengths = lengths;
+            shortLengths[1] -= 4u;
+            require(mcdr_dx12PrepareTerrainWorkGraphLayer(gpu.context, program, buffers.data(), offsets.data(),
+                shortLengths.data(), bindingCount, sectionCounts.data(), capacities.data(), pageCount, 1, batches.data()) == 0,
+                "Reject truncated resident region row");
+            shortLengths = lengths;
+            shortLengths[3] = 4u;
+            require(mcdr_dx12PrepareTerrainWorkGraphLayer(gpu.context, program, buffers.data(), offsets.data(),
+                shortLengths.data(), bindingCount, sectionCounts.data(), capacities.data(), pageCount, 1, batches.data()) == 0,
+                "Reject truncated BFS membership header");
+            require(mcdr_dx12PrepareTerrainWorkGraphLayer(gpu.context, program, buffers.data(), offsets.data(),
+                lengths.data(), bindingCount, sectionCounts.data(), capacities.data(), pageCount, 1, batches.data()) == 1,
+                "Dispatch distinct BFS snapshots against the same stable resident regions");
+            if (recording >= live.size()) {
+                const auto delta = mcdr_dx12TerrainDescriptorWriteCountV1() - writes;
+                require(delta == 0, "Steady descriptor writes in recording " + std::to_string(recording) +
+                    " (writes=" + std::to_string(delta) + ")");
+                require(mcdr_dx12CopyTerrainVisibilityCounts(gpu.context, stale, readback, 0) == 0,
+                    "Reject retired batch generation");
+            }
+            for (uint32_t page = 0; page < pageCount; ++page) {
+                const auto offset = (((hiz ? recordings : 0u) + recording) * pageCount + page) * 8u;
+                require(mcdr_dx12CopyTerrainVisibilityCounts(gpu.context, batches[page], readback, offset) == 1,
+                    "Read resident page " + std::to_string(page));
+            }
+            mcdr_dx12EndRenderPass(gpu.context);
+            gpu.pendingFence = mcdr_dx12Submit(gpu.context);
+            require(gpu.pendingFence != 0, "Submit resident region frame");
+        }
+        for (const auto& retained : live)
+            for (auto* batch : retained) mcdr_dx12DestroyTerrainBatch(batch);
+        mcdr_dx12DestroyTerrainWorkGraph(program);
+    }
+    require(mcdr_dx12WaitForFence(gpu.context, gpu.pendingFence, 60'000'000'000LL) == 1, "Wait resident frames");
+    gpu.pendingFence = 0;
+    require(mcdr_dx12AbortDisplayFrame(gpu.context) == 1, "Retire resident test frame");
+    const auto results = gpu.read(readback, 4 * pageCount * recordings);
+    for (unsigned recording = 0; recording < 2 * recordings; ++recording) {
+        const Words expected{recording < recordings ? 8u : 6u, 0, 3, 0, 0, 0};
+        require(std::equal(expected.begin(), expected.end(), results.begin() + recording * 2 * pageCount),
+            "Verify resident page section slots, dynamic fades and visible counts in frame " + std::to_string(recording));
+    }
+    std::cout << "PASS V6 resident regions with and without Hi-Z: variable counts, independent BFS masks, exact fades, "
+        "two staging offsets, empty layers, zero steady descriptor writes\n";
 }
 
 void checkDepthPyramid(DeviceRun& gpu, const fs::path& shader, const fs::path& args, const fs::path& reports) {
-    const auto source = std::string("#define TERRAIN_HIZ 1\n") + shaderPrefix(0) + readText(shader);
+    const auto source = readShader("shaders/hiz.hlsli") + shaderPrefix(0) + readShader(shader);
     const auto nodes = compile(source, "", "lib_6_9", reports / "hiz-terrain.dxil");
-    const auto argumentSource = readText(args);
+    const auto argumentSource = readShader(args);
     const auto initialize = compile(argumentSource, "InitializeTerrain", "cs_6_9", reports / "hiz-init.dxil");
     const auto finalize = compile(argumentSource, "FinalizeTerrainArguments", "cs_6_9", reports / "hiz-finalize.dxil");
-    const auto reduce = compile(readText(shader.parent_path() / "terrain_depth_pyramid.hlsl"), "ReduceTerrainDepth", "cs_6_9", reports / "hiz-reduce.dxil");
-    const auto grouped = compile("#define TERRAIN_BATCH_SLOTS 4\n" + source, "", "lib_6_9",
+    const auto reduce = compile(readShader(shader.parent_path() / "terrain_depth_pyramid.hlsl"), "ReduceTerrainDepth", "cs_6_9", reports / "hiz-reduce.dxil");
+    const auto grouped = compile(formatShader("shaders/batch-slots.hlsli.in", 4) +
+        readShader("shaders/spatial-regions.hlsli") + source, "", "lib_6_9",
         reports / "hiz-grouped-terrain.dxil");
     auto* program = mcdr_dx12CreateTerrainWorkGraphV2(nodes.data(), static_cast<int>(nodes.size()), initialize.data(),
         static_cast<int>(initialize.size()), finalize.data(), static_cast<int>(finalize.size()), nullptr, 0, 1u << 24,
         reduce.data(), static_cast<int>(reduce.size()));
     require(program != nullptr, "Create Hi-Z terrain program");
-    auto* groupedProgram = mcdr_dx12CreateTerrainWorkGraphV3(grouped.data(), static_cast<int>(grouped.size()),
+    auto* groupedProgram = mcdr_dx12CreateTerrainWorkGraphV5(grouped.data(), static_cast<int>(grouped.size()),
         initialize.data(), static_cast<int>(initialize.size()), finalize.data(), static_cast<int>(finalize.size()),
-        nullptr, 0, 1u << 24, reduce.data(), static_cast<int>(reduce.size()));
+        nullptr, 0, 1u << 24, reduce.data(), static_cast<int>(reduce.size()), 0);
     require(groupedProgram != nullptr, "Create grouped Hi-Z terrain program");
     constexpr int w=63, h=37;
     auto* depth = mcdr_dx12CreateTexture(15, 51, w, h, 1, 1);
@@ -569,10 +817,15 @@ void checkDepthPyramid(DeviceRun& gpu, const fs::path& shader, const fs::path& a
     globals[0] = 2;
     globals[2] = 2;
     auto* twoSectionGlobals = gpu.createBuffer(2 | 4, globals);
-    auto* twoSections = gpu.createBuffer(2 | 4, {0, 0, 0, 1, 0, 0, 0, 0, 0, 0,
-        64, 16, 0, 1, 0, 0, 0, 0, 0, 0});
-    const std::array<void*, 6> groupedBuffers{constants, sections, atlas, twoSectionGlobals, twoSections, unbounded};
-    const std::array<uint64_t, 6> groupedOffsets{}, groupedLengths{256, 40, 16, 256, 80, 16};
+    Words oneRegion(18, 0u);
+    oneRegion[3] = 1;
+    auto* oneSectionWithRegion = gpu.createBuffer(2 | 4, oneRegion);
+    Words twoRegion{0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 64, 16, 0, 1, 0, 0, 0, 0, 0, 0};
+    twoRegion.resize(28, 0u);
+    auto* twoSectionsWithRegion = gpu.createBuffer(2 | 4, twoRegion);
+    const std::array<void*, 6> groupedBuffers{constants, oneSectionWithRegion, atlas, twoSectionGlobals,
+        twoSectionsWithRegion, unbounded};
+    const std::array<uint64_t, 6> groupedOffsets{}, groupedLengths{256, 72, 16, 256, 112, 16};
     const std::array<uint32_t, 2> sectionCounts{1, 2}, capacities{1, 2};
     mcdr_dx12BeginRenderPass(gpu.context, nullptr, 0, nullptr, nullptr, nullptr, depth, 0, 1, 0.9, 0, 0, w, h);
     for (uint32_t group = 0; group < 2; ++group) {
@@ -599,7 +852,7 @@ void checkDepthPyramid(DeviceRun& gpu, const fs::path& shader, const fs::path& a
     std::cout << "PASS grouped terrain ABI: two independent outputs and reusable Hi-Z snapshot\n";
 }
 
-enum class TimingSequence { SingleRecording, PairSubmission };
+enum class TimingSequence { SingleRecording, PairSubmission, HiZRegion };
 
 void timeGraphs(DeviceRun& gpu, const std::array<void*, 2>& programs, const fs::path& directory,
                 TimingSequence sequence) {
@@ -618,15 +871,32 @@ void timeGraphs(DeviceRun& gpu, const std::array<void*, 2>& programs, const fs::
             {4096, 10, false, sparseDirections, sparseExpected}), 65536, 1},
         {"tails-1024x1", std::vector<Section>(1024, {1, 10, false, {2}, {true}}), 1024, 1}
     };
-    if (sequence == TimingSequence::PairSubmission) workloads.pop_back();
-    const auto sequenceName = sequence == TimingSequence::PairSubmission ? "pair-submission" : "single-recording";
+    const bool region = sequence == TimingSequence::HiZRegion;
+    const bool pairSubmission = sequence == TimingSequence::PairSubmission;
+    const char* sequenceName = "single-recording";
+    if (region) {
+        sequenceName = "hiz-region";
+        workloads = {
+            {"occluded", std::vector<Section>(4096, {1, 0, true, {64}, {false}}), 4096, 1},
+            {"visible", std::vector<Section>(4096, {1, 0, true, {64}, {true}}), 4096, 1}
+        };
+        for (auto& test : workloads) {
+            for (size_t section = 0; section < test.sections.size(); ++section)
+                test.sections[section].x = 16 * static_cast<int32_t>(section & 1u);
+        }
+    } else if (pairSubmission) {
+        sequenceName = "pair-submission";
+        workloads.pop_back();
+    }
     std::cout << "TIMING sequence=" << sequenceName << '\n';
-    std::ofstream csv(directory / (sequence == TimingSequence::PairSubmission ? "timings-pairs.csv" : "timings.csv"));
+    const auto timingFile = region ? "timings-hiz-region.csv" : pairSubmission ? "timings-pairs.csv" : "timings.csv";
+    std::ofstream csv(directory / timingFile);
     std::ofstream lifecycle(directory / (std::string(sequenceName) + "-lifecycle.csv"));
     lifecycle << "workload,round,recording_ordinal,first_version,old_query,new_query,completed_fence\n";
     csv << "workload,round,version,gpu_ticks,gpu_us\n";
     for (const auto& test : workloads) {
-        const auto input = buildInput(test, 1);
+        auto input = buildInput(test, 1);
+        if (region) appendRegionBounds(input, test);
         Words globals(64, 0u);
         globals[0] = test.capacity;
         globals[1] = test.cullEnabled;
@@ -641,43 +911,58 @@ void timeGraphs(DeviceRun& gpu, const std::array<void*, 2>& programs, const fs::
         auto* upload = gpu.createBuffer(2 | 4, initial);
         auto* output = gpu.createBuffer(1024 | 4 | 8, initial);
         const auto bytes = static_cast<uint64_t>(initial.size() * 4);
-        const std::array<mcdr_object*, 4> bindings{constants, candidates, atlas, output};
-        const std::array<uint64_t, 4> offsets{};
-        const std::array<uint64_t, 4> lengths{globals.size() * 4, input.candidates.size() * 4,
-            input.atlas.size() * 4, bytes};
-        alignas(16) const std::array<uint32_t, 4> record{
+        // A uniform 16x16 depth level and its complete mip chain.
+        Words depth;
+        if (region) {
+            depth.resize(128u + 256u + 64u + 16u + 4u + 1u,
+                std::bit_cast<uint32_t>(test.name == "occluded" ? 0.9f : 0.1f));
+            depth[0] = depth[1] = 16u;
+            depth[2] = 16u * sizeof(uint32_t);
+        }
+        auto* pyramid = region ? gpu.createBuffer(2 | 4, depth) : nullptr;
+        const uint32_t bindingCount = region ? 5u : 4u;
+        const std::array<mcdr_object*, 5> bindings{constants, candidates, atlas, output, pyramid};
+        const std::array<uint64_t, 5> offsets{};
+        const std::array<uint64_t, 5> lengths{globals.size() * 4, input.candidates.size() * 4,
+            input.atlas.size() * 4, bytes, depth.size() * 4};
+        alignas(16) const std::array<uint32_t, 8> sectionRecord{
             (static_cast<uint32_t>(test.sections.size()) + 63u) / 64u, 1u, 1u,
-            static_cast<uint32_t>(test.sections.size())};
+            static_cast<uint32_t>(test.sections.size()), test.capacity, 0u, 0u, 0u};
+        alignas(16) auto regionRecord = sectionRecord;
+        regionRecord[0] = (sectionRecord[0] + 63u) / 64u;
+        const uint32_t recordBytes = region ? 32u : 16u;
         auto* pool = mcdr_dx12CreateQueryPool(samples * 4);
         require(pool != nullptr, "Create timestamp query pool");
         gpu.queryPools.push_back(pool);
-        for (const auto* program : programs) {
+        for (size_t version = 0; version < programs.size(); ++version) {
             gpu.begin();
             require(mcdr_dx12CopyBufferChecked(gpu.context, upload, 0, output, 0, bytes) == 1, "Warmup initialize");
-            require(mcdr_dx12DispatchWorkGraph(gpu.context, const_cast<void*>(program), record.data(), 1, 16,
-                bindings.data(), offsets.data(), lengths.data(), 4) == 1, "Warmup dispatch");
+            const auto& record = region && version == 1 ? regionRecord : sectionRecord;
+            require(mcdr_dx12DispatchWorkGraph(gpu.context, programs[version], record.data(), 1, recordBytes,
+                bindings.data(), offsets.data(), lengths.data(), bindingCount) == 1, "Warmup dispatch");
             gpu.submitAndWait();
         }
-        if (sequence == TimingSequence::SingleRecording) gpu.begin();
+        if (!pairSubmission) gpu.begin();
         for (uint32_t round = 0; round < samples; ++round) {
-            if (sequence == TimingSequence::PairSubmission) gpu.begin();
+            if (pairSubmission) gpu.begin();
             for (uint32_t position = 0; position < 2; ++position) {
                 const auto version = (round + position) % 2;
                 const auto query = static_cast<int32_t>((round * 2 + version) * 2);
                 require(mcdr_dx12CopyBufferChecked(gpu.context, upload, 0, output, 0, bytes) == 1, "Timed initialize");
                 mcdr_dx12WriteTimestamp(gpu.context, pool, query);
-                require(mcdr_dx12DispatchWorkGraph(gpu.context, programs[version], record.data(), 1, 16,
-                    bindings.data(), offsets.data(), lengths.data(), 4) == 1, "Timed dispatch");
+                const auto& record = region && version == 1 ? regionRecord : sectionRecord;
+                require(mcdr_dx12DispatchWorkGraph(gpu.context, programs[version], record.data(), 1, recordBytes,
+                    bindings.data(), offsets.data(), lengths.data(), bindingCount) == 1, "Timed dispatch");
                 mcdr_dx12WriteTimestamp(gpu.context, pool, query + 1);
             }
-            if (sequence == TimingSequence::PairSubmission) {
+            if (pairSubmission) {
                 gpu.submitAndWait();
                 lifecycle << test.name << ',' << round << ',' << gpu.recordingOrdinal << ','
                     << (round % 2 == 0 ? "old" : "new") << ',' << round * 4 << ',' << round * 4 + 2
                     << ',' << gpu.completedFence << '\n';
             }
         }
-        if (sequence == TimingSequence::SingleRecording) gpu.submitAndWait();
+        if (!pairSubmission) gpu.submitAndWait();
         std::array<int64_t, samples * 4> timestamps{};
         require(mcdr_dx12ReadQueryValues(pool, 0, static_cast<int32_t>(timestamps.size()), timestamps.data()) == 1,
             "Read timestamp values");
@@ -708,14 +993,7 @@ void timeGraphs(DeviceRun& gpu, const std::array<void*, 2>& programs, const fs::
 }
 
 void measureWaveWidth(DeviceRun& gpu, const fs::path& directory) {
-    const std::string source = R"(
-RWByteAddressBuffer result : register(u0);
-struct Record { uint unused; };
-[Shader("node")][NodeLaunch("broadcasting")][NodeIsProgramEntry]
-[NodeDispatchGrid(1,1,1)][NumThreads(64,1,1)]
-void Entry(DispatchNodeInputRecord<Record> input, uint thread : SV_GroupIndex) {
-    result.Store(thread * 4u, WaveGetLaneCount());
-})";
+    const auto source = readShader("shaders/wave-width.hlsl");
     const auto dxil = compile(source, "", "lib_6_9", directory / "wave-width.dxil");
     auto* program = gpu.createProgram(dxil, "WaveWidth", "Entry", 4, {2, 0, 0});
     const Words empty(64, 0);
@@ -755,7 +1033,7 @@ int main(int argumentCount, char** arguments) {
             const fs::path directory(arguments[4]);
             if (!pairsOnly) measureWaveWidth(gpu, directory);
             const std::array<std::string, 2> versions{"old", "new"};
-            const std::array<std::string, 2> sources{readText(arguments[2]), readText(arguments[1])};
+            const std::array<std::string, 2> sources{readShader(arguments[2]), readShader(arguments[1])};
             const Section mixed{129, 10, false, {1, 2, 64, 128, 0}, {false, true, true, true, false}};
             std::vector<Case> cases;
             for (const auto count : {0u, 1u, 63u, 64u, 65u, 129u}) {
@@ -809,12 +1087,7 @@ int main(int argumentCount, char** arguments) {
             }
             if (!pairsOnly) {
                 // Rotate world X into view Y. Offset clip Y to put the upper plane at relative X=24.
-                const std::string camera =
-                    "#define TERRAIN_CAMERA_BLOCK int3(30000000,0,0)\n"
-                    "#define TERRAIN_CAMERA_OFFSET float3(0,0,0)\n"
-                    "#define TERRAIN_MODEL_VIEW float4x4(0,1,0,0,-1,0,0,0,0,0,1,0,0,0,0,1)\n"
-                    "#define TERRAIN_PROJECTION float4x4(.03125,0,0,0,0,.03125,0,0,0,0,1,0,0,.25,0,1)\n"
-                    "#define TERRAIN_BACKFACE_CULL 0\n";
+                const auto camera = readShader("shaders/rotated-camera.hlsli");
                 const auto dxil = compile(camera + sources[1], "", "lib_6_9", directory / "rotated.dxil");
                 auto* program = gpu.createProgram(dxil, "Terrain", "SectionEntry", 16,
                     {0, 8, 0, 1, 15, 0, 1, 16, 0, 2, 0, 0});
@@ -828,14 +1101,14 @@ int main(int argumentCount, char** arguments) {
                 auto source = shaderPrefix(1) + sources[1];
                 const auto target = source.find("void MeshletRange(");
                 require(target != std::string::npos, "Find MeshletRange for offline WaveSize attribute");
-                source.insert(target, "[WaveSize(" + std::to_string(width) + ")]\n");
+                source.insert(target, formatShader("shaders/wave-size.hlsli.in", width));
                 const auto stem = "new-offline-wave" + std::to_string(width);
                 std::ofstream(directory / (stem + ".hlsl"), std::ios::binary) << source;
                 compile(source, "", "lib_6_9", directory / (stem + ".dxil"));
                 std::cout << "PASS offline WaveSize(" << width << ") compile; not dispatched.\n";
             }
             if (!pairsOnly) {
-                const auto argumentSource = readText(arguments[3]);
+                const auto argumentSource = readShader(arguments[3]);
                 compile(argumentSource, "InitializeTerrain", "cs_6_9", directory / "initialize.dxil");
                 compile(argumentSource, "FinalizeTerrainArguments", "cs_6_9", directory / "finalize.dxil");
                 std::cout << "PASS production argument compute entries compile. "
@@ -847,7 +1120,19 @@ int main(int argumentCount, char** arguments) {
                 checkTerrainPageRelocation();
                 checkGroupedPages(gpu, sources[1], directory);
                 checkPageTable(sources[1], arguments[3], directory);
+                checkResidentRegionPages(sources[1], arguments[3], directory);
                 checkDepthPyramid(gpu, arguments[1], arguments[3], directory);
+                const auto hizSource = formatShader("shaders/batch-slots.hlsli.in", 1) + readShader("shaders/hiz.hlsli") +
+                    shaderPrefix(0, CameraProjection::Depth) + sources[1];
+                std::array<void*, 2> hizPrograms{};
+                for (uint32_t variant = 0; variant < hizPrograms.size(); ++variant) {
+                    const auto source = (variant == 1 ? readShader("shaders/spatial-regions.hlsli") : "") + hizSource;
+                    auto dxil = compile(source, "", "lib_6_9",
+                        directory / (variant == 0 ? "hiz-section-timing.dxil" : "hiz-region-timing.dxil"));
+                    hizPrograms[variant] = gpu.createProgram(dxil, "Terrain", "SectionEntry", 32,
+                        {0, 8, 0, 1, 15, 0, 1, 16, 0, 2, 0, 0, 1, 17, 0});
+                }
+                timeGraphs(gpu, hizPrograms, directory, TimingSequence::HiZRegion);
             }
             timeGraphs(gpu, timedPrograms, directory,
                 pairsOnly ? TimingSequence::PairSubmission : TimingSequence::SingleRecording);

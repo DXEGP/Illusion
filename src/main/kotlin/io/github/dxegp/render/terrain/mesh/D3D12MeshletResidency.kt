@@ -142,7 +142,8 @@ class D3D12MeshletResidency : AutoCloseable {
             while (capacity < bytes) capacity *= 2
             capacity = minOf(capacity, Int.MAX_VALUE - 15L)
             val replacement = MeshletBufferGeneration(
-                D3D12GpuBuffer(GpuBuffer.USAGE_COPY_DST, capacity, "terrain meshlet descriptors"))
+                D3D12GpuBuffer(GpuBuffer.USAGE_COPY_DST or D3D12GpuBuffer.USAGE_TERRAIN_RAW_SRV,
+                    capacity, "terrain meshlet descriptors"))
             try {
                 replacement.retainRead(staging)
                 upload(ctx, staging, replacement.buffer, 0, live, bytes)

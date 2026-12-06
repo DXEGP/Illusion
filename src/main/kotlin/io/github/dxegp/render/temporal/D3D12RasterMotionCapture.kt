@@ -389,7 +389,7 @@ object D3D12RasterMotionCapture {
         scope = null
         if (geometryFrame() == null) return
         val setup = (submit.renderType() as RenderTypeMotionAccessor).illusionMotionState()
-        if ((setup as RenderSetupMotionAccessor).illusionMotionLayering().modifier != null) {
+        if (RenderSetupMotionAccessor::class.java.cast(setup).illusionMotionLayering().modifier != null) {
             invalidateMotion()
             return
         }

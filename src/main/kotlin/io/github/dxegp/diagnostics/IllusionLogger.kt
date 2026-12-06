@@ -103,6 +103,10 @@ object IllusionLogger {
         LOGGER.warn(message)
     }
 
+    fun errorMessage(message: String) {
+        LOGGER.error(message)
+    }
+
     @JvmStatic
     fun warnFormat(format: String, vararg args: Any?) {
         LOGGER.warn(format.format(*args))

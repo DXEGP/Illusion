@@ -1,5 +1,8 @@
 package io.github.dxegp.diagnostics
 
+import com.sun.management.ThreadMXBean
+import io.github.dxegp.config.D3D12Settings
+import io.github.dxegp.d3d12.device.isD3D12BackendActive
 import io.github.dxegp.d3d12.shader.D3D12StackSampler
 import java.lang.management.ManagementFactory
 import java.util.Locale
@@ -81,6 +84,61 @@ object D3D12RenderProf {
     private var gcCountBase = -1L
     private var gcTimeBase = -1L
 
+    private val allocationBean: ThreadMXBean? by lazy(LazyThreadSafetyMode.NONE) {
+        val bean = ManagementFactory.getThreadMXBean() as? ThreadMXBean
+        if (bean == null || !bean.isThreadAllocatedMemorySupported) {
+            IllusionLogger.warnMessage("JVM allocation counting unavailable")
+            null
+        } else {
+            try {
+                if (!bean.isThreadAllocatedMemoryEnabled) bean.isThreadAllocatedMemoryEnabled = true
+                bean
+            } catch (failure: SecurityException) {
+                IllusionLogger.warnMessage("JVM allocation counting denied")
+                null
+            }
+        }
+    }
+    private var frameAllocationStart = -1L
+    private var sampledAllocationFrames = 0
+    private var sampledAllocationBytes = 0L
+    private var maxFrameAllocation = 0L
+
+    private fun beginAllocationSample() {
+        frameAllocationStart = -1L
+        if (D3D12Settings.frameJvmAllocations && isD3D12BackendActive()) {
+            frameAllocationStart = allocationBean?.currentThreadAllocatedBytes ?: -1L
+        }
+        if (frameAllocationStart < 0L && sampledAllocationFrames != 0) resetAllocationSamples()
+    }
+
+    private fun endAllocationSample() {
+        val start = frameAllocationStart
+        if (start < 0L) return
+        frameAllocationStart = -1L
+        val end = allocationBean?.currentThreadAllocatedBytes ?: -1L
+        if (end < start) {
+            resetAllocationSamples()
+            return
+        }
+        val bytes = end - start
+        sampledAllocationBytes += bytes
+        maxFrameAllocation = maxOf(maxFrameAllocation, bytes)
+        if (++sampledAllocationFrames == INTERVAL) {
+            IllusionLogger.infoMessage(
+                "JVM alloc: ${sampledAllocationBytes / INTERVAL} B/frame" +
+                    " (max $maxFrameAllocation, $INTERVAL frames)"
+            )
+            resetAllocationSamples()
+        }
+    }
+
+    private fun resetAllocationSamples() {
+        sampledAllocationFrames = 0
+        sampledAllocationBytes = 0L
+        maxFrameAllocation = 0L
+    }
+
     internal fun recordIndexedDraw(started: Long) {
         if (started == 0L) return
         indexedDrawCalls++
@@ -125,6 +183,7 @@ object D3D12RenderProf {
     /** 帧首：累计相邻帧起始的时间差（即真实 frameInterval）。 */
     @JvmStatic
     fun frameStart() {
+        beginAllocationSample()
         if (!ENABLED) {
             return
         }
@@ -142,6 +201,7 @@ object D3D12RenderProf {
 
     @JvmStatic
     fun frameEnd() {
+        endAllocationSample()
         if (!ENABLED) {
             return
         }

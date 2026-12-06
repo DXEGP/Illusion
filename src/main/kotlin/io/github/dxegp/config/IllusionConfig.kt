@@ -134,6 +134,10 @@ object IllusionConfig {
 
     val DEBUG_LAYER: ModConfigSpec.BooleanValue
 
+    val FRAME_CALL_COUNTERS: ModConfigSpec.BooleanValue
+
+    val FRAME_JVM_ALLOCATIONS: ModConfigSpec.BooleanValue
+
     val PROFILING: ModConfigSpec.BooleanValue
 
     /** `[debug] skipGlSwap` — make the GL surface's `present()` a no-op. */
@@ -570,6 +574,16 @@ object IllusionConfig {
             .translation("dxr_mc.configuration.debug.debugLayer")
             .gameRestart()
             .define("debugLayer", false)
+
+        FRAME_CALL_COUNTERS = BUILDER
+            .comment("Count MCDR's D3D12 calls and report averages every 300 presents.")
+            .translation("dxr_mc.configuration.debug.frameCallCounters")
+            .define("frameCallCounters", false)
+
+        FRAME_JVM_ALLOCATIONS = BUILDER
+            .comment("Report render-thread JVM allocations every 300 frames at INFO level.")
+            .translation("dxr_mc.configuration.debug.frameJvmAllocations")
+            .define("frameJvmAllocations", false)
 
         PROFILING = BUILDER
             .comment(

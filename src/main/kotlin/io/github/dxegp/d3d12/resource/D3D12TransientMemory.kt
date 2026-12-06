@@ -8,7 +8,8 @@ import io.github.dxegp.diagnostics.IllusionLogger
 import java.nio.ByteBuffer
 import java.util.IdentityHashMap
 
-class D3D12TransientMemory(private val ctx: Long, private val ensureListOpen: Runnable) : TransientMemory {
+class D3D12TransientMemory(private val ctx: Long, private val ensureListOpen: Runnable,
+    private val beforeCopy: Runnable = Runnable {}) : TransientMemory {
     private var closed = false
     private val buffers = SubmissionRetirement<D3D12GpuBuffer>(::isComplete) { it.close() }
     private val originalDrawReads = SubmissionRetirement<AutoCloseable>(::isComplete) { it.close() }
@@ -79,25 +80,25 @@ class D3D12TransientMemory(private val ctx: Long, private val ensureListOpen: Ru
         usage: @GpuBuffer.Usage Int, minimumAllocation: Long, elementSize: Long): GpuBufferSlice {
         val total = totalBytes(data)
         require(total > 0L) { "Cannot upload zero bytes" }
-        return writeIntoStagingBlock(total, alignment, minimumAllocation) { destination ->
+        return writeIntoStagingBlock(total, alignment, minimumAllocation, 0) { destination ->
             for (buffer in data) destination.put(buffer.duplicate())
             total
         }.getOrThrow().first
     }
 
     @Suppress("NOTHING_TO_INLINE")
-    internal inline fun writeIntoStagingBlock(total: Long, alignment: Long,
+    internal inline fun writeIntoStagingBlock(total: Long, alignment: Long, extraUsage: Int = 0,
         crossinline write: (ByteBuffer) -> Long): Result<Pair<GpuBufferSlice, Long>> =
-        writeIntoStagingBlock(total, alignment, 0L, write)
+        writeIntoStagingBlock(total, alignment, 0L, extraUsage, write)
 
     @Suppress("NOTHING_TO_INLINE")
-    private inline fun writeIntoStagingBlock(total: Long, alignment: Long, minimumAllocation: Long,
+    private inline fun writeIntoStagingBlock(total: Long, alignment: Long, minimumAllocation: Long, extraUsage: Int,
         crossinline write: (ByteBuffer) -> Long): Result<Pair<GpuBufferSlice, Long>> {
         beginAllocation()
         var attempt = 0
         while (true) {
             val allocation = staging.allocate(total, SubmissionUploadArena.commonAlignment(alignment, 512L),
-                GpuBuffer.USAGE_MAP_WRITE or GpuBuffer.USAGE_COPY_SRC, minimumAllocation)
+                GpuBuffer.USAGE_MAP_WRITE or GpuBuffer.USAGE_COPY_SRC or extraUsage, minimumAllocation)
             if (total > 0L) uploadAllocations.retain(allocation.resource.registerUploadAllocation(allocation.offset, total))
             val view = try {
                 allocation.resource.map(allocation.offset, total, false, true)
@@ -124,6 +125,7 @@ class D3D12TransientMemory(private val ctx: Long, private val ensureListOpen: Ru
         require(total > 0L) { "Cannot upload zero bytes" }
         val source = uploadStaging(data, alignment, usage, minimumAllocation, elementSize)
         val destination = allocateGpu(total, alignment, usage, minimumAllocation, elementSize)
+        beforeCopy.run()
         check(MCDR_ABI.D3D12CopyBufferChecked(ctx, (source.buffer() as D3D12GpuBuffer).handle(), source.offset(),
             (destination.buffer() as D3D12GpuBuffer).handle(), destination.offset(), total)) {
             "GPU upload recording failed: ${MCDR_ABI.D3D12LastError()}"

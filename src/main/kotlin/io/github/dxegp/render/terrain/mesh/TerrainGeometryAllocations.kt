@@ -45,8 +45,11 @@ class TerrainGeometryAllocations(private val lock: ReentrantLock) {
         val capacity: Long,
         val generation: Long,
     ) {
+        // Accessed only while holding the extraction collector monitor.
+        internal var extractionRead: D3D12MeshDrawCapture.ExtractionRead? = null
         internal var references = 0
-        internal var retired = false
+        // An unpublished or fully released range cannot acquire its first reader.
+        internal var retired = true
 
         fun retainRead(): ReadLease = owner.retainRead(this)
 
@@ -99,6 +102,14 @@ class TerrainGeometryAllocations(private val lock: ReentrantLock) {
             return (buffers.vertex as? D3D12TerrainVertexBuffer)?.compactAllocation(mesh)
         }
 
+        internal fun captureResident(mesh: SectionMesh, layer: ChunkSectionLayer, draw: SectionMesh.SectionDraw,
+            sectionNode: Long, fade: Float, extraction: D3D12MeshDrawCapture.ResidentExtraction): Boolean {
+            check(lock.isHeldByCurrentThread) { "Terrain extraction must hold dispatcher copyLock" }
+            val buffers = layers[layer.ordinal] ?: return false
+            if (draw.hasCustomIndexBuffer() && buffers.index?.getAllocation(mesh) == null) return false
+            return (buffers.vertex as? D3D12TerrainVertexBuffer)?.captureResident(mesh, draw, sectionNode, fade, extraction) == true
+        }
+
         fun captureReads(mesh: SectionMesh, layer: ChunkSectionLayer,
             slice: SectionRenderDispatcher.RenderSectionBufferSlice, customIndexBytes: Long): List<Allocation>? {
             if (slice.vertexBuffer() !is D3D12GpuBuffer) return null
@@ -142,6 +153,7 @@ class TerrainGeometryAllocations(private val lock: ReentrantLock) {
             byteLength, allocation.size, nextGeneration.incrementAndGet())
         allocations[allocation] = fact
         heap.allocations[allocation] = fact
+        fact.retired = false
         fact
     }
 
@@ -198,7 +210,7 @@ class TerrainGeometryAllocations(private val lock: ReentrantLock) {
     }
 
     private fun incrementRead(allocation: Allocation) {
-        if (allocation.retired && allocation.references == 0 || allocations[allocation.allocation] !== allocation) {
+        if (allocation.retired && allocation.references == 0) {
             throw TerrainGeometryReadFailure.RetiredAllocation("Terrain allocation ${allocation.generation} has retired")
         }
         allocation.references = Math.incrementExact(allocation.references)

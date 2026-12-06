@@ -93,16 +93,24 @@ open class D3D12VideoSettingsContent {
 
         return D3D12VideoSettingsPage(
             translatable("dxr_mc.video.tab.quality"),
-            listOfNotNull(
-                D3D12VideoSettingsEntry.Heading(translatable("dxr_mc.video.group.preset")),
-                D3D12VideoSettingsEntry.Setting(options.graphicsPreset()),
-                D3D12VideoSettingsEntry.Heading(Component.empty()),
-                D3D12VideoSettingsEntry.Heading(Component.translatable("$MODID.video.group.quality")),
-            ) + quality.map { D3D12VideoSettingsEntry.Setting(it) } + listOfNotNull(
-                D3D12VideoSettingsEntry.Heading(Component.empty()),
-                D3D12VideoSettingsEntry.Heading(translatable("dxr_mc.video.group.extra")),
-                D3D12VideoSettingsEntry.Setting(D3D12AntiAliasing.option()),
-            ),
+            buildList {
+                addAll(
+                    listOfNotNull(
+                        D3D12VideoSettingsEntry.Heading(translatable("dxr_mc.video.group.preset")),
+                        D3D12VideoSettingsEntry.Setting(options.graphicsPreset()),
+                        D3D12VideoSettingsEntry.Heading(Component.empty()),
+                        D3D12VideoSettingsEntry.Heading(Component.translatable("$MODID.video.group.quality")),
+                    )
+                )
+                addAll(quality.map { D3D12VideoSettingsEntry.Setting(it) })
+                addAll(
+                    listOfNotNull(
+                        D3D12VideoSettingsEntry.Heading(Component.empty()),
+                        D3D12VideoSettingsEntry.Heading(translatable("dxr_mc.video.group.extra")),
+                        D3D12VideoSettingsEntry.Setting(D3D12AntiAliasing.option()),
+                    )
+                )
+            },
         )
     }
 

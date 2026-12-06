@@ -1,3 +1,46 @@
+#ifdef TERRAIN_LAYER_INDIRECT
+cbuffer TerrainLayerGlobals : register(b9) {
+    uint terrainPageCount;
+    uint terrainCommandCapacity;
+};
+RWByteAddressBuffer terrainArguments : register(u1);
+
+[numthreads(64, 1, 1)]
+void InitializeTerrainLayer(uint3 thread : SV_DispatchThreadID) {
+    uint pageIndex = thread.x;
+    if (pageIndex == 0u) terrainArguments.Store(0u, 0u);
+    if (pageIndex >= terrainPageCount) return;
+    TerrainPageMeta page = loadTerrainPageMeta(pageIndex);
+    RWByteAddressBuffer visible = ResourceDescriptorHeap[NonUniformResourceIndex(page.indices.w)];
+    visible.Store4(page.offsets.w, uint4(0u, 0u, page.sectionCount, page.meshletCapacity));
+    visible.Store4(page.offsets.w + 16u, uint4(0u, 0u, 0u, 0u));
+}
+
+[numthreads(64, 1, 1)]
+void FinalizeTerrainLayerArguments(uint3 thread : SV_DispatchThreadID) {
+    uint pageIndex = thread.x;
+    const uint meshletsPerCommand = 4194048u;
+    uint total = 0u;
+    if (pageIndex < terrainPageCount) {
+        TerrainPageMeta page = loadTerrainPageMeta(pageIndex);
+        RWByteAddressBuffer visible = ResourceDescriptorHeap[NonUniformResourceIndex(page.indices.w)];
+        uint2 header = visible.Load2(page.offsets.w);
+        if (header.y == 0u) total = min(header.x, page.meshletCapacity);
+    }
+    uint slots = (total + meshletsPerCommand - 1u) / meshletsPerCommand;
+    uint waveSlots = WaveActiveSum(slots);
+    uint first = 0u;
+    if (WaveIsFirstLane() && waveSlots != 0u) terrainArguments.InterlockedAdd(0u, waveSlots, first);
+    uint command = WaveReadLaneFirst(first) + WavePrefixSum(slots);
+    for (uint slice = 0u; slice < slots && command + slice < terrainCommandCapacity; ++slice) {
+        uint base = slice * meshletsPerCommand;
+        uint count = min(total - base, meshletsPerCommand);
+        uint offset = 4u + (command + slice) * 20u;
+        terrainArguments.Store4(offset, uint4(pageIndex, base, min(count, 256u), (count + 255u) / 256u));
+        terrainArguments.Store(offset + 16u, 1u);
+    }
+}
+#else
 cbuffer TerrainGlobals : register(b8) {
     uint terrainCapacity;
     uint terrainCullEnabled;
@@ -32,3 +75,4 @@ void FinalizeTerrainArguments(uint3 thread : SV_DispatchThreadID) {
     uint height = count == 0u ? 1u : (count + 255u) / 256u;
     terrainArguments.Store4(slice * 16u, uint4(base, width, height, 1u));
 }
+#endif

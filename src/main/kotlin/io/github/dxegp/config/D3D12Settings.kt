@@ -30,6 +30,8 @@ object D3D12Settings {
         val meshQuads: Int,
         val dumpHlsl: Boolean,
         val debugLayer: Boolean,
+        val frameCallCounters: Boolean,
+        val frameJvmAllocations: Boolean,
         val profiling: Boolean,
         val skipGlSwap: Boolean,
         val asyncRenderThread: Boolean,
@@ -92,6 +94,8 @@ object D3D12Settings {
     val dumpHlsl: Boolean get() = snapshot().dumpHlsl
 
     val debugLayer: Boolean get() = snapshot().debugLayer
+    val frameCallCounters: Boolean get() = snapshot().frameCallCounters
+    val frameJvmAllocations: Boolean get() = snapshot().frameJvmAllocations
 
     val profiling: Boolean get() = snapshot().profiling
 
@@ -138,6 +142,7 @@ object D3D12Settings {
         val s = snapshot()
         val wanted = buildString {
             append(s.debugLayer).append('|')
+            append(s.frameCallCounters).append('|')
             append(s.profiling).append('|')
             append(s.dlssImplementation).append('|')
             append(s.reflexFrameLimitUs).append('|')
@@ -151,6 +156,7 @@ object D3D12Settings {
         if (wanted == pushed) return
         pushed = wanted
         IllusionLogger.pushNative()
+        MCDR_ABI.D3D12SetFrameCallCounters(s.frameCallCounters)
         MCDR_ABI.D3D12SetEnvironment("DX12_DEBUG_LAYER", if (s.debugLayer) "1" else null)
         MCDR_ABI.D3D12SetEnvironment("DX12_PROF", if (s.profiling) "1" else null)
         MCDR_ABI.D3D12SetEnvironment(
@@ -223,6 +229,8 @@ object D3D12Settings {
                 },
             debugLayer = config(false) { IllusionConfig.DEBUG_LAYER.get() } ||
                 legacy("debugLayer") { System.getenv("DX12_DEBUG_LAYER") == "1" },
+            frameCallCounters = config(false) { IllusionConfig.FRAME_CALL_COUNTERS.get() },
+            frameJvmAllocations = config(false) { IllusionConfig.FRAME_JVM_ALLOCATIONS.get() },
             profiling = config(false) { IllusionConfig.PROFILING.get() } ||
                 legacy("profiling") {
                     System.getenv("DX12_PROF") == "1" || System.getenv("D3D12_LOG_VERBOSE") == "1"

@@ -41,7 +41,11 @@ internal class D3D12BindingPacket(private val layout: D3D12BindingLayout) {
     val lengths = LongArray(entries.size)
     val texelFormats = IntArray(entries.size) {
         val entry = entries[it]
-        if (entry.rawBuffer) -1 else entry.texelBufferFormat?.ordinal ?: 0
+        when {
+            entry.rawBuffer -> -1
+            entry.type == D3D12BindGroupEntry.Type.TEXEL_BUFFER -> requireNotNull(entry.texelBufferFormat).ordinal
+            else -> 0
+        }
     }
     val views = LongArray(entries.size)
 

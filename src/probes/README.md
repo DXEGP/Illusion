@@ -7,6 +7,7 @@
 - `compilation/run.ps1`：编译缓存键、失败重试、容量、版本撤销和预热产物清理。
 - `terrain_atlas/run.ps1`：图集扩容、提交后退休和失败替换的资源所有权。
 - [地形验证工作流](terrain_validation/README.md)：命令分段与图集检查、PIX 采样、真实帧时间对照和实机覆盖范围。
+- [地形模组兼容性](terrain_compat/README.md) 检查同层混合几何的来源和索引，以及 RenderPearl 回调的顺序与实际绘制。
 - `vanilla_scheduler/main.cpp`：真实 scheduler header 的重复读取前沿、分离 mip 依赖、RAW/WAR/WAW、UAV 顺序、版本与 plan 复用；独立编译方式见同目录 README。
 - `workgraph_reuse/run.ps1`：真实 C ABI/GPU 的未提交初始化撤销、End/Begin 同 fence 序号复用、同录制重复 dispatch、两个在途 context 与提交前销毁 program；不启动游戏或采集画面。
 - `dlaa_replay/run.ps1`：通过真实 MCDR/Streamline 重放已采集的颜色、深度与运动；`-Preset 10/11/12/13` 分别选择 J/K/L/M，默认 11。`-Mode Sequence` 连续重放，`SequenceResetHistory` 逐帧重置历史，`SequenceLinearColor` 使用线性 RGBA32_FLOAT 输入/输出，`SequencePreparedLdr` 提供相同 prepared 路径的 RGBA8 控制组。脚本及报告保留采样、模型覆盖和 Present 条件，不代替游戏内动态确认。

@@ -21,6 +21,10 @@ JSON/manifest 归 shader 业务适配层所有，FFM 只传输数据。必需资
 
 FFM 不读取业务配置。JVM 计时开关由诊断域的 `RenderProfiling.enabled` 读取，命令和批次路径保留动态配置读取；配置到 native 的发布仍由 `D3D12Settings.pushToNative()` 显式执行。
 
+命令录制、复制、draw、dispatch 和 present 的高频 FFM 入口在 `MCDR_ABI` 首次初始化时绑定必需导出，并将 `MethodHandle` 保存为 JVM 的 `static final` 字段。绑定或 ABI 核对失败时由 `unavailableReason()` 报告原因。调用使用 `invokeExact` 和 `int`、`long` 等 JVM primitive 签名。可选导出按各自入口的不可用分支处理。
+
+发布 JAR 的核心类由 `compileReleaseKotlin` 和 `compileReleaseJava` 编译。发布 Kotlin 编译省去编译器自动生成的参数、平台调用结果和接收者空值检查。ABI、参数范围等显式校验继续执行。开发客户端和测试仍使用带自动检查的常规 Kotlin 编译。可用 `javap -c -p -classpath build/intermediates/illusion-core.jar io.github.dxegp.d3d12.ffi.MCDR_ABI` 检查发布类。
+
 `jar` 和 `jarALL` 都从 `MCDR/vcpkg_installed/x64-windows/x64-windows` 打包 `bin/dxcompiler.dll`、`bin/dxil.dll` 和 `share/directx-dxc/copyright`。缺文件时 Gradle 停止打包。三份资源随 `vendor/manifest.txt` 放在内嵌核心 JAR，启动时解到 `dxrmc/`，与 `MCDR.dll` 同目录。解包逐字节比对，内容不同就替换旧文件。DXC 的两份 DLL 都成功解包后才加载 MCDR。
 
 ## 1 三层结构
@@ -102,7 +106,11 @@ VRS 的候选输出与两份列主序 clip 映射仍在调用内复制，`pipeli
 
 `mcdr_dx12MultiDrawBound` 为新增必需导出，沿用现有 40 字节 `mcdr_binding_slot`，不修改结构体布局。draw 参数统一使用 first/count/base 三元组；共享绑定、覆盖槽索引和逐 draw 完整覆盖绑定在调用内消费。Kotlin 分别使用四个独立 scratch 槽编码参数、共享绑定、覆盖索引和覆盖绑定，任一槽扩容不使其他槽失效；大目标、高对齐或嵌套调用改由同一次调用的 confined arena 持有。native 保序录制，使用原有 descriptors/draw 入口，失败不重放已录制命令；调用返回后不保留宿主数组。新 JVM 需要包含此符号的当前 DLL，版本号相同的旧产物仍不可混用。
 
-`mcdr_dx12VanillaBeginRasterPass(context, tokenOut)` 是当前 JVM 的另一个必需导出。调用发生于成功的 native `BeginRenderPass` 之后，native 从实际附件范围和当前帧冻结的 `resourceVersion` 创建父声明。成功返回 `1` 并写入非空 token，JVM 在 `EndRenderPass` 后通过现有 finish 入口结算；失败沿用 abort/reset 和唯一 native 错误出口。空附件集合也有有效父声明。
+`mcdr_dx12VanillaBeginRasterPass(context, tokenOut)` 紧接 native `BeginRenderPass`。native 从实际附件范围和当前帧冻结的 `resourceVersion` 创建父声明，空附件集合也会取得 token。
+
+ABI 37 提供 `mcdr_dx12ReplayRenderPassV1`。JVM 编码器复用堆外缓冲，依次写入管线、视口、裁剪、顶点和索引输入、描述符、push constants 及普通绘制。每条命令以两个 32 位值存放 opcode 和载荷字节数，头部和载荷从 8 字节边界开始。native 在调用内读取数据，并使用原有入口录制 D3D12 命令。绘制录制完成后，native 持有使用过的资源直到 fence 退休。
+
+普通 pass 用一次 END 回放尾段、处理附件并结算声明。Work Graph、motion 多绘制、时间戳、复制及其他直接操作 native 列表的路径先用 CONTINUE 回放已排队的段，再执行原有操作。回放失败时拒绝当前列表，JVM 清空尾段并清理 pass。管线对象从写入命令起保持引用，直到 pass 结束或取消。
 
 附件声明和实际 transition 使用同一 mip/slice/plane 范围，结束时验证 `COMMON`。实际 CBV/SRV/VB/IB/indirect 输入由 native draw 消费边界导入，JVM 不为逐 draw 增加声明 downcall；bulk 按全部实际覆盖绑定冻结兼容读取并集。普通父/输入声明 effects 为 0，专用外部 pass 仍声明自己的 graphics/descriptor effects。native foreign-state 恢复会重绑成功保存的实际 IA 视图，随后使 descriptor 快照失效，不要求 JVM 补建一份 IA manager。
 
@@ -122,7 +130,7 @@ VRS 的候选输出与两份列主序 clip 映射仍在调用内复制，`pipeli
 
 作用域已经选择临时 arena 时，该作用域内的小参数也从这个 arena 分配；分配函数不能只凭单次请求大小重新选回线程缓存。push constants、VRS 矩阵与回读结果同样进入作用域，回读值复制到 JVM 数组后才结束作用域。
 
-热路径中的编码作用域、`recordCommands`、staging writer 和短分配包装显式使用 Kotlin `inline`，避免高阶调用生成逐 draw 的闭包；需要禁止非局部返回的边界使用 `crossinline`。分配器主体、业务调度和 SDK 调用保持普通函数，内联只覆盖同步编码边界，不改变资源寿命。Mixin 调用业务登记的边界保持普通函数，避免 Kotlin 把辅助类内联复制进 Mixin 包。
+热路径中接收 lambda 的编码作用域、`recordCommands` 和 staging writer 使用 Kotlin `inline`，避免高阶调用生成逐 draw 的闭包；需要禁止非局部返回的边界使用 `crossinline`。FFM 数组分配、业务调度和 SDK 调用保持普通函数。Mixin 调用业务登记的边界保持普通函数，避免 Kotlin 把辅助类内联复制进 Mixin 包。
 
 几个具体的"坑位"已经写在代码注释里，值得记住它们的形状：
 
@@ -165,14 +173,14 @@ SDK 私有翻译结构已退出 JVM 镜像与 `mcdrABILayout`；完整帧、prep
 一个 Kotlin `object`，内部保存方法句柄字段：
 
 ```kotlin
-private var MH_createdevice: MethodHandle? = null
+@JvmField internal val MH_createdevice = linkRequired("mcdr_dx12CreateDevice", fd(MCDRLayout.I32, MCDRLayout.PTR, MCDRLayout.I32))
 ```
 
 三个刻意的选择：
 
 - **可空**：可选导出缺了就是 `null`，调用方靠 `?:` 降级。
-- **非 `final`**：初始化失败不能变成 `ExceptionInInitializerError` —— 那会让整个类变成 `NoClassDefFoundError`，后端连"报告不可用"都做不到。
-- **只链接一次**：`downcallHandle` 在 `bindAll()` 里做完，逐帧路径只 `invokeExact`。
+- **失败可查询**：必需导出链接失败时保存首个异常，`unavailableReason()` 返回原因。
+- **只链接一次**：`downcallHandle` 在对象初始化时完成，逐帧路径只 `invokeExact`。
 
 两种绑定的语义差别是本层的核心设计：
 
@@ -244,7 +252,7 @@ MCDRPipelineDesc().apply { /* 填字段 */ }.pack(arena)   // 返回的段只在
 2. **结构体有变就升版本**：宏 `MCDR_ABI_VERSION` 加一，并在注释里写清"加了什么、哪些旧入口被降级成转发"。
 3. **native 实现**：在对应 `src\c_abi\abi_*.cpp` 里定义，导出函数必须与声明处在同一模块单元内。
 4. **`MCDR_Layout.kt`**：新结构体写 `structLayout`（pad 全部显式），加一行 `EXPECTED_C_SIZES`，若是新类型还要登记进 `STRUCTS`（漏登记 = 该结构体完全不被校验）。
-5. **`MCDR_ABI.kt` 加字段**：`private var MH_xxx: MethodHandle? = null`，命名统一小写。
+5. **`MCDR_ABI.kt` 加字段**：`@JvmField internal val MH_xxx`，命名统一小写。
 6. **`bindAll()` 的对应 `bindXxx()`** 里加一行：必需用 `skip`，功能级用 `skipOptional`，描述符用 `fd` / `fdv` 逐字写对每个参数宽度。
 7. **写公开封装**：按 §1.4 选一种失败语义；文档注释里写清返回值的哨兵含义。
 8. **跑 ABI 校验**：启动一次客户端。`MCDR_ABI.bindAll()` 会在设备创建前比对
@@ -351,11 +359,13 @@ native 一次派发整组，录制成功后才返回各页的句柄。各页独�
 ABI 36 增加 `mcdr_dx12CreateTerrainWorkGraphV4` 和 `mcdr_dx12PrepareTerrainWorkGraphLayer`。层接口沿用按页扁平化的参数，
 使用描述符页表读取最多 65,535 页。`mcdr_dx12TerrainOcclusionEpoch` 提供当前录制中活动 D32 附件的遮挡版本。
 
+Tier 3 的 `mcdr_dx12CreateTerrainWorkGraphV6` 使用 V5 的创建签名，bindingMode 取 1。层 prepare 的每页绑定依次为 uniforms、globals、驻留表、meshlet atlas、可达掩码与 fade。驻留表由每 section 40 B 和每 region 32 B 组成；动态输入每 region 12 B，随后每个命中 section 占 4 B。绑定切片的声明长度必须与实际数据一致。
+
 普通 compute、SRI 和三纹理 compute 共用内联的常量编码作用域：0～8 个 dword 按实际数量从 scratch 分配并一次复制，零常量传 `NULL`。三个入口的 dispatch lambda 各展开一次，小参数调用不再逐次新建 confined arena；嵌套调用仍使用独立 arena。
 
 DXIL、Work Graph 节点代码和寄存器数组按真实字节数直接分配后复制，禁止使用 `allocateFrom(..., *array)`：Kotlin 的 spread 会先制造一份额外 JVM 数组，大 DXIL 会增加复制和峰值内存。空寄存器数组继续传 `NULL`，非空数组才进入本次 confined arena。
 
-显式 `inline` 用于编码作用域、短包装和 staging writer。作用域的业务 lambda 只在源码中调用一次，再按大小选择其 arena；把业务 lambda 分别写进小缓存和大分配分支会让 Kotlin 复制整段批量编码。分配器主体和整段业务调度保持普通函数。结构体按实际 `byteSize()` 和 `byteAlignment()` 分配；不能用对齐值代替长度，也不能按指针大小估算指向的数据。
+显式 `inline` 用于接收 lambda 的编码作用域和 staging writer。作用域的业务 lambda 只在源码中调用一次，再按大小选择其 arena；把业务 lambda 分别写进小缓存和大分配分支会让 Kotlin 复制整段批量编码。结构体按实际 `byteSize()` 和 `byteAlignment()` 分配；不能用对齐值代替长度，也不能按指针大小估算指向的数据。
 
 CPU 调用参数和 GPU 上传具有不同寿命。GPU 上传继续由 `SubmissionUploadArena` 按页切片，并保留到实际 submission fence 完成；大页的回收由上传池预算决定，不能在 FFM 调用返回时释放。DXIL、字节串和固定常量按各自字节长度分配，不能套用结构体数组 stride。以上阈值是当前缓存预算选择，尚无本轮 CPU 帧时间或 GC 性能实测。
 
@@ -507,6 +517,8 @@ upcall 这条要单独说：`onFenceComplete` 在 native 线程上执行，异�
 - **新增坑位就加进 §5**，并尽量给出"触发条件 + 失败形式"，因为这一节的价值在于让人一眼认出自己正踩的是哪一条。
 
 ## native 资源所有者
+
+Tier 3 地形使用 `mcdr_dx12PrepareTerrainWorkGraphLayerV2`。FFM 在一次同步调用中提交绑定范围、各页容量以及顶点句柄、字节偏移和长度。调用返回一个图层句柄，供 `mcdr_dx12DrawTerrainWorkGraphLayer(ctx, layer)` 绘制和 OIT 阶段复用。调用方通过 `mcdr_dx12DestroyTerrainBatch` 释放句柄；录制中引用的 GPU 资源由对应提交保留至 fence 完成。
 
 原版选中 D3D12 后，`d3d12.ffi.NativeLibraryResources` 启动一次后台解包，读取 vendor 清单并按内容刷新运行库与 `MCDR.dll`。
 文件先分块比较，有变化时先写临时文件再替换。OpenGL 和 Vulkan 的后端选择不触发解包。

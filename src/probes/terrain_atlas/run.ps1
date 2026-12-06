@@ -31,6 +31,7 @@ $sources = @(
     'src/main/kotlin/io/github/dxegp/d3d12/resource/D3D12GpuBuffer.kt',
     'src/main/kotlin/io/github/dxegp/d3d12/resource/D3D12TransientMemory.kt',
     'src/main/kotlin/io/github/dxegp/render/terrain/mesh/D3D12TerrainVertexPages.kt',
+    'src/main/kotlin/io/github/dxegp/render/terrain/mesh/D3D12TerrainRegions.kt',
     'src/main/kotlin/io/github/dxegp/render/terrain/mesh/D3D12MeshletBuilder.kt',
     'src/main/kotlin/io/github/dxegp/render/terrain/mesh/D3D12MeshDrawCapture.kt',
     'src/main/kotlin/io/github/dxegp/render/terrain/mesh/TerrainGeometryAllocations.kt',

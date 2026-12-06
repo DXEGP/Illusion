@@ -11,6 +11,7 @@ import com.mojang.renderpearl.api.buffers.GpuBuffer
 import io.github.dxegp.d3d12.resource.D3D12GpuBuffer
 import net.minecraft.client.renderer.DynamicGpuData
 import net.minecraft.client.renderer.chunk.SectionMesh
+import net.minecraft.core.SectionPos
 import net.minecraft.core.Direction
 import java.util.concurrent.locks.ReentrantLock
 import kotlin.concurrent.withLock
@@ -65,6 +66,27 @@ fun main() {
         check(batch.terrainDrawFacts.map { it.primitiveBase } == expected.indices.map { it * 2 })
         check(batch.commandSelections.map { it.baseInstance } == expected.indices.toList())
     }
+    val regions = D3D12TerrainRegionPage(ChunkSectionLayer.SOLID)
+    val negative = SectionPos.asLong(-1, -1, -1)
+    val neighbor = SectionPos.asLong(-4, -1, -1)
+    val other = SectionPos.asLong(0, -1, -1)
+    val residentDraws = solid[0].draws
+    for ([node, draw] in listOf(negative, other, neighbor).zip(residentDraws)) {
+        regions.publish(node, draw.geometry, draw.vertexAllocation)
+    }
+    val beforeEdit = checkNotNull(regions.snapshot())
+    check(regions.snapshot() === beforeEdit)
+    check(beforeEdit.bounds.map { it.minX to it.maxX } == listOf(-64 to -16, 0 to 0))
+    val residentFrame = D3D12MeshDrawCapture.ResidentExtraction()
+    check(residentFrame.add(regions, residentDraws[0].vertexAllocation, 0.25f))
+    check(residentFrame.add(regions, residentDraws[0].vertexAllocation, 0.25f))
+    check(residentFrame.batches().getValue(ChunkSectionLayer.SOLID).single().drawCount == 1)
+    regions.retire(residentDraws[0].vertexAllocation)
+    val afterEdit = checkNotNull(regions.snapshot())
+    check(afterEdit !== beforeEdit && beforeEdit.draws.size == 3 && afterEdit.draws.size == 2)
+    check(!D3D12MeshDrawCapture.ResidentExtraction().add(regions, residentDraws[0].vertexAllocation, 1f))
+    regions.close()
+    println("PASS resident regions: signed coordinates, membership, frozen rows and retirement")
     val repeated = D3D12MeshDrawCapture.Extraction(batches)
     val modified = D3D12MeshDrawCapture.Extraction(batches)
     for (draw in solid[0].draws) {
@@ -102,6 +124,8 @@ fun main() {
     }
     val copyLock = ReentrantLock()
     val vertexPages = D3D12TerrainVertexPages(256, 28, copyLock)
+    val cpuPages = D3D12TerrainVertexPages(256, 28, copyLock, vertexPages.leases,
+        D3D12TerrainVertexPages.RangeReuse.FRESH_CPU_WRITES, indexedExposure = vertexPages.indexedExposure)
     val pageFactory = { capacity: Long -> D3D12GpuBuffer(GpuBuffer.USAGE_VERTEX, capacity) }
     val first = meshes[0]
     check(vertexPages.upload(first, 224, pageFactory) { check(vertexPages.allocation(first) == null) })
@@ -127,9 +151,19 @@ fun main() {
     val replacement = checkNotNull(vertexPages.allocation(first))
     check(vertexPages.buffer(replacement) !== oldPage && !oldAllocation.isFreed)
     check(copyLock.withLock { !vertexPages.indexedBufferExposed(first) })
+    check(cpuPages.upload(first, 224, pageFactory) {})
+    val cpuAllocation = checkNotNull(cpuPages.allocation(first))
+    vertexPages.exposeIndexedBuffer(cpuAllocation)
+    check(copyLock.withLock { vertexPages.indexedBufferExposed(first) })
+    vertexPages.exposeIndexedBuffer(replacement)
+    vertexPages.exposeIndexedBuffer(replacement)
+    cpuPages.retire(first)
+    check(copyLock.withLock { vertexPages.indexedBufferExposed(first) })
     vertexPages.retire(first)
+    check(copyLock.withLock { !vertexPages.indexedBufferExposed(first) })
     check(vertexPages.allocation(first) == null && replacement.isFreed)
     check(vertexPages.releaseEmptyPages())
+    cpuPages.close()
     val oversized = meshes[1]
     check(vertexPages.upload(oversized, 336, pageFactory) { check(it.byteLength == 336L) })
     val oversizedAllocation = checkNotNull(vertexPages.allocation(oversized))
@@ -138,8 +172,24 @@ fun main() {
     check(oversizedAllocation.isFreed && vertexPages.releaseEmptyPages() && oversizedPage.isClosed)
     vertexPages.close()
     check(!oldPage.isClosed)
+    val submittedRead = oldRead.allocation.retainRead()
     oldRead.close()
+    check(!oldAllocation.isFreed && !oldPage.isClosed)
+    submittedRead.close()
     check(oldAllocation.isFreed && oldPage.isClosed)
+    check(runCatching { oldRead.allocation.retainRead() }.exceptionOrNull() is TerrainGeometryReadFailure.RetiredAllocation)
+
+    val exposed = D3D12TerrainVertexPages(4096, 32, copyLock)
+    exposed.upload(first, 56, pageFactory) {}
+    val exposedBuffer = exposed.exposeIndexedBuffer(checkNotNull(exposed.allocation(first)))
+    check(runCatching { exposed.upload(oversized, 56, pageFactory) { throw copyFailure } }
+        .exceptionOrNull() === copyFailure)
+    check(copyLock.withLock { !exposed.indexedBufferExposed(oversized) })
+    check(!exposed.upload(oversized, 56, pageFactory) { check(it.buffer === exposedBuffer) })
+    check(copyLock.withLock { exposed.indexedBufferExposed(oversized) })
+    exposed.close()
+    check(copyLock.withLock { !exposed.indexedBufferExposed(first) && !exposed.indexedBufferExposed(oversized) })
+
     val firstOversized = D3D12TerrainVertexPages(256, 20, ReentrantLock())
     firstOversized.upload(first, 400, pageFactory) {}
     val large = firstOversized.leases.requireAllocation(checkNotNull(firstOversized.allocation(first)))

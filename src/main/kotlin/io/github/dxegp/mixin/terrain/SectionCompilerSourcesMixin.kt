@@ -24,6 +24,7 @@ import net.minecraft.client.renderer.chunk.ChunkSectionLayer
 import net.minecraft.client.renderer.chunk.RenderSectionRegion
 import net.minecraft.client.renderer.chunk.SectionCompiler
 import net.minecraft.core.BlockPos
+import net.minecraft.core.SectionPos
 import net.minecraft.world.level.block.state.BlockState
 import net.minecraft.world.level.material.FluidState
 import net.neoforged.neoforge.client.event.AddSectionGeometryEvent
@@ -107,6 +108,7 @@ abstract class SectionCompilerSourcesMixin {
 
     @ModifyReturnValue(method = [COMPILE], at = [At("RETURN")])
     private fun D3D12PublishTerrainSources(result: SectionCompiler.Results,
+        @Local(argsOnly = true) sectionPos: SectionPos,
         @Share("terrainSources") capture: LocalRef<D3D12TerrainLayerSources.Capture?>): SectionCompiler.Results {
         val sources = capture.get() ?: return result
         try {
@@ -114,8 +116,8 @@ abstract class SectionCompilerSourcesMixin {
                 result.renderedLayers[layer]?.drawState()?.vertexCount() ?: 0
             }
             if (result.renderedLayers.isNotEmpty()) {
-                (result as D3D12CompiledGeometryResult).compiledGeometry =
-                    D3D12SectionGeometry(result.renderedLayers, layerSources = ranges)
+                D3D12CompiledGeometryResult::class.java.cast(result).compiledGeometry =
+                    D3D12SectionGeometry(result.renderedLayers, layerSources = ranges, sectionNode = sectionPos.asLong())
             }
         } catch (failure: Throwable) {
             runCatching { result.release() }.exceptionOrNull()?.let(failure::addSuppressed)

@@ -18,7 +18,7 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfo
 @Mixin(ChunkSectionsToRender::class)
 internal abstract class ChunkSectionsToRenderMeshMixin : D3D12MeshDrawCapture.FrameTerrain {
     @field:Unique
-    override var terrainBatches: Map<ChunkSectionLayer, List<D3D12MeshDrawCapture.Batch>> = emptyMap()
+    override var terrainBatches: Map<ChunkSectionLayer, List<D3D12MeshDrawCapture.TerrainBatch>> = emptyMap()
 
     @Inject(method = ["renderLayers"], at = [At(value = "INVOKE",
         target = "Lnet/minecraft/client/renderer/chunk/ChunkSectionsToRender;render(Lnet/minecraft/client/renderer/chunk/ChunkSectionLayer;Lcom/mojang/renderpearl/api/commands/RenderPass;Lcom/mojang/renderpearl/api/buffers/GpuBuffer;Lcom/mojang/renderpearl/api/pipeline/IndexType;Lcom/mojang/renderpearl/api/pipeline/RenderPipeline;Lcom/mojang/renderpearl/api/pipeline/RenderPipeline;)V")])
