@@ -6,13 +6,16 @@
 
 ## 1. 构建与配置
 
-在 Gradle 工程根执行 `gradlew.bat jar`。`buildShaderProcessor` 使用 Cargo `build --release --locked --lib` 构建 Rust 转换库，
-`stageShaderProcessor` 把 DLL、转换库许可证与 naga 的 MIT/Apache 许可证加入主资源集，普通 JAR 与 `jarALL` 均包含它们。
-构建输入包含转换器源代码、Cargo 锁文件和本地 naga/naga-types fork；Cargo 失败使任务失败，不使用未知版本的旧 DLL。
+在 Gradle 工程根执行 `gradlew.bat jar`。Windows 上源码齐全时，`buildShaderProcessor` 使用 Cargo
+`build --release --locked --lib` 构建 Rust 转换库。Cargo 构建失败会中止打包。
+源码缺失或在其他平台构建时，Gradle 会警告并跳过 Rust 编译。只要转换库 DLL 和三份许可证齐全，
+`stageShaderProcessor` 就会把它们一起加入普通 JAR 和 `jarALL`。缺文件时警告并跳过这组资源。
 
 默认从相邻 `Illusion-shaders-extension` 查找源码；重建目录布局使用上两级工作区中的同名目录。
 构建机可用 `-PshaderProcessorRoot=<绝对路径>` 指定转换器工程；其同级必须有 `naga-for-hlsl`。这不是游戏配置或运行时编译器选择器。
-MCDR 的 DXC/Agility 运行库继续按既有资源清单打包。先构建相邻 MCDR，再构建 JVM 工程，确保 `copyNative` 取到匹配的 native DLL。
+干净检出的 JVM CI 可以在缺少 native 文件时完成打包。Gradle 会列出缺失文件并跳过对应资源，
+其中 XeSS、Agility 和 DXC 分别按 DLL 与许可证是否齐全打包。需要运行 D3D12 时，先构建相邻 MCDR，
+再构建 JVM 工程，确保 `copyNative` 取到匹配的 native DLL。
 
 游戏内 HLSL 落盘使用 `[debug] dumpHlsl`，目录为 `<user.dir>/dxrmc/hlsl/`，文件名由整对 VS/PS 内容 hash 确定。
 编译器路径、实现和回退不提供玩家开关。

@@ -383,9 +383,8 @@ tasks.named<ProcessResources>("processResources") {
 // `MCDR\` (the native library) and `Illusion\` (this mod) are INDEPENDENTLY
 // managed repositories, so a build of this project may legitimately run with no
 // native output present at all: a fresh clone, CI that only builds the JVM half,
-// or a developer who has not run MSBuild yet. This task therefore NEVER fails
-// the build -- it stages MCDR.dll when it can find one, and logs a warning and
-// skips when it cannot.
+// or a developer who has not run MSBuild yet. Missing MCDR.dll is reported
+// as a warning and any previously staged copy is removed.
 //
 // The DLL is staged at the RESOURCE ROOT because NativeLibraryResources.extractLibrary() looks
 // it up as `/MCDR.dll` on the classpath -- which resolves both from the packaged
@@ -398,7 +397,7 @@ val mcdrNativeConfigs = listOf("x64_Release", "x64_Debug")
 
 val copyNative = tasks.register("copyNative") {
     group = "build"
-    description = "Stages MCDR.dll into the mod resources; skips (never fails) when the native build output is absent."
+    description = "Stages MCDR.dll into the mod resources; warns when the native build output is absent."
     // Everything the action needs is captured HERE, by value. A `doLast` lambda
     // that reads a script-level `val` captures the script instance itself, and
     // with `org.gradle.configuration-cache=true` the build then fails with
@@ -412,16 +411,13 @@ val copyNative = tasks.register("copyNative") {
     // expensive to diagnose than the copy is to repeat.
     outputs.upToDateWhen { false }
     doLast {
-        try {
-            outDir.mkdirs()
-            val candidates = nativeConfigs.map { File(nativeDir, "target/$it/MCDR.dll") }
-            val src = candidates.firstOrNull { it.isFile }
-            if (src == null) {
-                logger.warn("[copyNative] MCDR.dll not found; looked in: ${candidates.joinToString(", ")}. " +
-                    "Skipping native staging -- build MCDR with MSBuild if the D3D12 backend is needed.")
-                return@doLast
-            }
-            val dst = File(outDir, "MCDR.dll")
+        val candidates = nativeConfigs.map { File(nativeDir, "target/$it/MCDR.dll") }
+        val src = candidates.firstOrNull { it.isFile && it.length() > 0L }
+        val dst = File(outDir, "MCDR.dll")
+        if (src == null) {
+            Files.deleteIfExists(dst.toPath())
+            logger.warn("[copyNative] Skipping MCDR.dll; missing or empty: ${candidates.joinToString(", ")}")
+        } else {
             src.copyTo(dst, overwrite = true)
             logger.lifecycle("[copyNative] staged $src -> $dst (${dst.length()} bytes)")
             // 崩溃栈符号化要求 MCDR.pdb 与 MCDR.dll 同目录（见 d3d12_device.cpp 的 P306c）：
@@ -441,10 +437,6 @@ val copyNative = tasks.register("copyNative") {
                 pdbSrc.copyTo(pdbDst, overwrite = true)
                 logger.lifecycle("[copyNative] staged MCDR.dll + MCDR.pdb -> $runDir")
             }
-        } catch (t: Throwable) {
-            // Independently managed repos: a missing, locked or half-written native
-            // output must never break the JVM build.
-            logger.warn("[copyNative] skipped: $t")
         }
     }
 }
@@ -461,7 +453,19 @@ val shaderProcessorRoot = file(providers.gradleProperty("shaderProcessorRoot").g
 val nagaRoot = File(shaderProcessorRoot.parentFile, "naga-for-hlsl")
 val buildShaderProcessor = tasks.register<Exec>("buildShaderProcessor") {
     group = "build"
-    description = "Builds the required naga shader compiler library."
+    description = "Builds the Windows shader compiler DLL when its sources are available."
+    val windows = providers.systemProperty("os.name").get().startsWith("Windows", ignoreCase = true)
+    val manifests = listOf(shaderProcessorRoot.resolve("Cargo.toml"), nagaRoot.resolve("naga/Cargo.toml"))
+    onlyIf {
+        val missing = manifests.filterNot(File::isFile)
+        val reason = when {
+            !windows -> "Windows build required"
+            missing.isNotEmpty() -> "missing sources: ${missing.joinToString()}"
+            else -> null
+        }
+        if (reason != null) logger.warn("[buildShaderProcessor] Skipping Rust build ($reason)")
+        reason == null
+    }
     workingDir(shaderProcessorRoot)
     commandLine("cargo", "build", "--release", "--locked", "--lib")
     inputs.files(fileTree(shaderProcessorRoot) {
@@ -472,13 +476,32 @@ val buildShaderProcessor = tasks.register<Exec>("buildShaderProcessor") {
     })
     outputs.file(File(shaderProcessorRoot, "target/release/illusion_shader.dll"))
 }
-val stageShaderProcessor = tasks.register<Sync>("stageShaderProcessor") {
+val stageShaderProcessor = tasks.register("stageShaderProcessor") {
     dependsOn(buildShaderProcessor)
-    into(layout.buildDirectory.dir("generated/shader-processor"))
-    from(File(shaderProcessorRoot, "target/release/illusion_shader.dll"))
-    from(File(shaderProcessorRoot, "LICENSE")) { rename { "LICENSE-illusion-shader.txt" } }
-    from(File(nagaRoot, "LICENSE.MIT")) { rename { "LICENSE-naga-MIT.txt" } }
-    from(File(nagaRoot, "LICENSE.APACHE")) { rename { "LICENSE-naga-APACHE.txt" } }
+    val outDir = layout.buildDirectory.dir("generated/shader-processor").get().asFile
+    val runtimeFiles = mapOf(
+        "illusion_shader.dll" to shaderProcessorRoot.resolve("target/release/illusion_shader.dll"),
+        "LICENSE-illusion-shader.txt" to shaderProcessorRoot.resolve("LICENSE"),
+        "LICENSE-naga-MIT.txt" to nagaRoot.resolve("LICENSE.MIT"),
+        "LICENSE-naga-APACHE.txt" to nagaRoot.resolve("LICENSE.APACHE"),
+    )
+    inputs.files(runtimeFiles.values)
+    outputs.dir(outDir)
+    outputs.upToDateWhen { false }
+    doLast {
+        val missing = runtimeFiles.values.filterNot { it.isFile && it.length() > 0L }
+        if (missing.isNotEmpty()) {
+            runtimeFiles.keys.forEach { Files.deleteIfExists(outDir.resolve(it).toPath()) }
+            logger.warn("[stageShaderProcessor] Skipping shader processor; missing or empty: ${missing.joinToString()}")
+        } else {
+            for ((name, source) in runtimeFiles) {
+                val target = outDir.resolve(name)
+                if (!target.isFile || Files.mismatch(source.toPath(), target.toPath()) != -1L) {
+                    source.copyTo(target, overwrite = true)
+                }
+            }
+        }
+    }
 }
 sourceSets.named("main") {
     resources.srcDir(stageShaderProcessor)
@@ -620,24 +643,30 @@ val stageVendorLibs = tasks.register("stageVendorLibs") {
     // captures the script instance, and the configuration cache refuses to
     // serialise that ("cannot serialize Gradle script object references").
     val root = vendorJarDir.get().asFile
-    val resources = vendorJarLibs.flatMap { it.resources.entries }.associate { it.key to it.value }
+    val runtimes = vendorJarLibs.associate { it.licenseName to it.resources }
     outputs.dir(root)
     outputs.upToDateWhen { false }
 
     doLast {
         Files.createDirectories(root.toPath())
-        val (present, missing) = resources.entries.partition { (_, source) -> source.isFile && source.length() > 0L }
-        for ((name, source) in present) {
-            val target = root.resolve(name)
-            if (!target.isFile || Files.mismatch(source.toPath(), target.toPath()) != -1L) {
-                source.copyTo(target, overwrite = true)
+        val staged = mutableSetOf<String>()
+        for ((runtime, resources) in runtimes) {
+            val missing = resources.values.filterNot { it.isFile && it.length() > 0L }
+            if (missing.isNotEmpty()) {
+                logger.warn("[stageVendorLibs] Skipping $runtime; missing or empty: ${missing.joinToString()}")
+                continue
+            }
+            for ((name, source) in resources) {
+                val target = root.resolve(name)
+                if (!target.isFile || Files.mismatch(source.toPath(), target.toPath()) != -1L) {
+                    source.copyTo(target, overwrite = true)
+                }
+                staged += name
             }
         }
-        val keep = present.mapTo(HashSet()) { it.key }
-        keep += "manifest.txt"
-        root.listFiles().orEmpty().filter { it.isFile && it.name !in keep }.forEach { Files.delete(it.toPath()) }
-        root.resolve("manifest.txt").writeText(present.joinToString("\n", postfix = "\n") { "vendor/${it.key}" })
-        if (missing.isNotEmpty()) logger.warn("Missing SDK runtime files: ${missing.joinToString { it.value.path }}")
+        root.listFiles().orEmpty().filter { it.isFile && it.name !in staged && it.name != "manifest.txt" }
+            .forEach { Files.delete(it.toPath()) }
+        root.resolve("manifest.txt").writeText(staged.joinToString("\n", postfix = "\n") { "vendor/$it" })
     }
 }
 // NOT `sourceSets.main.resources.srcDir stageVendorLibs`: a task provider added
@@ -906,19 +935,7 @@ val jarJarMetadata = tasks.register("generateEarlyServiceMetadata") {
     }
 }
 
-val verifyRequiredVendorLibraries = tasks.register("verifyRequiredVendorLibraries") {
-    dependsOn(stageVendorLibs)
-    val required = vendorJarLibs.filter { it.dir == vcpkgBinDir }.flatMap { it.resources.values }
-    doLast {
-        val missing = required.filterNot { it.isFile && it.length() > 0L }
-        if (missing.isNotEmpty()) {
-            throw GradleException("Missing release SDK runtime files: ${missing.joinToString { it.absolutePath }}")
-        }
-    }
-}
-
 tasks.named<Jar>("jar") {
-    dependsOn(verifyRequiredVendorLibraries)
     includeEmptyDirs = false
     eachFile {
         if (!path.startsWith("io/github/dxegp/bootstrap/earlywindow/service/") &&
@@ -941,7 +958,6 @@ tasks.named<Jar>("jar") {
 }
 
 val jarALL = tasks.register<Jar>("jarALL") {
-    dependsOn(verifyRequiredVendorLibraries)
     group = "build"
     description = "TEST ONLY: same content as `jar` plus every runtime DLL (DLSS / FidelityFX / " +
         "Streamline / NRC). Never publish; the extra binaries are not redistributable."
