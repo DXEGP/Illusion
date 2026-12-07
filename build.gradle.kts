@@ -420,20 +420,12 @@ val copyNative = tasks.register("copyNative") {
         } else {
             src.copyTo(dst, overwrite = true)
             logger.lifecycle("[copyNative] staged $src -> $dst (${dst.length()} bytes)")
-            // 崩溃栈符号化要求 MCDR.pdb 与 MCDR.dll 同目录（见 d3d12_device.cpp 的 P306c）：
-            // 开发运行时把它放进 run/dxrmc/，native 崩溃日志就能直接给到 文件:行。
-            // 只进 run/，不进 JAR —— PDB 十几 MB，对发行版没有意义。
             val pdbSrc = File(src.parentFile, "MCDR.pdb")
             if (pdbSrc.isFile) {
                 val runDir = File(nativeDir.parentFile, "Illusion/run/dxrmc")
                 runDir.mkdirs()
-                // DLL 也一起放进 run/：运行时会按字节比较重新解包，但把两者成套落盘可以
-                // 保证"崩溃时用到的 DLL"与"手边的 PDB"永远是同一次构建（否则解析出来的
-                // 源码行会是错的）。
                 src.copyTo(File(runDir, "MCDR.dll"), overwrite = true)
                 val pdbDst = File(runDir, "MCDR.pdb")
-                // 无条件覆盖：PDB 与 DLL 版本必须严格一致，留一份旧 PDB 会让崩溃栈
-                // 解析到错误的源码行 —— 那种错误比没有符号更浪费时间。
                 pdbSrc.copyTo(pdbDst, overwrite = true)
                 logger.lifecycle("[copyNative] staged MCDR.dll + MCDR.pdb -> $runDir")
             }
@@ -890,6 +882,7 @@ val earlyWindowJar = tasks.register<Jar>("earlyWindowJar") {
 }
 
 val stageDevelopmentEarlyService = tasks.register<Copy>("stageDevelopmentEarlyService") {
+    description = "Early service fat-jar"
     from(earlyWindowJar.flatMap { it.archiveFile })
     into(layout.projectDirectory.dir("run/mods"))
     rename { "dxrmc-dev-earlyservice.jar" }
@@ -899,6 +892,7 @@ tasks.matching { it.name == "runClient" }.configureEach {
 }
 
 val coreJar = tasks.register<Jar>("coreJar") {
+    description = "Wrapp the core jar"
     archiveBaseName.set("illusion-core")
     archiveVersion.set("")
     destinationDirectory.set(layout.buildDirectory.dir("intermediates"))
@@ -910,6 +904,7 @@ val coreJar = tasks.register<Jar>("coreJar") {
 }
 
 val coreJarAll = tasks.register<Jar>("coreJarAll") {
+    description = "Wrap all vendor dll, for test"
     archiveBaseName.set("illusion-core")
     archiveClassifier.set("ALL")
     archiveVersion.set("")
@@ -922,6 +917,7 @@ val coreJarAll = tasks.register<Jar>("coreJarAll") {
 }
 
 val jarJarMetadata = tasks.register("generateEarlyServiceMetadata") {
+    description = "Create Metadata"
     val metadata = layout.buildDirectory.file("generated/earlyService/META-INF/jarjar/metadata.json")
     val moduleGroup = project.group.toString()
     val moduleVersion = project.version.toString()

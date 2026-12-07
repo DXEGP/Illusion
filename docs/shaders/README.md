@@ -107,7 +107,7 @@ D3D12 在世界加载界面预热期间继续提取区块、安排编译、上�
 关闭原版缓存会撤销该源码的待编译任务，移除按源码缓存的模块与管线。前端反射与后台编译结束后释放 include 缓冲。D3D12 提取完前端参数就释放临时 SPIR-V 模块。重载执行器拒绝派发时，源码加载完成后直接释放。
 `CompletedCompilationCache` 对同一 fingerprint 的在途转换只执行一次，等待者共享同一个 future；`invalidate()`/`close()` 以 `CompilationRevokedException` 终止在途任务。`NagaShaderProcessor.convert` 不再串行化：库按无共享状态的可重入调用实现，worker 可并行进入。
 库不保存跨调用 IR；每次转换独立持有数据，原模块不会因另一条管线重绑定而被修改。
-native DXIL 缓存拥有最终 DXC 产物；生成源码变化自然改变其内容键。
+native DXIL 缓存按生成源码与编译参数查找，最终 DXC 产物按自身字节的 SHA-1 命名。
 
 转换错误包含逻辑文件名与库提供的诊断；原版设备将失败管线标记无效。没有 compiler fallback。
 阶段签名、根签名与资源视图需要一起验证；离线转换或 JAR 打包成功不能证明游戏画面正确。

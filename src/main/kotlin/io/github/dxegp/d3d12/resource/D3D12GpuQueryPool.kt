@@ -8,12 +8,11 @@ import java.util.*
  * D3D12 时间戳查询池。读取是阻塞的：native 把堆 resolve 进回读缓冲，submit 后等完成。
  */
 class D3D12GpuQueryPool(size: Int) : GpuQueryPool {
-    private val handle: Long
+    private val handle: Long = MCDR_ABI.D3D12CreateQueryPool(size)
     private val size: Int
     private var closed = false
 
     init {
-        this.handle = MCDR_ABI.D3D12CreateQueryPool(size)
         if (this.handle == 0L) {
             throw IllegalStateException("dx12CreateQueryPool returned a null handle")
         }
@@ -21,13 +20,9 @@ class D3D12GpuQueryPool(size: Int) : GpuQueryPool {
     }
 
     /** Native handle ({@code QueryPool*} as long). */
-    fun nativeHandle(): Long {
-        return this.handle
-    }
+    fun nativeHandle(): Long = this.handle
 
-    override fun size(): Int {
-        return this.size
-    }
+    override fun size(): Int = this.size
 
     override fun getValue(index: Int): OptionalLong {
         this.ensureRange(index, 1)
@@ -39,23 +34,17 @@ class D3D12GpuQueryPool(size: Int) : GpuQueryPool {
         val values = LongArray(count)
         MCDR_ABI.D3D12ReadQueryValues(this.handle, index, count, values)
         val result = Array(count) { OptionalLong.empty() }
-        for (i in 0 until count) {
-            result[i] = OptionalLong.of(values[i])
-        }
+        for (i in 0 until count) result[i] = OptionalLong.of(values[i])
         return result
     }
 
-    private fun ensureRange(index: Int, count: Int) {
-        if (index < 0 || count < 0 || index + count > this.size) {
-            throw IndexOutOfBoundsException(
+    private fun ensureRange(index: Int, count: Int) =
+        if (index < 0 || count < 0 || index + count > this.size) throw IndexOutOfBoundsException(
                 "Query range ${index}..${index + count} exceeds pool size ${this.size}")
-        }
-    }
+        else null
 
     override fun close() {
-        if (this.closed) {
-            return
-        }
+        if (this.closed) return
         this.closed = true
         MCDR_ABI.D3D12DestroyQueryPool(this.handle)
     }
