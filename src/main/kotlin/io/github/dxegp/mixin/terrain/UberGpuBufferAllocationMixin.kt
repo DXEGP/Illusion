@@ -8,6 +8,9 @@ import com.mojang.blaze3d.vertex.TlsfAllocator
 import com.mojang.blaze3d.vertex.UberGpuBuffer
 import com.mojang.datafixers.util.Pair
 import com.mojang.renderpearl.api.buffers.GpuBuffer
+import io.github.dxegp.render.terrain.mesh.TerrainIndexGeneration
+import it.unimi.dsi.fastutil.objects.ObjectOpenHashSet
+import org.spongepowered.asm.mixin.Mutable
 import io.github.dxegp.render.terrain.mesh.TerrainGeometryAllocationOwner
 import io.github.dxegp.render.terrain.mesh.TerrainGeometryAllocations
 import io.github.dxegp.d3d12.resource.D3D12TransientMemory
@@ -18,10 +21,14 @@ import org.spongepowered.asm.mixin.Unique
 import org.spongepowered.asm.mixin.injection.At
 import org.spongepowered.asm.mixin.injection.Inject
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo
+import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable
 import java.util.concurrent.locks.ReentrantLock
 
 @Mixin(UberGpuBuffer::class)
-abstract class UberGpuBufferAllocationMixin : TerrainGeometryAllocationOwner {
+abstract class UberGpuBufferAllocationMixin : TerrainGeometryAllocationOwner, TerrainIndexGeneration {
+    @Shadow @Final @Mutable private lateinit var allocationMap: MutableMap<Any, TlsfAllocator.Allocation>
+    @Shadow @Final @Mutable private lateinit var skippedStagedAllocations: ObjectOpenHashSet<Any>
+    @Shadow abstract fun close()
     @Shadow @Final private var bufferUsage: Int = 0
     @Shadow @Final private lateinit var nodes: List<Pair<TlsfAllocator, UberGpuBuffer.UberGpuBufferHeap>>
     @Unique private var illusionGeometryAllocations: TerrainGeometryAllocations? = null
@@ -33,6 +40,17 @@ abstract class UberGpuBufferAllocationMixin : TerrainGeometryAllocationOwner {
 
     override fun attachTerrainGeometryAllocations(lock: ReentrantLock): TerrainGeometryAllocations =
         illusionGeometryAllocations ?: TerrainGeometryAllocations(lock).also { illusionGeometryAllocations = it }
+
+    override fun rotateIndex(retirements: TerrainGeometryAllocations.Retirements) {
+        check(bufferUsage == GpuBuffer.USAGE_INDEX)
+        val owner = checkNotNull(illusionGeometryAllocations)
+        retirements.enqueue(owner)
+        allocationMap = HashMap(256)
+        skippedStagedAllocations = ObjectOpenHashSet(32)
+        // Vanilla closes outstanding staging handles. Detached heaps retain all outstanding ranges.
+        close()
+        illusionGeometryAllocations = owner.nextGenerationOwner()
+    }
 
     @WrapOperation(method = ["uploadStagedAllocations"], at = [At(value = "INVOKE",
         target = "Lcom/mojang/blaze3d/vertex/StagingBuffer\$Uploader;copyTo(Lcom/mojang/blaze3d/vertex/StagingBuffer\$BufferHandle;Lcom/mojang/renderpearl/api/buffers/GpuBuffer;J)V")], require = 1)
@@ -66,6 +84,11 @@ abstract class UberGpuBufferAllocationMixin : TerrainGeometryAllocationOwner {
     private fun illusionRetireAllocation(allocator: TlsfAllocator, allocation: TlsfAllocator.Allocation,
         original: Operation<Void?>) {
         if (illusionGeometryAllocations?.retireAllocation(allocation) != true) original.call(allocator, allocation)
+    }
+
+    @Inject(method = ["uploadStagedAllocations"], at = [At("HEAD")])
+    private fun D3D12DrainIndexRanges(callback: CallbackInfoReturnable<Boolean>) {
+        illusionGeometryAllocations?.drainReturnedRanges()
     }
 
     @Inject(method = ["close"], at = [At("HEAD")])

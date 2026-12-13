@@ -11,6 +11,7 @@ import org.spongepowered.asm.mixin.Mixin
 import org.spongepowered.asm.mixin.Shadow
 import org.spongepowered.asm.mixin.gen.Invoker
 import io.github.dxegp.render.compilation.LoadingTerrainSections
+import io.github.dxegp.render.terrain.mesh.TerrainGeometryExtractionSource
 
 @Mixin(LevelRenderer::class)
 abstract class LoadingTerrainSectionsMixin : LoadingTerrainSections {
@@ -26,11 +27,16 @@ abstract class LoadingTerrainSectionsMixin : LoadingTerrainSections {
         D3D12RepositionCamera(camera)
         D3D12CompileSections(camera)
         sectionRenderDispatcher()?.let { dispatcher ->
-            dispatcher.lock()
-            try {
-                dispatcher.uploadTerrainBuffersToGpu()
-            } finally {
-                dispatcher.unlock()
+            val geometry = (dispatcher as? TerrainGeometryExtractionSource)?.terrainGeometryDispatcher
+            if (geometry != null) {
+                geometry.tryUploadLoading(dispatcher)
+            } else {
+                dispatcher.lock()
+                try {
+                    dispatcher.uploadTerrainBuffersToGpu()
+                } finally {
+                    dispatcher.unlock()
+                }
             }
         }
         sectionOcclusionGraph().update(camera, state.optionsRenderState.fov, level.chunkLoadingRenderState)

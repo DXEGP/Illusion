@@ -116,6 +116,8 @@ ABI 37 提供 `mcdr_dx12ReplayRenderPassV1`。JVM 编码器复用堆外缓冲，
 
 未进入当前生产调用的 bundle/pool、旧 executor、预过渡、frame-slot 与分区 descriptor 的 JVM 句柄、包装及必需符号查找已删除，`D3D12AsyncContext` 和三个无效 bundle 配置也已移除。native 公开 ABI7 导出和实际实现保留给现有 C 消费方，当前 JVM 不实例化这套 owner。真实 `Init/DestroyAsyncRenderer`、录制/提交握手、context fence 和已保留的 AsyncFence 包装继续独立工作；不能把删除闲置包装解释为关闭异步提交。
 
+ABI 38 提供 `mcdr_dx12CopyBufferBatchChecked`。每条记录占 40 字节，依次存放源句柄、源偏移、目标句柄、目标偏移、长度。调用方在录制期间持有两端的资源与范围租约。native 校验整批后按输入顺序录制，同一批中的后续复制可以读取先前写入的范围。堆外记录区在调用返回后即可复用，GPU 页和范围按提交 Fence 退休。启用 JFR 事件 `io.github.dxegp.TerrainCopyBatch` 可查看每次下调的记录数、字节数、耗时与录制结果。
+
 ### 1.2 布局层：`MCDR_Layout.kt`
 
 这一层的三条硬规则：

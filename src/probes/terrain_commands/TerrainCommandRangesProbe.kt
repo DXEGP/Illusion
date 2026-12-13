@@ -127,31 +127,32 @@ fun main() {
     val cpuPages = D3D12TerrainVertexPages(256, 28, copyLock, vertexPages.leases,
         D3D12TerrainVertexPages.RangeReuse.FRESH_CPU_WRITES, indexedExposure = vertexPages.indexedExposure)
     val pageFactory = { capacity: Long -> D3D12GpuBuffer(GpuBuffer.USAGE_VERTEX, capacity) }
+    fun publish(pages: D3D12TerrainVertexPages, mesh: SectionMesh, size: Long): D3D12TerrainVertexPages.Reservation =
+        copyLock.withLock { pages.reserve(size, pageFactory).also { pages.publish(mesh, it) } }
     val first = meshes[0]
-    check(vertexPages.upload(first, 224, pageFactory) { check(vertexPages.allocation(first) == null) })
+    val firstReservation = copyLock.withLock { vertexPages.reserve(224, pageFactory) }
+    check(firstReservation.grew && vertexPages.allocation(first) == null)
+    copyLock.withLock { vertexPages.publish(first, firstReservation) }
     val oldAllocation = checkNotNull(vertexPages.allocation(first))
     check(copyLock.withLock { !vertexPages.indexedBufferExposed(first) })
     val oldPage = vertexPages.exposeIndexedBuffer(oldAllocation)
     check(copyLock.withLock { vertexPages.indexedBufferExposed(first) })
     val oldRead = vertexPages.leases.requireAllocation(oldAllocation).retainRead()
-    var failedRead: TerrainGeometryAllocations.ReadLease? = null
-    val copyFailure = IllegalStateException("Copy result unknown")
-    check(runCatching {
-        vertexPages.upload(first, 224, pageFactory) {
-            failedRead = it.retainRead()
-            throw copyFailure
-        }
-    }.exceptionOrNull() === copyFailure)
-    val failedPage = checkNotNull(failedRead).allocation.buffer
+    val failedReservation = copyLock.withLock { vertexPages.reserve(224, pageFactory) }
+    val failedRead = failedReservation.allocation.retainRead()
+    copyLock.withLock { vertexPages.discard(failedReservation) }
+    val failedPage = failedRead.allocation.buffer
     check(vertexPages.allocation(first) === oldAllocation && !failedPage.isClosed && !vertexPages.releaseEmptyPages())
-    checkNotNull(failedRead).close()
+    failedRead.close()
     check(vertexPages.releaseEmptyPages() && failedPage.isClosed)
 
-    check(vertexPages.upload(first, 224, pageFactory) { check(vertexPages.allocation(first) === oldAllocation) })
+    val next = copyLock.withLock { vertexPages.reserve(224, pageFactory) }
+    check(next.grew && vertexPages.allocation(first) === oldAllocation)
+    copyLock.withLock { vertexPages.publish(first, next) }
     val replacement = checkNotNull(vertexPages.allocation(first))
     check(vertexPages.buffer(replacement) !== oldPage && !oldAllocation.isFreed)
     check(copyLock.withLock { !vertexPages.indexedBufferExposed(first) })
-    check(cpuPages.upload(first, 224, pageFactory) {})
+    check(publish(cpuPages, first, 224).grew)
     val cpuAllocation = checkNotNull(cpuPages.allocation(first))
     vertexPages.exposeIndexedBuffer(cpuAllocation)
     check(copyLock.withLock { vertexPages.indexedBufferExposed(first) })
@@ -165,33 +166,45 @@ fun main() {
     check(vertexPages.releaseEmptyPages())
     cpuPages.close()
     val oversized = meshes[1]
-    check(vertexPages.upload(oversized, 336, pageFactory) { check(it.byteLength == 336L) })
+    val bigReservation = publish(vertexPages, oversized, 336)
+    check(bigReservation.grew && bigReservation.allocation.byteLength == 336L)
     val oversizedAllocation = checkNotNull(vertexPages.allocation(oversized))
     val oversizedPage = vertexPages.buffer(oversizedAllocation)
     vertexPages.retire(oversized)
     check(oversizedAllocation.isFreed && vertexPages.releaseEmptyPages() && oversizedPage.isClosed)
     vertexPages.close()
     check(!oldPage.isClosed)
-    val submittedRead = oldRead.allocation.retainRead()
-    oldRead.close()
+    val submittedRead = copyLock.withLock {
+        java.util.concurrent.CompletableFuture.supplyAsync {
+            val allocation = oldRead.allocation
+            val group = allocation.owner.retainGroup(listOf(allocation, allocation))
+            oldRead.close()
+            oldRead.close()
+            group
+        }.get(5, java.util.concurrent.TimeUnit.SECONDS)
+    }
     check(!oldAllocation.isFreed && !oldPage.isClosed)
+    copyLock.withLock {
+        java.util.concurrent.CompletableFuture.runAsync { submittedRead.close() }
+            .get(5, java.util.concurrent.TimeUnit.SECONDS)
+    }
     submittedRead.close()
     check(oldAllocation.isFreed && oldPage.isClosed)
     check(runCatching { oldRead.allocation.retainRead() }.exceptionOrNull() is TerrainGeometryReadFailure.RetiredAllocation)
 
     val exposed = D3D12TerrainVertexPages(4096, 32, copyLock)
-    exposed.upload(first, 56, pageFactory) {}
+    publish(exposed, first, 56)
     val exposedBuffer = exposed.exposeIndexedBuffer(checkNotNull(exposed.allocation(first)))
-    check(runCatching { exposed.upload(oversized, 56, pageFactory) { throw copyFailure } }
-        .exceptionOrNull() === copyFailure)
+    copyLock.withLock { exposed.discard(exposed.reserve(56, pageFactory)) }
     check(copyLock.withLock { !exposed.indexedBufferExposed(oversized) })
-    check(!exposed.upload(oversized, 56, pageFactory) { check(it.buffer === exposedBuffer) })
+    val exposedReservation = publish(exposed, oversized, 56)
+    check(!exposedReservation.grew && exposedReservation.allocation.buffer === exposedBuffer)
     check(copyLock.withLock { exposed.indexedBufferExposed(oversized) })
     exposed.close()
     check(copyLock.withLock { !exposed.indexedBufferExposed(first) && !exposed.indexedBufferExposed(oversized) })
 
-    val firstOversized = D3D12TerrainVertexPages(256, 20, ReentrantLock())
-    firstOversized.upload(first, 400, pageFactory) {}
+    val firstOversized = D3D12TerrainVertexPages(256, 20, copyLock)
+    publish(firstOversized, first, 400)
     val large = firstOversized.leases.requireAllocation(checkNotNull(firstOversized.allocation(first)))
     check(runCatching { large.owner.retainGroup(listOf(large, oldRead.allocation)) }.isFailure)
     val inFlight = large.owner.retainGroup(listOf(large, large))
@@ -201,31 +214,83 @@ fun main() {
     inFlight.close()
     check(firstOversized.releaseEmptyPages() && large.buffer.isClosed)
     firstOversized.close()
+    repeat(128) {
+        val pool = D3D12TerrainVertexPages(256, 20, copyLock)
+        val fact = publish(pool, first, 80).allocation
+        val pin = fact.retainRead()
+        val gate = java.util.concurrent.CountDownLatch(1)
+        val reader = java.util.concurrent.CompletableFuture.runAsync {
+            gate.await()
+            try {
+                fact.retainRead().use { check(!fact.buffer.isClosed && !fact.allocation.isFreed) }
+            } catch (_: TerrainGeometryReadFailure.RetiredAllocation) {
+                // The last release won the race.
+            }
+        }
+        val release = java.util.concurrent.CompletableFuture.runAsync {
+            gate.await()
+            pin.close()
+        }
+        gate.countDown()
+        pool.close()
+        java.util.concurrent.CompletableFuture.allOf(reader, release).get(5, java.util.concurrent.TimeUnit.SECONDS)
+        check(fact.buffer.isClosed && fact.allocation.isFreed)
+        check(runCatching { fact.retainRead() }.exceptionOrNull() is TerrainGeometryReadFailure.RetiredAllocation)
+    }
+    println("PASS concurrent terrain retirement: owner, final read, detached heap and terminal rejection")
+
+    val previous = D3D12TerrainVertexPages(256, 20, copyLock)
+    val oldA = publish(previous, first, 80).allocation
+    val oldB = publish(previous, oversized, 80).allocation
+    val held = oldA.owner.retainGroup(listOf(oldA, oldB))
+    val retiredPages = TerrainGeometryAllocations.Retirements()
+    copyLock.withLock {
+        retiredPages.enqueue(previous.leases)
+        retiredPages.drain(1)
+        check(!oldA.buffer.isClosed && !oldB.buffer.isClosed)
+        retiredPages.close()
+    }
+    val nextPages = D3D12TerrainVertexPages(256, 20, copyLock)
+    val fresh = publish(nextPages, first, 80).allocation
+    check(fresh.generation != oldA.generation && fresh.buffer !== oldA.buffer)
+    val submitted = oldB.retainRead()
+    held.close()
+    check(!oldB.buffer.isClosed && !oldB.allocation.isFreed)
+    submitted.close()
+    check(oldA.buffer.isClosed && oldA.allocation.isFreed && oldB.allocation.isFreed)
+    check(!fresh.buffer.isClosed)
+    nextPages.close()
+    val frameBudget = TerrainSectionUploads.LoadingBudget()
+    check(frameBudget.admit(8 shl 20) && !frameBudget.admit(1))
+    frameBudget.reset()
+    check(frameBudget.admit(9 shl 20) && !frameBudget.admit(1))
+    val emptyBudget = TerrainSectionUploads.LoadingBudget()
+    repeat(48) { check(emptyBudget.admit(0)) }
+    check(!emptyBudget.admit(0))
+    println("PASS old generation, delayed submission, loading bytes and batch limits")
+
     val movable = D3D12TerrainVertexPages(256, 20, copyLock)
-    movable.upload(first, 224, pageFactory) {}
+    publish(movable, first, 224)
     val targetPage = movable.buffer(checkNotNull(movable.allocation(first)))
-    movable.upload(oversized, 40, pageFactory) {}
+    publish(movable, oversized, 40)
     val oldCompact = copyLock.withLock { checkNotNull(movable.publishedAllocation(oversized)) }
     val priorFrame = oldCompact.retainRead()
     movable.retire(first)
-    check(runCatching {
-        movable.relocateSparsePage { source, destination ->
-            check(source === oldCompact && destination.buffer === targetPage)
-            throw copyFailure
-        }
-    }.exceptionOrNull() === copyFailure)
+    val cancelledMove = copyLock.withLock { checkNotNull(movable.reserveRelocation()) }
+    check(cancelledMove.source.allocation === oldCompact && cancelledMove.destination.allocation.buffer === targetPage)
+    copyLock.withLock { movable.discard(cancelledMove.destination) }
+    cancelledMove.source.close()
     check(copyLock.withLock { movable.publishedAllocation(oversized) } === oldCompact)
-    val copying = mutableListOf<TerrainGeometryAllocations.ReadLease>()
-    var relocated: TerrainGeometryAllocations.Allocation? = null
-    check(movable.relocateSparsePage { source, destination ->
-        check(movable.publishedAllocation(oversized) === oldCompact && source.byteLength == destination.byteLength)
-        relocated = destination
-        copying += source.retainRead()
-        copying += destination.retainRead()
-    })
+    val move = copyLock.withLock { checkNotNull(movable.reserveRelocation()) }
+    val relocated = move.destination.allocation
+    check(copyLock.withLock { movable.publishedAllocation(oversized) } === oldCompact)
+    check(move.source.allocation.byteLength == relocated.byteLength)
+    val copying = relocated.retainRead()
+    copyLock.withLock { movable.publish(move.mesh, move.destination) }
     val current = copyLock.withLock { checkNotNull(movable.publishedAllocation(oversized)) }
     check(current === relocated && current.buffer === targetPage)
-    copying.forEach { it.close() }
+    copying.close()
+    move.source.close()
     check(!movable.releaseEmptyPages() && !oldCompact.buffer.isClosed)
     priorFrame.close()
     check(movable.releaseEmptyPages() && oldCompact.buffer.isClosed)

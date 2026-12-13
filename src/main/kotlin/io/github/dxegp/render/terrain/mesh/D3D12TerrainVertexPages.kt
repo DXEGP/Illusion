@@ -52,61 +52,69 @@ internal class D3D12TerrainVertexPages(private val pageBytes: Long, private val 
     private var closed = false
     private var relocationCursor = Int.MAX_VALUE
 
-    fun upload(mesh: SectionMesh, byteLength: Long, createPage: (Long) -> D3D12GpuBuffer,
-        recordCopy: (TerrainGeometryAllocations.Allocation) -> Unit): Boolean = lock.withLock {
-        check(!closed) { "Terrain vertex pages are closed" }
+    class Reservation(val allocation: TerrainGeometryAllocations.Allocation, val grew: Boolean)
+
+    class Relocation(val mesh: SectionMesh, val source: TerrainGeometryAllocations.ReadLease,
+        val destination: Reservation)
+
+    fun reserve(byteLength: Long, createPage: (Long) -> D3D12GpuBuffer): Reservation {
+        check(lock.isHeldByCurrentThread && !closed)
         require(byteLength > 0L)
-        var allocation = pages.firstNotNullOfOrNull { page ->
+        leases.drainReturnedRanges()
+        val existing = pages.firstNotNullOfOrNull { page ->
             if (reuse == RangeReuse.FRESH_CPU_WRITES && page.indexedBufferExposed) null
             else page.allocator.allocate(byteLength, alignment)
         }
-        val grew = allocation == null
-        if (allocation == null) {
-            val paddedLength = Math.addExact(byteLength, alignment.toLong())
-            val preferredSize = if (pages.isEmpty()) pageBytes else growthPageBytes
-            val capacity = maxOf(preferredSize, Math.multiplyExact((paddedLength - 1L).takeHighestOneBit(), 2L))
-            val page = Page(createPage(capacity), indexedExposure, residentLayer?.let(::D3D12TerrainRegionPage))
-            try {
-                allocation = checkNotNull(page.allocator.allocate(byteLength, alignment))
-                pages += page
-            } catch (failure: Throwable) {
-                page.buffer.close()
-                throw failure
-            }
-        }
+        if (existing != null) return Reservation(reserveRange(existing, byteLength), false)
 
-        recordAndPublish(mesh, allocation, byteLength, recordCopy)
-        grew
+        val paddedLength = Math.addExact(byteLength, alignment.toLong())
+        val preferredSize = if (pages.isEmpty()) pageBytes else growthPageBytes
+        val capacity = maxOf(preferredSize, Math.multiplyExact((paddedLength - 1L).takeHighestOneBit(), 2L))
+        val page = Page(createPage(capacity), indexedExposure, residentLayer?.let(::D3D12TerrainRegionPage))
+        val fact = try {
+            reserveRange(checkNotNull(page.allocator.allocate(byteLength, alignment)), byteLength)
+        } catch (failure: Throwable) {
+            page.buffer.close()
+            throw failure
+        }
+        pages += page
+        return Reservation(fact, true)
     }
 
-    private fun recordAndPublish(mesh: SectionMesh, allocation: TlsfAllocator.Allocation, byteLength: Long,
-        recordCopy: (TerrainGeometryAllocations.Allocation) -> Unit) {
+    private fun reserveRange(allocation: TlsfAllocator.Allocation, byteLength: Long): TerrainGeometryAllocations.Allocation {
         val page = allocation.heap as Page
-        val fact = try {
-            checkNotNull(leases.reserveUpload(page.allocator, allocation, page.buffer, byteLength))
+        return try {
+            checkNotNull(leases.reserveUpload(page.allocator, allocation, page.buffer, byteLength, page.regions))
         } catch (failure: Throwable) {
             page.allocator.free(allocation)
             throw failure
         }
-        try {
-            recordCopy(fact)
-            if (page.regions != null) {
-                val geometry = (mesh as? D3D12SectionGeometryOwner)?.d3d12Geometry
-                val node = geometry?.sectionNode
-                if (node != null) geometry.snapshot(page.regions.layer)?.let { page.regions.publish(node, it, fact) }
-            }
-        } catch (failure: Throwable) {
-            leases.retireAllocation(allocation)
-            throw failure
+    }
+
+    fun publish(mesh: SectionMesh, reservation: Reservation) {
+        check(lock.isHeldByCurrentThread && !closed)
+        val fact = reservation.allocation
+        val page = fact.allocation.heap as Page
+        if (page.regions != null) {
+            val geometry = (mesh as? D3D12SectionGeometryOwner)?.d3d12Geometry
+            val node = geometry?.sectionNode
+            if (node != null) geometry.snapshot(page.regions.layer)?.let { page.regions.publish(node, it, fact) }
         }
         page.residents[fact] = mesh
         if (page.indexedBufferExposed) indexedExposure.add(mesh)
-        page.liveBytes += byteLength
+        page.liveBytes += fact.byteLength
         published.put(mesh, fact)?.let(::retireResident)
     }
 
-    fun relocateSparsePage(recordCopy: (TerrainGeometryAllocations.Allocation, TerrainGeometryAllocations.Allocation) -> Unit): Boolean = lock.withLock {
-        if (pages.size < 2) return@withLock false
+    fun discard(reservation: Reservation) {
+        check(lock.isHeldByCurrentThread)
+        leases.retireAllocation(reservation.allocation.allocation)
+    }
+
+    fun reserveRelocation(): Relocation? {
+        check(lock.isHeldByCurrentThread && !closed)
+        leases.drainReturnedRanges()
+        if (pages.size < 2) return null
         repeat(minOf(4, pages.size - 1)) {
             if (relocationCursor !in 1 until pages.size) relocationCursor = pages.lastIndex
             val sourceIndex = relocationCursor--
@@ -115,11 +123,11 @@ internal class D3D12TerrainVertexPages(private val pageBytes: Long, private val 
             val [current, mesh] = source.residents.entries.first()
             for (index in (sourceIndex - 1) downTo (sourceIndex - 8).coerceAtLeast(0)) {
                 val destination = pages[index].allocator.allocate(current.byteLength, alignment) ?: continue
-                recordAndPublish(mesh, destination, current.byteLength) { recordCopy(current, it) }
-                return@withLock true
+                val reserved = Reservation(reserveRange(destination, current.byteLength), false)
+                return Relocation(mesh, current.retainRead(), reserved)
             }
         }
-        false
+        return null
     }
 
     private fun retireResident(allocation: TerrainGeometryAllocations.Allocation) {
@@ -164,6 +172,7 @@ internal class D3D12TerrainVertexPages(private val pageBytes: Long, private val 
     }
 
     fun releaseEmptyPages(): Boolean = lock.withLock {
+        leases.drainReturnedRanges()
         var released = false
         val iterator = pages.iterator()
         var keptRegularPage = false

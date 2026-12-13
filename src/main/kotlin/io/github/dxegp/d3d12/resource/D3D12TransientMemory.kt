@@ -4,9 +4,27 @@ import com.mojang.renderpearl.api.buffers.GpuBuffer
 import com.mojang.renderpearl.api.buffers.GpuBufferSlice
 import com.mojang.renderpearl.api.buffers.TransientMemory
 import io.github.dxegp.d3d12.ffi.MCDR_ABI
+import io.github.dxegp.d3d12.ffi.MCDRLayout
 import io.github.dxegp.diagnostics.IllusionLogger
 import java.nio.ByteBuffer
+import java.lang.foreign.Arena
+import java.lang.foreign.MemorySegment
+import java.lang.foreign.ValueLayout.JAVA_LONG
 import java.util.IdentityHashMap
+import jdk.jfr.Event
+import jdk.jfr.EventType
+import jdk.jfr.Name
+
+@Name("io.github.dxegp.TerrainCopyBatch")
+internal class TerrainCopyBatchEvent : Event() {
+    @JvmField var sectionLayers = 0
+    @JvmField var copies = 0
+    @JvmField var bytes = 0L
+    @JvmField var recorded = false
+    companion object {
+        val type: EventType = EventType.getEventType(TerrainCopyBatchEvent::class.java)
+    }
+}
 
 class D3D12TransientMemory(private val ctx: Long, private val ensureListOpen: Runnable,
     private val beforeCopy: Runnable = Runnable {}) : TransientMemory {
@@ -27,7 +45,104 @@ class D3D12TransientMemory(private val ctx: Long, private val ensureListOpen: Ru
     private val mapped = uploadArena(4096L)
     private val staging = uploadArena(512L * 1024L)
 
-    private fun isComplete(fence: Long): Boolean = MCDR_ABI.D3D12WaitForFence(ctx, fence, 0L)
+    private var completeThrough = 0L
+    private var incompleteFrom = Long.MAX_VALUE
+    internal var terrainCopiesActive = false
+        private set
+    private var copyArena: Arena? = null
+    private var copyRecords = MemorySegment.NULL
+    private var copyTargets = arrayOfNulls<D3D12GpuBuffer>(0)
+    private var copyCount = 0
+    private var copyBytes = 0L
+    private var copySectionLayers = 0
+
+    private fun isComplete(fence: Long): Boolean {
+        if (fence <= completeThrough) return true
+        if (terrainCopiesActive && fence >= incompleteFrom) return false
+        val complete = MCDR_ABI.D3D12WaitForFence(ctx, fence, 0L)
+        if (complete) completeThrough = fence else if (terrainCopiesActive) incompleteFrom = fence
+        return complete
+    }
+
+    internal fun beginTerrainCopies(sectionLayers: Int = 0) {
+        check(!closed && !terrainCopiesActive)
+        ensureListOpen.run()
+        copySectionLayers = sectionLayers
+        incompleteFrom = Long.MAX_VALUE
+        terrainCopiesActive = true
+    }
+
+    internal fun stageTerrainCopy(destination: GpuBufferSlice, data: ByteBuffer): Boolean {
+        if (!terrainCopiesActive) return false
+        val bytes = data.remaining().toLong()
+        require(bytes in 1L..destination.length())
+        val allocation = staging.allocate(bytes, 4L, GpuBuffer.USAGE_MAP_WRITE or GpuBuffer.USAGE_COPY_SRC)
+        allocation.resource.writeUnpublishedVertices(allocation.offset, data)
+        recordBufferCopy(allocation.resource.slice(allocation.offset, bytes), destination, bytes)
+        return true
+    }
+
+    internal fun recordBufferCopy(source: GpuBufferSlice, destination: GpuBufferSlice, bytes: Long) {
+        require(bytes in 0L..source.length() && bytes <= destination.length())
+        val target = destination.buffer() as D3D12GpuBuffer
+        val sourceHandle = (source.buffer() as D3D12GpuBuffer).handle()
+        if (!terrainCopiesActive) {
+            check(MCDR_ABI.D3D12CopyBufferChecked(ctx, sourceHandle, source.offset(), target.handle(),
+                destination.offset(), bytes)) { "Buffer copy recording failed: ${MCDR_ABI.D3D12LastError()}" }
+            target.recordWrite()
+            return
+        }
+        if (copyCount == copyTargets.size) {
+            val capacity = maxOf(64, Math.multiplyExact(copyCount, 2))
+            val targets = copyTargets.copyOf(capacity)
+            val arena = Arena.ofShared()
+            val records = try {
+                arena.allocate(MCDRLayout.BUFFER_COPY_REGION, capacity.toLong()).also {
+                    if (copyCount > 0) MemorySegment.copy(copyRecords, 0L, it, 0L, copyRecords.byteSize())
+                }
+            } catch (failure: Throwable) {
+                arena.close()
+                throw failure
+            }
+            copyArena?.close()
+            copyArena = arena
+            copyRecords = records
+            copyTargets = targets
+        }
+        val offset = copyCount * MCDRLayout.BUFFER_COPY_REGION.byteSize()
+        copyRecords.set(JAVA_LONG, offset, sourceHandle)
+        copyRecords.set(JAVA_LONG, offset + 8L, source.offset())
+        copyRecords.set(JAVA_LONG, offset + 16L, target.handle())
+        copyRecords.set(JAVA_LONG, offset + 24L, destination.offset())
+        copyRecords.set(JAVA_LONG, offset + 32L, bytes)
+        copyTargets[copyCount++] = target
+        copyBytes += bytes
+    }
+
+    internal fun flushTerrainCopies() {
+        check(terrainCopiesActive)
+        try {
+            if (copyCount == 0) return
+            val event = if (TerrainCopyBatchEvent.type.isEnabled) TerrainCopyBatchEvent().also {
+                it.sectionLayers = copySectionLayers
+                it.copies = copyCount
+                it.bytes = copyBytes
+                it.begin()
+            } else null
+            val recorded = try {
+                MCDR_ABI.D3D12CopyBufferBatchChecked(ctx, copyRecords, copyCount).also { event?.recorded = it }
+            } finally { event?.commit() }
+            check(recorded) { "Terrain copy recording failed: ${MCDR_ABI.D3D12LastError()}" }
+            for (index in 0 until copyCount) checkNotNull(copyTargets[index]).recordWrite()
+        } finally { discardTerrainCopies() }
+    }
+
+    internal fun discardTerrainCopies() {
+        copyTargets.fill(null, 0, copyCount)
+        copyCount = 0
+        copyBytes = 0L
+        terrainCopiesActive = false
+    }
 
     private fun uploadArena(pageSize: Long) = SubmissionUploadArena(
         pageSize, 8L * 1024L * 1024L, 12L * 1024L * 1024L,
@@ -153,6 +268,7 @@ class D3D12TransientMemory(private val ctx: Long, private val ensureListOpen: Ru
 
     fun rotate(submittedFence: Long) {
         check(!closed) { "D3D12TransientMemory is closed" }
+        check(!terrainCopiesActive)
         uploadRecording?.seal()
         uploadRecording = null
         uploadReads.seal(submittedFence)
@@ -201,7 +317,7 @@ class D3D12TransientMemory(private val ctx: Long, private val ensureListOpen: Ru
     }
 
     internal fun retainUploadDestination(owner: Any, acquire: () -> AutoCloseable) {
-        beginAllocation()
+        if (!terrainCopiesActive) beginAllocation()
         retainOriginalDrawRead(owner, acquire)
     }
 
@@ -216,6 +332,7 @@ class D3D12TransientMemory(private val ctx: Long, private val ensureListOpen: Ru
         buffers.drainAfterCompletion()
         originalDrawReads.drainAfterCompletion()
         originalDrawOwners.clear()
+        copyArena?.close()
         closed = true
     }
 

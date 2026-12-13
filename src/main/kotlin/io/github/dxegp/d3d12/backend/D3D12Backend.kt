@@ -74,6 +74,14 @@ class D3D12Backend : GpuBackend {
             try {
                 D3D12Settings.pushToNative()
                 D3D12TerrainWorkGraph.requireSupport()
+                val terrainPackage = D3D12TerrainWorkGraph::class.java.packageName
+                for (name in arrayOf("D3D12TerrainVertexBuffer", "D3D12TerrainVertexPages", "TerrainGeometryAllocations",
+                    "TerrainGeometryAllocations\$Allocation", "TerrainGeometryAllocations\$ReadLease",
+                    "TerrainGeometryAllocations\$ReadGroupLease", "TerrainSectionUploads", "TerrainSectionUploads\$Upload",
+                    "D3D12MeshDrawCapture\$ResidentBatch", "D3D12TerrainRegionPage", "D3D12TerrainWorkGraph\$Prepared")) {
+                    Class.forName("$terrainPackage.$name", false, javaClass.classLoader)
+                }
+                Class.forName("io.github.dxegp.d3d12.resource.TerrainCopyBatchEvent", false, javaClass.classLoader)
                 D3D12VariableShadingRate.applyDeviceRate()
                 NvidiaReflex.applyDeviceMode()
                 D3D12ExitWatchdog.start(Thread.currentThread())

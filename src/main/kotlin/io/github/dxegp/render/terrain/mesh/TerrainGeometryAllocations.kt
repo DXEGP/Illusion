@@ -8,7 +8,11 @@ import net.minecraft.client.renderer.chunk.ChunkSectionLayer
 import net.minecraft.client.renderer.chunk.SectionMesh
 import net.minecraft.client.renderer.chunk.SectionRenderDispatcher
 import java.util.IdentityHashMap
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
 import java.util.concurrent.locks.ReentrantLock
 import kotlin.concurrent.withLock
 
@@ -24,34 +28,116 @@ interface TerrainGeometryAllocationOwner {
     val terrainGeometryBufferUsage: Int
 }
 
+interface TerrainIndexGeneration {
+    fun rotateIndex(retirements: TerrainGeometryAllocations.Retirements)
+}
+
 interface TerrainGeometryExtractionSource {
     val terrainGeometryDispatcher: TerrainGeometryAllocations.Dispatcher?
+    fun releaseTerrainView(releaseSections: Runnable)
 }
 
 class TerrainGeometryAllocations(private val lock: ReentrantLock) {
     internal val identity = nextOwnerIdentity.incrementAndGet()
-    private class Heap(val buffer: GpuBuffer) {
-        val allocations = IdentityHashMap<TlsfAllocator.Allocation, Allocation>()
-        var closeRequested = false
+
+    internal class Heap(val buffer: GpuBuffer, val region: AutoCloseable?) {
+        private val returned = AtomicReference<Allocation?>()
+        private val draining = AtomicBoolean()
+        @Volatile var detached = false
+            private set
+        private var ranges = 0
+        private var closed = false
+
+        fun attachRange() {
+            check(!detached)
+            ranges = Math.incrementExact(ranges)
+        }
+
+        fun returnRange(fact: Allocation) {
+            do {
+                val head = returned.get()
+                fact.nextReturned = head
+            } while (!returned.compareAndSet(head, fact))
+            if (detached) drainDetached()
+        }
+
+        fun detach() {
+            check(!detached)
+            detached = true
+            drainDetached()
+        }
+
+        // Once detached there is no dispatcher left to collect the last fence returns.
+        private fun drainDetached() {
+            do {
+                if (!draining.compareAndSet(false, true)) return
+                try {
+                    drain()
+                    if (ranges == 0 && !closed) {
+                        closed = true
+                        buffer.close()
+                    }
+                } finally {
+                    draining.set(false)
+                }
+            } while (returned.get() != null)
+        }
+
+        // The dispatcher owns TLSF until detach hands it to a single consumer.
+        fun drain() {
+            if (returned.get() == null) return
+            var current = returned.getAndSet(null)
+            while (current != null) {
+                val fact = current
+                current = fact.nextReturned
+                fact.nextReturned = null
+                fact.allocator.free(fact.allocation)
+                check(--ranges >= 0)
+            }
+        }
     }
 
     class Allocation internal constructor(
         internal val owner: TerrainGeometryAllocations,
         internal val allocator: TlsfAllocator,
         internal val allocation: TlsfAllocator.Allocation,
-        val buffer: GpuBuffer,
+        internal val heap: Heap,
         val offset: Long,
         val byteLength: Long,
         val capacity: Long,
         val generation: Long,
     ) {
-        // Accessed only while holding the extraction collector monitor.
+        val buffer get() = heap.buffer
+        // Only the extraction collector touches extractionRead, only the terminal release links nextReturned.
         internal var extractionRead: D3D12MeshDrawCapture.ExtractionRead? = null
-        internal var references = 0
-        // An unpublished or fully released range cannot acquire its first reader.
-        internal var retired = true
+        internal var nextReturned: Allocation? = null
+        private val references = AtomicInteger(1)
 
-        fun retainRead(): ReadLease = owner.retainRead(this)
+        internal fun acquire() {
+            while (true) {
+                val count = references.get()
+                if (count == 0) throw TerrainGeometryReadFailure.RetiredAllocation(
+                    "Terrain allocation $generation has retired")
+                check(count in 1 until Int.MAX_VALUE)
+                if (references.compareAndSet(count, count + 1)) return
+            }
+        }
+
+        internal fun release() {
+            while (true) {
+                val count = references.get()
+                check(count > 0)
+                if (!references.compareAndSet(count, count - 1)) continue
+                if (count == 1) heap.returnRange(this)
+                return
+            }
+        }
+
+        fun retainRead(): ReadLease {
+            val lease = ReadLease(this)
+            acquire()
+            return lease
+        }
 
         fun requireRange(actualBuffer: GpuBuffer, actualOffset: Long, length: Long) {
             if (buffer !== actualBuffer || offset != actualOffset || length <= 0L || length > byteLength) {
@@ -63,26 +149,75 @@ class TerrainGeometryAllocations(private val lock: ReentrantLock) {
     }
 
     class ReadLease internal constructor(val allocation: Allocation) : AutoCloseable {
-        private var closed = false
+        private val closed = AtomicBoolean(false)
 
         override fun close() {
-            allocation.owner.releaseRead(this)
-        }
-
-        internal fun markClosed(): Boolean {
-            if (closed) return false
-            closed = true
-            return true
+            if (closed.compareAndSet(false, true)) allocation.release()
         }
     }
 
     class Dispatcher(private val lock: ReentrantLock) {
+        @Volatile internal var uploads = TerrainSectionUploads()
+            private set
+        private val retirements = Retirements()
+        private var retiringView = false
+        internal val releasingView get() = lock.isHeldByCurrentThread && retiringView
+        private val loadingBudget = TerrainSectionUploads.LoadingBudget()
+        private var loading = false
+
+        fun tryUploadLoading(dispatcher: SectionRenderDispatcher) {
+            if (!lock.tryLock()) return
+            try {
+                loadingBudget.reset()
+                loading = true
+                dispatcher.uploadTerrainBuffersToGpu()
+            } finally {
+                loading = false
+                lock.unlock()
+            }
+        }
+
+        internal fun prepareUploads() {
+            check(lock.isHeldByCurrentThread)
+            retirements.drain(256)
+            uploads.drain(this, if (loading) loadingBudget else null)
+        }
+
+        internal fun releaseView(releaseSections: Runnable) {
+            check(lock.isHeldByCurrentThread && !retiringView && !uploads.isClosed)
+            retiringView = true
+            try {
+                // Reset cancels the tasks before a late worker can observe the next queue.
+                releaseSections.run()
+                uploads.close()
+                for (layer in layers) {
+                    if (layer == null) continue
+                    (layer.vertex as D3D12TerrainVertexBuffer).rotatePages(retirements)
+                    (layer.index as TerrainIndexGeneration).rotateIndex(retirements)
+                }
+                uploads = TerrainSectionUploads()
+            } finally {
+                retiringView = false
+            }
+        }
+
+        internal fun close() {
+            check(lock.isHeldByCurrentThread)
+            uploads.close()
+            retirements.close()
+        }
+
         private class Layer {
             var vertex: UberGpuBuffer<SectionMesh>? = null
             var index: UberGpuBuffer<SectionMesh>? = null
         }
 
         private val layers = arrayOfNulls<Layer>(ChunkSectionLayer.entries.size)
+
+        internal fun vertexBuffer(layer: ChunkSectionLayer) =
+            checkNotNull(layers[layer.ordinal]?.vertex) as D3D12TerrainVertexBuffer
+
+        internal fun indexBuffer(layer: ChunkSectionLayer) = checkNotNull(layers[layer.ordinal]?.index)
 
         fun attachBuffer(layer: ChunkSectionLayer, buffer: UberGpuBuffer<SectionMesh>) {
             val adapter = buffer as TerrainGeometryAllocationOwner
@@ -138,107 +273,126 @@ class TerrainGeometryAllocations(private val lock: ReentrantLock) {
     }
 
     private val heaps = IdentityHashMap<GpuBuffer, Heap>()
-    private val allocations = IdentityHashMap<TlsfAllocator.Allocation, Allocation>()
+    private val detachedBuffers = java.util.WeakHashMap<GpuBuffer, Unit>()
+    @Volatile private var activePages = emptyArray<Heap>()
+    private val allocations = ConcurrentHashMap<TlsfAllocator.Allocation, Allocation>()
     private var retired = false
 
+    internal fun drainReturnedRanges() {
+        check(lock.isHeldByCurrentThread)
+        for (page in activePages) page.drain()
+    }
+
+    class Retirements : AutoCloseable {
+        private val pending = ArrayDeque<TerrainGeometryAllocations>()
+        private var ranges: MutableIterator<Allocation>? = null
+
+        fun enqueue(owner: TerrainGeometryAllocations) {
+            check(owner.lock.isHeldByCurrentThread && !owner.retired)
+            owner.retired = true
+            pending.addLast(owner)
+        }
+
+        internal fun drain(limit: Int) {
+            var remaining = limit
+            while (pending.isNotEmpty() && remaining > 0) {
+                val owner = pending.first()
+                check(owner.lock.isHeldByCurrentThread)
+                val iterator = ranges ?: owner.allocations.values.iterator().also { ranges = it }
+                while (remaining > 0 && iterator.hasNext()) {
+                    val fact = iterator.next()
+                    iterator.remove()
+                    fact.release()
+                    if (!fact.heap.detached) fact.heap.drain()
+                    remaining--
+                }
+                if (iterator.hasNext()) return
+                for (page in owner.activePages) {
+                    page.region?.close()
+                    page.detach()
+                }
+                pending.removeFirst()
+                ranges = null
+            }
+        }
+
+        override fun close() {
+            while (pending.isNotEmpty()) drain(Int.MAX_VALUE)
+        }
+    }
+
     fun reserveUpload(allocator: TlsfAllocator, allocation: TlsfAllocator.Allocation,
-        buffer: GpuBuffer, byteLength: Long): Allocation? = lock.withLock {
+        buffer: GpuBuffer, byteLength: Long, region: AutoCloseable? = null): Allocation? = lock.withLock {
         if (buffer !is D3D12GpuBuffer) return@withLock null
-        check(!retired && !allocation.isFreed) { "Cannot publish retired terrain geometry" }
-        require(byteLength > 0L && byteLength <= allocation.size)
+        check(!retired && !allocation.isFreed && !buffer.isClosed && buffer !in detachedBuffers) { "Cannot publish retired terrain geometry" }
+        require(byteLength in 1L..allocation.size && allocation.offsetFromHeap in 0L..(buffer.size() - byteLength))
         check(!allocations.containsKey(allocation)) { "Terrain allocation was published twice" }
-        val heap = heaps.getOrPut(buffer) { Heap(buffer) }
-        check(!heap.closeRequested) { "Cannot upload into a closing terrain heap" }
-        val fact = Allocation(this, allocator, allocation, buffer, allocation.offsetFromHeap,
+        val heap = heaps[buffer] ?: Heap(buffer, region).also {
+            heaps[buffer] = it
+            activePages = heaps.values.toTypedArray()
+        }
+        val fact = Allocation(this, allocator, allocation, heap, allocation.offsetFromHeap,
             byteLength, allocation.size, nextGeneration.incrementAndGet())
+        heap.attachRange()
         allocations[allocation] = fact
-        heap.allocations[allocation] = fact
-        fact.retired = false
         fact
     }
 
-    fun requireAllocation(allocation: TlsfAllocator.Allocation): Allocation = lock.withLock {
+    fun requireAllocation(allocation: TlsfAllocator.Allocation): Allocation =
         allocations[allocation] ?: throw TerrainGeometryReadFailure.MissingAllocation(
             "Unregistered terrain allocation at ${allocation.offsetFromHeap}")
-    }
 
     fun retireAllocation(allocation: TlsfAllocator.Allocation): Boolean = lock.withLock {
-        val fact = allocations[allocation] ?: return@withLock false
-        fact.retired = true
-        if (fact.references == 0) freeAllocation(fact)
+        val fact = allocations.remove(allocation) ?: return@withLock false
+        fact.release()
+        if (!fact.heap.detached) fact.heap.drain()
         true
+    }
+
+    fun nextGenerationOwner(): TerrainGeometryAllocations {
+        check(lock.isHeldByCurrentThread && retired)
+        return TerrainGeometryAllocations(lock)
     }
 
     fun retireAll() = lock.withLock {
+        if (retired) return@withLock
         retired = true
-        for (fact in allocations.values.toList()) {
-            fact.retired = true
-            if (fact.references == 0) freeAllocation(fact)
-        }
+        for (fact in allocations.values) fact.release()
+        allocations.clear()
+        drainReturnedRanges()
     }
 
     fun closeHeap(buffer: GpuBuffer): Boolean = lock.withLock {
-        val heap = heaps[buffer] ?: return@withLock false
-        heap.closeRequested = true
-        closeRetiredHeap(heap)
+        val heap = heaps.remove(buffer) ?: return@withLock buffer in detachedBuffers
+        detachedBuffers[buffer] = Unit
+        activePages = heaps.values.toTypedArray()
+        heap.detach()
         true
     }
 
-    private fun retainRead(allocation: Allocation): ReadLease = lock.withLock {
-        incrementRead(allocation)
-        ReadLease(allocation)
-    }
-
-    internal fun retainGroup(group: List<Allocation>): AutoCloseable = lock.withLock {
+    internal fun retainGroup(group: List<Allocation>): AutoCloseable {
+        val lease = ReadGroupLease(group)
         var retained = 0
         try {
-            for (allocation in group) {
-                require(allocation.owner === this)
-                incrementRead(allocation)
+            for (index in group.indices) {
+                val fact = group[index]
+                require(fact.owner === this)
+                fact.acquire()
                 retained++
             }
         } catch (failure: Throwable) {
-            for (index in 0 until retained) decrementRead(group[index])
+            for (index in 0 until retained) group[index].release()
             throw failure
         }
-        AutoCloseable {
-            lock.withLock {
-                for (index in 0 until retained) decrementRead(group[index])
-                retained = 0
-            }
-        }
+        return lease
     }
 
-    private fun incrementRead(allocation: Allocation) {
-        if (allocation.retired && allocation.references == 0) {
-            throw TerrainGeometryReadFailure.RetiredAllocation("Terrain allocation ${allocation.generation} has retired")
-        }
-        allocation.references = Math.incrementExact(allocation.references)
-    }
+    private class ReadGroupLease(private val group: List<Allocation>) : AutoCloseable {
+        private val closed = AtomicBoolean(false)
 
-    private fun releaseRead(lease: ReadLease) = lock.withLock {
-        if (!lease.markClosed()) return@withLock
-        decrementRead(lease.allocation)
-    }
-
-    private fun decrementRead(allocation: Allocation) {
-        check(allocation.references > 0)
-        allocation.references--
-        if (allocation.references == 0 && allocation.retired) freeAllocation(allocation)
-    }
-
-    private fun freeAllocation(allocation: Allocation) {
-        allocation.allocator.free(allocation.allocation)
-        allocations.remove(allocation.allocation)
-        val heap = checkNotNull(heaps[allocation.buffer])
-        heap.allocations.remove(allocation.allocation)
-        closeRetiredHeap(heap)
-    }
-
-    private fun closeRetiredHeap(heap: Heap) {
-        if (heap.closeRequested && heap.allocations.isEmpty()) {
-            heap.buffer.close()
-            heaps.remove(heap.buffer)
+        override fun close() {
+            if (!closed.compareAndSet(false, true)) return
+            for (index in group.indices) group[index].release()
         }
     }
 

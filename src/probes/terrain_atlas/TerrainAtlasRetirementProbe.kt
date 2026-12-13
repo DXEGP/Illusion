@@ -228,10 +228,13 @@ fun main() {
     val thirdMesh = mesh()
     val expected = ByteArray(112) { (it * 13).toByte() }.also { it[29] = 91 }
     val copies = MCDR_ABI.copyCalls
-    fun publish(mesh: net.minecraft.client.renderer.chunk.SectionMesh) {
-        originals.upload(mesh, 112, { size -> D3D12GpuBuffer.createCpuInitializedVertexPage(size, "test indexed vertices") }) {
-            (it.buffer as D3D12GpuBuffer).writeUnpublishedVertices(it.offset, java.nio.ByteBuffer.wrap(expected))
+    fun publish(mesh: net.minecraft.client.renderer.chunk.SectionMesh) = copyLock.withLock {
+        val reserved = originals.reserve(112) { size ->
+            D3D12GpuBuffer.createCpuInitializedVertexPage(size, "test indexed vertices")
         }
+        val allocation = reserved.allocation
+        (allocation.buffer as D3D12GpuBuffer).writeUnpublishedVertices(allocation.offset, java.nio.ByteBuffer.wrap(expected))
+        originals.publish(mesh, reserved)
     }
     publish(firstMesh)
     val lookup = java.util.concurrent.FutureTask { originals.allocation(firstMesh) }

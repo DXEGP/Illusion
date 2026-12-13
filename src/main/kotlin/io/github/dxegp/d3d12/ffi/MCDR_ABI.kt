@@ -537,6 +537,9 @@ object MCDR_ABI {
             MCDRLayout.PTR, MCDRLayout.PTR, MCDRLayout.I64,
             MCDRLayout.PTR, MCDRLayout.I64, MCDRLayout.I64)
     }
+    @JvmField internal val MH_copybufferbatchchecked = linkRequiredDowncall("mcdr_dx12CopyBufferBatchChecked") {
+        MCDRLayout.COPY_BUFFER_BATCH_CHECKED
+    }
     @JvmField internal val MH_copybuffertotexture = linkRequiredDowncall("mcdr_dx12CopyBufferToTextureChecked") {
         fd(MCDRLayout.I32,
             MCDRLayout.PTR,
@@ -893,7 +896,7 @@ object MCDR_ABI {
      * This constant, the Kotlin mirrors and the native `layoutTable()` must agree — [verifyABI]
      * aborts before device creation otherwise.
      */
-    const val MCDR_ABI_VERSION: Int = 37
+    const val MCDR_ABI_VERSION: Int = 38
     /** `MCDR_FG_BACKEND_*`, value for value with `mcdr_abi.h`. */
     const val FG_BACKEND_NONE: Int = 0
     const val FG_BACKEND_DLSSG: Int = 1
@@ -2232,6 +2235,21 @@ object MCDR_ABI {
         return try {
             (MH_copybufferchecked!!.invokeExact(ptr(ctx), ptr(src), srcOffset,
                 ptr(dst), dstOffset, size) as Int) != 0
+        } catch (failure: Throwable) {
+            throw unexpected(failure)
+        }
+    }
+
+    /** Record the complete validated batch in order. Callers retain each buffer and the encoder. */
+    fun D3D12CopyBufferBatchChecked(ctx: Long, records: MemorySegment, count: Int): Boolean {
+        require(count >= 0)
+        val layout = MCDRLayout.BUFFER_COPY_REGION
+        require(count == 0 || records.isNative && records.address() != 0L &&
+            records.byteSize() >= count * layout.byteSize() && records.address() % layout.byteAlignment() == 0L)
+        requireLoaded()
+        return try {
+            val regions = if (count == 0) MemorySegment.NULL else records
+            (MH_copybufferbatchchecked!!.invokeExact(ptr(ctx), regions, count) as Int) != 0
         } catch (failure: Throwable) {
             throw unexpected(failure)
         }

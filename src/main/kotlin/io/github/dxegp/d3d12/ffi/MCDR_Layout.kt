@@ -37,6 +37,7 @@ object MCDRLayout {
 
     internal val SET_FRAME_CALL_COUNTERS: FunctionDescriptor = FunctionDescriptor.ofVoid(I32)
     internal val REPLAY_RENDER_PASS_V1: FunctionDescriptor = FunctionDescriptor.of(I32, PTR, PTR, I32, I32, PTR)
+    internal val COPY_BUFFER_BATCH_CHECKED: FunctionDescriptor = FunctionDescriptor.of(I32, PTR, PTR, I32)
     internal val PREPARE_TERRAIN_WORK_GRAPH_BATCHES: FunctionDescriptor = FunctionDescriptor.of(
         I32, PTR, PTR, PTR, PTR, PTR, I32, PTR, PTR, I32, I64, PTR,
     )
@@ -219,6 +220,12 @@ object MCDRLayout {
         I64.withName("offset"),
         I64.withName("length")
     ).withByteAlignment(8).withName("mcdr_binding_slot")
+
+    @JvmField
+    val BUFFER_COPY_REGION: MemoryLayout = MemoryLayout.structLayout(
+        I64.withName("srcHandle"), I64.withName("srcOffset"),
+        I64.withName("dstHandle"), I64.withName("dstOffset"), I64.withName("size"),
+    ).withName("mcdr_buffer_copy_region")
 
     @JvmField
     val PARTITION_DRAW: MemoryLayout = MemoryLayout.structLayout(
@@ -469,6 +476,7 @@ object MCDRLayout {
         arrayOf<Any>("mcdr_display_frame_input", DISPLAY_FRAME_INPUT, 672L),
         arrayOf<Any>("mcdr_vanilla_resource_use", VANILLA_RESOURCE_USE, 40L),
         arrayOf<Any>("mcdr_binding_slot",         BINDING_SLOT,        40L),
+        arrayOf<Any>("mcdr_buffer_copy_region",  BUFFER_COPY_REGION, 40L),
         arrayOf<Any>("mcdr_partition_draw",       PARTITION_DRAW,      56L),
         arrayOf<Any>("mcdr_color_target_desc",    COLOR_TARGET,        12L),
         arrayOf<Any>("mcdr_depth_state_desc",     DEPTH_STATE,          8L),
@@ -502,6 +510,7 @@ object MCDRLayout {
 
     init {
         STRUCTS["mcdr_binding_slot"] = BINDING_SLOT
+        STRUCTS["mcdr_buffer_copy_region"] = BUFFER_COPY_REGION
         STRUCTS["mcdr_frame_identity"] = FRAME_IDENTITY
         STRUCTS["mcdr_present_receipt_v1"] = PRESENT_RECEIPT
         STRUCTS["mcdr_provider_mask_input"] = PROVIDER_MASK_INPUT

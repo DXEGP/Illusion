@@ -14,6 +14,8 @@
 
 改变 shader 或 native 提交时构建 Release x64，在 Illusion 执行 copyNative，再运行相关实机检查。`terrain_nodes` 可测真实 GPU 的图 dispatch 时间。涉及 Mixin、模组回调或后端选择时，用对应客户端验证，分别记录 D3D12、GL、VK 的结果。地形分页落地后，增加混合来源区块重建时搬页、旧帧读取、切世界及屏幕外光追几何的检查。OIT 用重叠玻璃、水、粒子和模组提交核对阶段与合成次数。人工观察记录场景、路线、现象。[GPU 节点检查](../terrain_nodes/README.md)
 
+后端隔离检查使用独立游戏副本。新建副本时将 `options.txt` 的 `startedCleanly` 设为 `true`，复用前检查该值和 `preferredGraphicsBackend`。原版检测到上次启动未完成时会把 Vulkan 重置为 `default`，优先尝试 OpenGL。保留启动前后选项，按日志 `Using graphics backend` 核对实际后端，进世界后检查进程模块。Vulkan 和 OpenGL 进程应无 `MCDR.dll`。实际后端与请求不符时判为失败。
+
 ## Profiler 与 baseline
 
 26.3 的[固定路线包](route/pack.mcmeta)用于专用单人主世界副本。把整个 `route` 目录复制到副本的 `datapacks/`，进世界后执行 `/function terrain:start`。函数切换旁观模式并改写测试区方块，需要恢复起始方块时使用同一份原始存档。服务器日志中 `DXRMC_ROUTE` 的 begin/end 给出三个各 200 tick 的采样窗：每 tick 沿 X 移动 4 格，跨 X/Z 区块边界编辑石块，从固定位置观察三层玻璃和水。用日志的实际时间截取每一段。

@@ -541,17 +541,14 @@ class D3D12CommandEncoderBackend internal constructor(
     }
 
     override fun writeToBuffer(destination: GpuBufferSlice, data: ByteBuffer) {
+        if (this.transientMemory.stageTerrainCopy(destination, data)) return
         var prepared: D3D12PreparedBufferUpload? = null
         try {
             prepared = recording.prepareBufferUpload(destination, data)
             val payload = prepared?.payload ?: data
             this.ensureListOpen()
             val staging = this.transientMemory.uploadStaging(payload, 1L, GpuBuffer.USAGE_COPY_SRC)
-            check(MCDR_ABI.D3D12CopyBufferChecked(this.ctx, bufferHandle(staging.buffer()), staging.offset(),
-                bufferHandle(destination.buffer()), destination.offset(), payload.remaining().toLong())) {
-                "Buffer upload recording failed: ${MCDR_ABI.D3D12LastError()}"
-            }
-            (destination.buffer() as D3D12GpuBuffer).recordWrite()
+            this.transientMemory.recordBufferCopy(staging, destination, payload.remaining().toLong())
             prepared?.confirmRecorded()
         } catch (failure: Throwable) {
             try { prepared?.discard() }
@@ -561,13 +558,8 @@ class D3D12CommandEncoderBackend internal constructor(
     }
 
     override fun copyToBuffer(source: GpuBufferSlice, target: GpuBufferSlice) {
-        this.ensureListOpen()
-        check(MCDR_ABI.D3D12CopyBufferChecked(this.ctx, bufferHandle(source.buffer()), source.offset(),
-            bufferHandle(target.buffer()), target.offset(),
-            source.length())) {
-            "Buffer copy recording failed: ${MCDR_ABI.D3D12LastError()}"
-        }
-        (target.buffer() as D3D12GpuBuffer).recordWrite()
+        if (!this.transientMemory.terrainCopiesActive) this.ensureListOpen()
+        this.transientMemory.recordBufferCopy(source, target, source.length())
     }
 
     override fun writeToTexture(destination: GpuTexture, source: ByteBuffer, mipLevel: Int,

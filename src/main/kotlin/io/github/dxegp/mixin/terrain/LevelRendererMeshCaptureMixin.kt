@@ -15,6 +15,7 @@ import io.github.dxegp.render.terrain.mesh.TerrainGeometryExtractionSource
 import it.unimi.dsi.fastutil.objects.ObjectArrayList
 import net.minecraft.client.renderer.DynamicGpuData
 import net.minecraft.client.renderer.LevelRenderer
+import net.minecraft.client.renderer.ViewArea
 import net.minecraft.client.renderer.chunk.ChunkSectionLayer
 import net.minecraft.client.renderer.chunk.ChunkSectionsToRender
 import net.minecraft.client.renderer.chunk.SectionMesh
@@ -151,5 +152,17 @@ abstract class LevelRendererMeshCaptureMixin {
     private fun D3D12ClearMeshCapture(callback: CallbackInfo) {
         d3d12PreviousBatches = emptyMap()
         if (isD3D12BackendActive()) D3D12MeshDrawCapture.clearExtractionReads()
+    }
+
+    @WrapOperation(method = ["invalidateCompiledGeometry", "resetLevelRenderData"],
+        at = [At(value = "INVOKE", target = "Lnet/minecraft/client/renderer/ViewArea;releaseAllBuffers()V")])
+    private fun D3D12ResetTerrainGeneration(viewArea: ViewArea, original: Operation<Void?>) {
+        val source = sectionRenderDispatcher as? TerrainGeometryExtractionSource
+        if (source?.terrainGeometryDispatcher == null) {
+            original.call(viewArea)
+            return
+        }
+        d3d12PreviousBatches = emptyMap()
+        source.releaseTerrainView { original.call(viewArea) }
     }
 }
