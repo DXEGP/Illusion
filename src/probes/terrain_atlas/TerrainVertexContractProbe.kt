@@ -5,6 +5,8 @@ import com.mojang.blaze3d.vertex.ByteBufferBuilder
 import com.mojang.blaze3d.vertex.VertexSorting
 import com.mojang.renderpearl.api.pipeline.PrimitiveTopology
 import net.minecraft.client.renderer.chunk.ChunkSectionLayer
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
 
 fun main() {
     val layer = ChunkSectionLayer.TRANSLUCENT
@@ -35,7 +37,8 @@ fun main() {
             check(sourceLayers.keys == setOf(layer))
             check(sequential.position(0, 0) == -0.25f && sequential.position(5, 0) == 16.25f)
             check(sequential.atlasShading(0) == D3D12TerrainVertexV1.AtlasShading(0x44332211, 0.125f, 0.75f, 0, 240))
-            val packed = checkNotNull(D3D12CompactTerrainVertex.encode(mesh.vertexBuffer()))
+            val captured = checkNotNull(D3D12SectionGeometry(mapOf(layer to mesh), 16, sourceLayers).snapshot(layer.name))
+            val packed = checkNotNull(captured.compactUpload)
             check(packed.remaining() == 160 && packed.getInt(8) == 0x44332211 && packed.getInt(16) == 0xf808)
             check((packed.getShort(12).toInt() and 0xffff) == 4097 && packed.getShort(52).toInt() == -1)
             for (vertex in corners.indices) {
@@ -49,8 +52,7 @@ fun main() {
             }
             check(sequential.atlasShading(4).rgba == 0x44332215)
             check((0..5).map(sequential::sourceIndex) == listOf(0, 1, 2, 2, 3, 0))
-            val captured = D3D12SectionGeometry(mapOf(layer to mesh), 16, sourceLayers).snapshot(layer.name)
-            val meshlet = checkNotNull(captured).meshlets.single()
+            val meshlet = captured.meshlets.single()
             val expectedMask = D3D12MeshletBuilder.DIR_NON_AXIS or D3D12MeshletBuilder.DIR_POS_Z or
                 D3D12MeshletBuilder.BOUNDS_OUTSIDE_SECTION
             check(meshlet.directionMask == expectedMask)
@@ -89,6 +91,15 @@ fun main() {
             val packed = checkNotNull(geometry.compactUpload)
             check(packed.remaining() == count * 20 && packed.get(8) == 53.toByte())
             check(packed.get(4 * 20 + 8) == 4.toByte() && packed.get(12 * 20 + 8) == 12.toByte())
+            val saved = packed.array().copyOf(packed.limit())
+            geometry.finishUpload()
+            geometry.finishUpload()
+            check(geometry.compactUpload == null)
+            val reused = checkNotNull(D3D12SectionGeometry(mapOf(layer to mesh), 32).snapshot(layer))
+            val other = checkNotNull(D3D12SectionGeometry(mapOf(layer to mesh), 64).snapshot(layer))
+            val copy = checkNotNull(reused.compactUpload)
+            check(copy.remaining() == saved.size && saved.contentEquals(copy.array().copyOf(saved.size)))
+            check(checkNotNull(other.compactUpload).array() !== copy.array())
             mesh.vertexBuffer().putFloat(16, 1.5f)
             check(D3D12SectionGeometry(mapOf(layer to mesh), 16, sources).snapshot(layer.name) == null)
         }
@@ -153,5 +164,12 @@ fun main() {
     for (q in 0 until 24) check(packedDirections.get(q * 4 * 20 + 8).toInt() == q / 4)
     check(directionalGeometry(layer, false).meshlets.map { it.quadCount } == listOf(16, 8))
     check(directionalGeometry(solid, true).meshlets.map { it.quadCount } == listOf(16, 8))
+    // Rebuilding overlapping faces on the same worker must not rewrite the previous six runs.
+    val atlas = ByteBuffer.allocate(6 * D3D12MeshletBuilder.MESHLET_DESC_BYTES).order(ByteOrder.LITTLE_ENDIAN)
+    directional.descriptors.writeTo(atlas)
+    check(!atlas.hasRemaining() && directional.maximumMeshletQuads == 4 && directional.quadCount == 24)
+    check(atlas.getInt(0) == 0x04000000 && atlas.getInt(4) == 0x01101000)
+    check(atlas.getInt(80) == 0x049f9f9f && atlas.getInt(84) == 0x20a0b0b0)
+    check(atlas.getInt(88) == 80 && atlas.getInt(92) == 0)
     println("Terrain vertex contract passed")
 }

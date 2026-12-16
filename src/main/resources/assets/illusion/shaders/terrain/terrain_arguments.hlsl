@@ -19,7 +19,6 @@ void InitializeTerrainLayer(uint3 thread : SV_DispatchThreadID) {
 [numthreads(64, 1, 1)]
 void FinalizeTerrainLayerArguments(uint3 thread : SV_DispatchThreadID) {
     uint pageIndex = thread.x;
-    const uint meshletsPerCommand = 4194048u;
     uint total = 0u;
     if (pageIndex < terrainPageCount) {
         TerrainPageMeta page = loadTerrainPageMeta(pageIndex);
@@ -27,16 +26,16 @@ void FinalizeTerrainLayerArguments(uint3 thread : SV_DispatchThreadID) {
         uint2 header = visible.Load2(page.offsets.w);
         if (header.y == 0u) total = min(header.x, page.meshletCapacity);
     }
-    uint slots = (total + meshletsPerCommand - 1u) / meshletsPerCommand;
+    uint slots = (total + terrainMeshletsPerCommand - 1u) / terrainMeshletsPerCommand;
     uint waveSlots = WaveActiveSum(slots);
     uint first = 0u;
     if (WaveIsFirstLane() && waveSlots != 0u) terrainArguments.InterlockedAdd(0u, waveSlots, first);
     uint command = WaveReadLaneFirst(first) + WavePrefixSum(slots);
     for (uint slice = 0u; slice < slots && command + slice < terrainCommandCapacity; ++slice) {
-        uint base = slice * meshletsPerCommand;
-        uint count = min(total - base, meshletsPerCommand);
+        uint count = min(total - slice * terrainMeshletsPerCommand, terrainMeshletsPerCommand);
+        uint sliceAndCount = (slice << terrainSliceShift) | count;
         uint offset = 4u + (command + slice) * 20u;
-        terrainArguments.Store4(offset, uint4(pageIndex, base, min(count, 256u), (count + 255u) / 256u));
+        terrainArguments.Store4(offset, uint4(pageIndex, sliceAndCount, min(count, 256u), (count + 255u) / 256u));
         terrainArguments.Store(offset + 16u, 1u);
     }
 }

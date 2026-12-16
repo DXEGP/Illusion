@@ -1,6 +1,5 @@
 package io.github.dxegp.client.compat
 
-import io.github.dxegp.d3d12.device.isD3D12BackendActive
 import net.minecraft.client.InactivityFpsLimit
 import net.minecraft.client.OptionInstance
 import net.minecraft.client.Options
@@ -42,8 +41,8 @@ internal object FpsLimitCompat {
     )
 
     fun visibleOption(options: Options, original: OptionInstance<InactivityFpsLimit>): OptionInstance<*> =
-        if (isD3D12BackendActive()) (options as InactivityFpsLimitOptions).inactivityFpsLimitChoice else original
+        if (original === options.inactivityFpsLimit()) (options as InactivityFpsLimitOptions).inactivityFpsLimitChoice else original
 
     fun isUnlimited(options: Options): Boolean =
-        isD3D12BackendActive() && (options as InactivityFpsLimitOptions).inactivityFpsLimitChoice.get() == Choice.NEVER
+        (options as InactivityFpsLimitOptions).inactivityFpsLimitChoice.get() == Choice.NEVER
 }

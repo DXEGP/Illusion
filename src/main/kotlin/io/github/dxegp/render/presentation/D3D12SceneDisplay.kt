@@ -15,6 +15,7 @@ import io.github.dxegp.d3d12.device.D3D12Device
 import io.github.dxegp.d3d12.command.D3D12CommandEncoderBackend
 import io.github.dxegp.d3d12.ffi.MCDR_ABI
 import io.github.dxegp.d3d12.resource.D3D12GpuTexture
+import io.github.dxegp.render.frame.vanilla.VanillaFrameCoordinator
 import io.github.dxegp.render.frame.vanilla.VanillaFrameInputs
 import io.github.dxegp.render.frame.vanilla.VanillaWorldOutput
 import io.github.dxegp.render.reconstruction.ReconstructionFrameInputs
@@ -50,7 +51,9 @@ internal object D3D12SceneDisplay : AutoCloseable {
     private val effects = ArrayList<DisplayPostInputs>()
     private val sourceMappingConstants = ByteBuffer.allocate(8).order(ByteOrder.nativeOrder())
 
-    fun targetForFrame(): RenderTarget? = target.takeIf { frame != null && !sealed }
+    fun targetForFrame(): RenderTarget? = (VanillaFrameCoordinator.directRasterTarget ?: target).takeIf {
+        frame != null && !sealed
+    }
 
     fun displayIsUnjittered(value: VanillaFrameInputs): Boolean {
         check(frame === value) { "Display sampling grid belongs to another frame" }
@@ -100,11 +103,22 @@ internal object D3D12SceneDisplay : AutoCloseable {
 
     fun prepareWorldOutput(value: VanillaFrameInputs) {
         check(frame == null && !sealed) { "Scene display was prepared twice" }
-        val destination = ensureTarget()
+        val direct = VanillaFrameCoordinator.directRasterTarget
+        val destination = direct ?: ensureTarget()
         val color = checkNotNull(destination.getColorTexture() as? D3D12GpuTexture)
         val depth = checkNotNull(destination.getDepthTexture() as? D3D12GpuTexture)
         check(color.getWidth(0) == value.displayWidth && color.getHeight(0) == value.displayHeight) {
             "Scene display differs from frozen frame extent ${value.identity}"
+        }
+        val encoder = checkNotNull(D3D12Device.sharedCommandEncoder())
+        if (direct != null) {
+            check(!color.isClosed() && !depth.isClosed() &&
+                VanillaFrameCoordinator.isCurrentWorldTarget(color.handle(), depth.handle())) {
+                "Raster attachments changed before world output"
+            }
+            VanillaWorldOutput.publishRaster(value, encoder, color)
+            frame = value
+            return
         }
         val sourceDepth = ReconstructionFrameInputs.capturedDepth()
             ?: error("World depth is unavailable at scene display preparation")
@@ -112,7 +126,6 @@ internal object D3D12SceneDisplay : AutoCloseable {
             depth.getWidth(0) == value.displayWidth && depth.getHeight(0) == value.displayHeight) {
             "World/post depth transfer differs from frozen source or display extent ${value.identity}"
         }
-        val encoder = checkNotNull(D3D12Device.sharedCommandEncoder())
         samplingGrid = VanillaWorldOutput.record(value, encoder)
         val mapping = if (samplingGrid == VanillaWorldOutput.SamplingGrid.TEMPORAL_DISPLAY)
             DepthMapping.RASTER_TO_DISPLAY else DepthMapping.SAME_GRID
@@ -161,7 +174,7 @@ internal object D3D12SceneDisplay : AutoCloseable {
     }
 
     fun sceneTexture(): D3D12GpuTexture? = (target?.getColorTexture() as? D3D12GpuTexture)?.takeIf {
-        frame != null && sealed && !it.isClosed()
+        frame != null && sealed && VanillaFrameCoordinator.directRasterTarget == null && !it.isClosed()
     }
 
     fun discardFrame() {

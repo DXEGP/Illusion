@@ -6,12 +6,13 @@ import io.github.dxegp.d3d12.command.D3D12CommandEncoderBackend
 import io.github.dxegp.d3d12.ffi.MCDR_ABI
 import io.github.dxegp.d3d12.ffi.MCDRLayout
 import io.github.dxegp.d3d12.resource.D3D12GpuTexture
+import io.github.dxegp.diagnostics.IllusionLogger
+import io.github.dxegp.render.frameprep.MotionGuideCoverage
 import io.github.dxegp.render.presentation.D3D12SceneDisplay
 import io.github.dxegp.render.reconstruction.D3D12SrMask
 import io.github.dxegp.render.reconstruction.ReconstructionFrameInputs
 import io.github.dxegp.render.reconstruction.ReconstructionTiming
 import io.github.dxegp.render.temporal.D3D12Velocity
-import java.lang.foreign.Arena
 import java.lang.foreign.MemoryLayout.PathElement.groupElement
 import java.lang.foreign.MemorySegment
 import net.minecraft.client.Minecraft
@@ -22,6 +23,24 @@ internal object VanillaWorldOutput : AutoCloseable {
     private var exposure: D3D12GpuTexture? = null
     private var reconstructionOutput: D3D12GpuTexture? = null
     private val timing = ReconstructionTiming { "world output" }
+
+    fun publishRaster(frame: VanillaFrameInputs, encoder: D3D12CommandEncoderBackend, color: D3D12GpuTexture) {
+        val result = encoder.recordCommands { context ->
+            MCDR_ABI.withFrameInput(MCDRLayout.PREPARED_FRAME) { input ->
+                input.set(MCDRLayout.I32, Raster.schemaVersion, 2)
+                input.set(MCDRLayout.I32, Raster.structSize, Raster.size.toInt())
+                VanillaFrameWire.identity(input.asSlice(Raster.identity, FrameWireLayout.Identity.size), frame.identity)
+                input.set(MCDRLayout.I64, Raster.historyGeneration, frame.historyGeneration)
+                input.set(MCDRLayout.I32, Raster.availability, Raster.COLOR)
+                input.set(MCDRLayout.I32, Raster.required, Raster.COLOR)
+                input.set(MCDRLayout.I32, Raster.motionGuideCoverage, VanillaFrameWire.guideCoverage(MotionGuideCoverage.INVALID))
+                input.set(MCDRLayout.I32, Raster.resetReasons, if (frame.previous == null) 1 else 0)
+                input.bind(Raster.color, color.handle())
+                MCDR_ABI.D3D12VanillaPublishPreparedFrame(context, input)
+            }
+        }
+        check(result == 1) { "Raster output failed for ${frame.identity}: ${MCDR_ABI.D3D12LastError()}" }
+    }
 
     fun record(frame: VanillaFrameInputs, encoder: D3D12CommandEncoderBackend): SamplingGrid {
         encoder.recordVelocityPass()
@@ -51,50 +70,40 @@ internal object VanillaWorldOutput : AutoCloseable {
             GpuTexture.USAGE_TEXTURE_BINDING or D3D12GpuTexture.USAGE_STORAGE,
             "World output exposure", GpuFormat.R32_FLOAT, 1, 1, 1, 1,
         ).also { exposure = it } else null
-        val tracked = timing.writeGpuFront(encoder)
-        val started = System.nanoTime()
+        // Reading the timestamp pool submits a separate list and waits for the queue every 120 samples.
+        val measure = IllusionLogger.debugEnabled()
+        val tracked = measure && timing.writeGpuFront(encoder)
+        val started = if (measure) System.nanoTime() else 0L
         try {
             encoder.recordCommands { context ->
-                Arena.ofConfined().use { arena ->
-                    val layout = MCDRLayout.WORLD_OUTPUT_INPUT
-                    val input = arena.allocate(layout)
-                    input.set(MCDRLayout.I32, layout.byteOffset(groupElement("schemaVersion")), 3)
-                    input.set(MCDRLayout.I32, layout.byteOffset(groupElement("structSize")), layout.byteSize().toInt())
-                    input.set(MCDRLayout.F32, layout.byteOffset(groupElement("dlssPostSharpness")), frame.settings.dlssPostSharpness)
-                    val identity = input.asSlice(layout.byteOffset(groupElement("identity")), MCDRLayout.FRAME_IDENTITY.byteSize())
-                    for ((name, value) in listOf("worldEpoch" to frame.identity.worldEpoch,
-                        "realFrameId" to frame.identity.realFrameId, "configVersion" to frame.identity.configVersion,
-                        "resourceVersion" to frame.identity.resourceVersion)) {
-                        identity.set(MCDRLayout.I64, MCDRLayout.FRAME_IDENTITY.byteOffset(groupElement(name)), value)
-                    }
+                val result = MCDR_ABI.withFrameInput(MCDRLayout.WORLD_OUTPUT_INPUT) { input ->
+                    input.set(MCDRLayout.I32, Offsets.schemaVersion, 3)
+                    input.set(MCDRLayout.I32, Offsets.structSize, Offsets.size.toInt())
+                    input.set(MCDRLayout.F32, Offsets.dlssPostSharpness, frame.settings.dlssPostSharpness)
+                    VanillaFrameWire.identity(input.asSlice(Offsets.identity, FrameWireLayout.Identity.size), frame.identity)
                     val motion = D3D12Velocity.currentHandle()
-                    input.set(MCDRLayout.I32, layout.byteOffset(groupElement("motionCoverage")),
+                    input.set(MCDRLayout.I32, Offsets.motionCoverage,
                         VanillaFrameWire.motionCoverage(D3D12Velocity.motionCoverage()))
-                    input.set(MCDRLayout.I32, layout.byteOffset(groupElement("motionGuideCoverage")),
+                    input.set(MCDRLayout.I32, Offsets.motionGuideCoverage,
                         VanillaFrameWire.guideCoverage(D3D12Velocity.motionGuideCoverage()))
-                    for ((name, handle) in listOf("color" to color.handle(), "depth" to depth.handle(),
-                        "motion" to motion, "exposure" to (exposureTarget?.handle() ?: 0L),
-                        "reconstructionOutput" to (output?.handle() ?: 0L), "scene" to scene.handle())) {
-                        if (handle == 0L) continue
-                        val binding = input.asSlice(layout.byteOffset(groupElement(name)), MCDRLayout.PREPARED_BINDING.byteSize())
-                        binding.set(MCDRLayout.PTR, MCDRLayout.PREPARED_BINDING.byteOffset(groupElement("object")),
-                            MemorySegment.ofAddress(handle))
-                        binding.set(MCDRLayout.I32, MCDRLayout.PREPARED_BINDING.byteOffset(groupElement("subresourceCount")), 1)
-                    }
-                    if (provider && frame.settings.providerMasks &&
-                        frame.previous != null && motion != 0L) {
-                        val masks = input.asSlice(layout.byteOffset(groupElement("masks")), MCDRLayout.PROVIDER_MASK_INPUT.byteSize())
+                    input.bind(Offsets.color, color.handle())
+                    input.bind(Offsets.depth, depth.handle())
+                    input.bind(Offsets.motion, motion)
+                    input.bind(Offsets.exposure, exposureTarget?.handle() ?: 0L)
+                    input.bind(Offsets.reconstructionOutput, output?.handle() ?: 0L)
+                    input.bind(Offsets.scene, scene.handle())
+                    if (provider && frame.settings.providerMasks && frame.previous != null && motion != 0L) {
+                        val masks = input.asSlice(Offsets.masks, MCDRLayout.PROVIDER_MASK_INPUT.byteSize())
                         D3D12SrMask.writeWorldOutputInputs(encoder, masks, frame, color, depth, motion)
                     }
-                    check(MCDR_ABI.D3D12VanillaPrepareWorldOutput(context, input) == 1) {
-                        "World output failed for ${frame.identity}: ${MCDR_ABI.D3D12LastError()}"
-                    }
+                    MCDR_ABI.D3D12VanillaPrepareWorldOutput(context, input)
                 }
+                check(result == 1) { "World output failed for ${frame.identity}: ${MCDR_ABI.D3D12LastError()}" }
             }
         } finally {
-            timing.writeGpuBack(encoder, tracked)
+            if (tracked) timing.writeGpuBack(encoder)
         }
-        timing.recordCost(System.nanoTime() - started, 0)
+        if (measure) timing.recordCost(System.nanoTime() - started, 0)
         val lens = frame.current.perspective
         val providerCameraValid = lens != null && lens.nearPlane.isFinite() && lens.farPlane.isFinite() &&
             lens.verticalFovRadians.isFinite() && lens.nearPlane > 0f && lens.farPlane > lens.nearPlane &&
@@ -103,6 +112,45 @@ internal object VanillaWorldOutput : AutoCloseable {
         return if (frame.previous != null && motion != 0L &&
             (provider && providerCameraValid || !provider && frame.settings.antiAliasing == 2))
             SamplingGrid.TEMPORAL_DISPLAY else SamplingGrid.CURRENT_RASTER
+    }
+
+    private fun MemorySegment.bind(offset: Long, handle: Long) {
+        if (handle == 0L) return
+        set(MCDRLayout.PTR, offset + FrameWireLayout.Binding.resource, MemorySegment.ofAddress(handle))
+        set(MCDRLayout.I32, offset + FrameWireLayout.Binding.subresourceCount, 1)
+    }
+
+    private object Raster {
+        const val COLOR = 1
+        private val layout = MCDRLayout.PREPARED_FRAME
+        val size = layout.byteSize()
+        val schemaVersion = layout.byteOffset(groupElement("schemaVersion"))
+        val structSize = layout.byteOffset(groupElement("structSize"))
+        val identity = layout.byteOffset(groupElement("identity"))
+        val historyGeneration = layout.byteOffset(groupElement("historyGeneration"))
+        val availability = layout.byteOffset(groupElement("availability"))
+        val required = layout.byteOffset(groupElement("required"))
+        val motionGuideCoverage = layout.byteOffset(groupElement("motionGuideCoverage"))
+        val resetReasons = layout.byteOffset(groupElement("resetReasons"))
+        val color = layout.byteOffset(groupElement("color"))
+    }
+
+    private object Offsets {
+        private val layout = MCDRLayout.WORLD_OUTPUT_INPUT
+        val size = layout.byteSize()
+        val schemaVersion = layout.byteOffset(groupElement("schemaVersion"))
+        val structSize = layout.byteOffset(groupElement("structSize"))
+        val identity = layout.byteOffset(groupElement("identity"))
+        val dlssPostSharpness = layout.byteOffset(groupElement("dlssPostSharpness"))
+        val motionCoverage = layout.byteOffset(groupElement("motionCoverage"))
+        val motionGuideCoverage = layout.byteOffset(groupElement("motionGuideCoverage"))
+        val color = layout.byteOffset(groupElement("color"))
+        val depth = layout.byteOffset(groupElement("depth"))
+        val motion = layout.byteOffset(groupElement("motion"))
+        val exposure = layout.byteOffset(groupElement("exposure"))
+        val reconstructionOutput = layout.byteOffset(groupElement("reconstructionOutput"))
+        val scene = layout.byteOffset(groupElement("scene"))
+        val masks = layout.byteOffset(groupElement("masks"))
     }
 
     override fun close() {

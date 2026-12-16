@@ -102,9 +102,7 @@ internal object DisplayFrameWire {
         origin.setAtIndex(MCDRLayout.F64, 2, value.originZ)
         destination.set(MCDRLayout.F64, offsets.jitterX, value.jitterX)
         destination.set(MCDRLayout.F64, offsets.jitterY, value.jitterY)
-        array(destination.asSlice(offsets.projection, offsets.projectionSize), value.projection())
-        array(destination.asSlice(offsets.rasterProjection, offsets.rasterProjectionSize), value.rasterProjection())
-        array(destination.asSlice(offsets.viewRotation, offsets.viewRotationSize), value.viewRotation())
+        value.writeMatricesTo(destination, offsets.projection)
         val perspective = checkNotNull(value.perspective) { "Display camera has no perspective projection" }
         destination.set(MCDRLayout.F32, offsets.nearPlane, perspective.nearPlane)
         destination.set(MCDRLayout.F32, offsets.farPlane, perspective.farPlane)

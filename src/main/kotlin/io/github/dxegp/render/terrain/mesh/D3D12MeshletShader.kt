@@ -4,6 +4,7 @@ import com.mojang.renderpearl.api.vertex.VertexFormat
 import io.github.dxegp.d3d12.shader.D3D12CompiledShader
 import io.github.dxegp.d3d12.shader.D3D12ShaderSourceFiles
 import io.github.dxegp.d3d12.shader.NagaVertexAdapter
+import io.github.dxegp.render.vrs.D3D12VariableShadingRate
 
 /**
  * 地形 MS/AS 生成器（meshlet 版）：每组 = 1 meshlet（16 quad / 64 顶点 / 32 三角形），索引按 `SV_GroupThreadID`
@@ -12,8 +13,8 @@ import io.github.dxegp.d3d12.shader.NagaVertexAdapter
  */
 object D3D12MeshletShader {
 
-    /** 一个 meshlet 的线程数 = 最多顶点数（16 quad × 4 顶点）。 */
-    const val THREADS = 64
+    /** 默认每线程最多两个顶点和一个三角形。 */
+    const val THREADS = 32
 
     /** 每组最多图元数（16 quad × 2 三角形）。 */
     const val MAX_PRIMITIVES = 32
@@ -26,7 +27,7 @@ object D3D12MeshletShader {
         require(!visibleWork || !cull)
         require(!layerIndirect || visibleWork)
         require(quadsPerMeshlet in listOf(16, 32, 64))
-        val threads = minOf(quadsPerMeshlet * 4, 128)
+        val threads = quadsPerMeshlet * 2
         val maxVertices = quadsPerMeshlet * 4
         val maxPrimitives = quadsPerMeshlet * 2
         val vertex = NagaVertexAdapter.adapt(shader) ?: return null
@@ -48,7 +49,7 @@ object D3D12MeshletShader {
             "AMPLIFICATION" to if (cull) 1 else 0,
             "VISIBLE_WORK" to if (visibleWork) 1 else 0,
             "LAYER_INDIRECT" to if (layerIndirect) 1 else 0,
-            "VRS" to if (camera != null) 1 else 0,
+            "VRS" to if (camera != null && D3D12VariableShadingRate.supportsTerrainRate(pipelineName)) 1 else 0,
             "ROW_WIDTH" to DISPATCH_ROW_WIDTH,
             "LAYER_METADATA" to if (layerIndirect) D3D12TerrainWorkGraph.resource("terrain_layer_metadata.hlsl") else "",
             "DECODE_FIELDS" to decode,

@@ -19,6 +19,6 @@ internal class D3D12PipelineCompilation(
 )
 
 internal interface D3D12PipelineVariants : AutoCloseable {
-    fun compile(compilation: D3D12PipelineCompilation)
+    fun prepare(compilation: D3D12PipelineCompilation): (() -> Unit)?
     fun validate(pipeline: D3D12CompiledRenderPipeline)
 }

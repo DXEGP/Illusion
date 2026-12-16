@@ -541,6 +541,11 @@ void checkResidentRegionPages(const std::string& shader, const fs::path& args, c
     for (uint32_t section = 67; section < sectionCount; ++section) spec.sections[section].z = 0;
     spec.sections.back() = {1, -32, false, {192}, {true}, 0};
     auto input = buildInput(spec, 0);
+    for (uint32_t section = 0; section < sectionCount; ++section) {
+        const auto descriptor = (3u + section) * 4u;
+        input.atlas[descriptor] = (1u + section % 64u) << 24u;
+        input.atlas[descriptor + 2u] = section * 4u;
+    }
     constexpr uint32_t bounded = 0x80000000u;
     input.candidates.insert(input.candidates.end(), {
         0, 0, 28, 0, 0, 0, 28, bounded | 3u,
@@ -579,7 +584,8 @@ void checkResidentRegionPages(const std::string& shader, const fs::path& args, c
         membershipOffsets[1][page] = staging.size() * sizeof(uint32_t);
         staging.insert(staging.end(), memberships[page].begin(), memberships[page].end());
     }
-    auto* membership = gpu.createBuffer(rawSrv | 2 | 4, staging);
+    constexpr int32_t terrainInput = rawSrv | 2 /* MAP_WRITE */ | 16 /* COPY_SRC */;
+    auto* membership = gpu.createBuffer(terrainInput, staging);
 
     constexpr uint32_t pageCount = 3;
     constexpr uint32_t bindingCount = 4;
@@ -636,10 +642,18 @@ void checkResidentRegionPages(const std::string& shader, const fs::path& args, c
             const auto layerGraph = compile(prefix + source, "", "lib_6_9", reports / "layer.dxil");
             const auto init = compile(prefix + arguments, "InitializeTerrainLayer", "cs_6_9", reports / "layer-init.dxil");
             const auto finish = compile(prefix + arguments, "FinalizeTerrainLayerArguments", "cs_6_9", reports / "layer-final.dxil");
-            auto* layerProgram = mcdr_dx12CreateTerrainWorkGraphV6(layerGraph.data(), static_cast<int>(layerGraph.size()),
-                init.data(), static_cast<int>(init.size()), finish.data(), static_cast<int>(finish.size()),
-                nullptr, 0, 64u * 1024u * 1024u, nullptr, 0, 3);
-            require(layerProgram != nullptr, "Create indirect terrain program");
+            const auto depthGraph = compile(prefix + readShader("shaders/hiz.hlsli") + source, "", "lib_6_9",
+                reports / "layer-hiz.dxil");
+            const auto createLayer = [&](const auto& graph, const void* reducer, int reducerBytes) {
+                auto* result = mcdr_dx12CreateTerrainWorkGraphV6(graph.data(), static_cast<int>(graph.size()),
+                    init.data(), static_cast<int>(init.size()), finish.data(), static_cast<int>(finish.size()),
+                    nullptr, 0, 64u * 1024u * 1024u, reducer, reducerBytes, 4);
+                require(result != nullptr, "Create indirect terrain program");
+                return result;
+            };
+            auto* layerProgram = createLayer(layerGraph, nullptr, 0);
+            auto* cutout = createLayer(depthGraph, reduce.data(), static_cast<int>(reduce.size()));
+            auto* transparent = createLayer(depthGraph, reduce.data(), static_cast<int>(reduce.size()));
             const auto mesh = compile(prefix + readShader("shaders/layer-test-ms.hlsl"), "main", "ms_6_9", reports / "layer-test-ms.dxil");
             const auto pixel = compile(readShader("shaders/layer-test-ps.hlsl"), "main", "ps_6_9", reports / "layer-test-ps.dxil");
             mcdr_color_target_desc target{};
@@ -660,8 +674,8 @@ void checkResidentRegionPages(const std::string& shader, const fs::path& args, c
             auto* targetTexture = mcdr_dx12CreateTexture(15, 4, 64, 4, 1, 1);
             require(targetTexture != nullptr, "Create layer draw color target");
             gpu.buffers.push_back(targetTexture);
-            auto* pixels = gpu.createBuffer(1 | 8, Words(256));
-            auto* vertexPage = gpu.createBuffer(rawSrv | 2 | 4, {99, 0, 1, 2});
+            auto* pixels = gpu.createBuffer(1 | 8, Words(512));
+            auto* vertexPage = gpu.createBuffer(rawSrv | 2 | 4, {99, 0, 1, 2, 3});
             std::array<void*, pageCount> vertices{vertexPage, vertexPage, vertexPage};
             std::array<uint64_t, pageCount> vertexOffsets{4, 8, 12}, vertexBytes{4, 4, 4};
             for (unsigned page = 0; page < pageCount; ++page)
@@ -672,27 +686,188 @@ void checkResidentRegionPages(const std::string& shader, const fs::path& args, c
             constexpr std::array<float, 4> black{};
             mcdr_dx12BeginRenderPass(gpu.context, &targetTexture, 1, nullptr, &clear, black.data(),
                 nullptr, 0, 0, 0.0, 0, 0, 64, 4);
-            auto prepare = [&] {
-                return mcdr_dx12PrepareTerrainWorkGraphLayerV2(gpu.context, layerProgram, buffers.data(), offsets.data(),
-                    lengths.data(), bindingCount, sectionCounts.data(), capacities.data(), pageCount, 0,
+            static constexpr uint32_t rangeCount = 1 + 3 * pageCount;
+            std::array<void*, rangeCount> ranges{buffers[0]};
+            std::array<uint64_t, rangeCount> starts{offsets[0]}, sizes{lengths[0]};
+            for (unsigned page = 0; page < pageCount; ++page) {
+                const auto sourceRange = page * bindingCount + 1;
+                const auto targetRange = page * 3 + 1;
+                std::copy_n(buffers.data() + sourceRange, 3, ranges.data() + targetRange);
+                std::copy_n(offsets.data() + sourceRange, 3, starts.data() + targetRange);
+                std::copy_n(lengths.data() + sourceRange, 3, sizes.data() + targetRange);
+            }
+            auto prepare = [&](void* graph, uint64_t scope, uint32_t count = rangeCount) {
+                return mcdr_dx12PrepareTerrainWorkGraphLayerV3(gpu.context, graph, ranges.data(), starts.data(),
+                    sizes.data(), count, sectionCounts.data(), capacities.data(), pageCount, scope,
                     vertices.data(), vertexOffsets.data(), vertexBytes.data());
             };
-            vertexOffsets[2] = 16;
-            require(!prepare(), "Reject layer vertex range past end");
+            void* attachment = nullptr;
+            require(mcdr_dx12VanillaBeginRasterPass(gpu.context, &attachment) == 1, "Declare clear pass");
+            const auto clearToken = attachment;
+            require(mcdr_dx12ReplayRenderPassV1(gpu.context, nullptr, 0, MCDR_PASS_END_V1, attachment) == 1,
+                "Close declared clear pass");
+            mcdr_dx12BeginRenderPass(gpu.context, &targetTexture, 1, nullptr, nullptr, nullptr,
+                nullptr, 0, 0, 0.0, 0, 0, 64, 4);
+            require(mcdr_dx12VanillaBeginRasterPass(gpu.context, &attachment) == 1, "Declare terrain load pass");
+            require(attachment && attachment != clearToken, "Do not reuse the preceding raster pass token");
+            const auto beforeLayer = mcdr_dx12TerrainDescriptorWriteCountV1();
+            require(!prepare(layerProgram, 0, rangeCount - 1) && !prepare(layerProgram, 0, rangeCount + 1),
+                "Reject truncated and extra layer ranges");
+            vertexOffsets[2] = 20;
+            require(!prepare(layerProgram, 0), "Reject layer vertex range past end");
             vertexOffsets[2] = 12;
-            auto* layer = prepare();
+            constexpr uint64_t solidScope = 487;
+            auto* layer = prepare(layerProgram, solidScope);
             require(layer != nullptr, "Prepare three terrain pages");
-            require(mcdr_dx12SetPipeline(gpu.context, pipeline, 0) == 1, "Bind layer mesh pipeline");
-            require(mcdr_dx12PushDescriptors(gpu.context, nullptr, 0) == 1, "Bind indirect terrain heap");
-            require(mcdr_dx12DrawTerrainWorkGraphLayer(gpu.context, layer) == 1, "Draw mixed layer");
+            require(mcdr_dx12TerrainDescriptorWriteCountV1() - beforeLayer == 2,
+                "Share one visibility UAV and SRV across all three pages");
+            auto reuse = [&](uint64_t scope) {
+                void* next = nullptr;
+                require(mcdr_dx12TryReuseTerrainLayerV1(gpu.context, layerProgram, scope, buffers[0], 0,
+                    lengths[0], vertices.data(), vertexOffsets.data(), vertexBytes.data(), pageCount, &next) == 1,
+                    "Query previously submitted solid visibility");
+                return next;
+            };
+            require(!reuse(solidScope), "Reject unsubmitted producer");
+            struct alignas(8) LayerStream {
+                uint32_t pipelineOp = MCDR_PASS_PIPELINE_V1;
+                uint32_t pipelineBytes = 12;
+                mcdr_pipeline* pipeline;
+                uint32_t depth = 0;
+                uint32_t padding = 0;
+                uint32_t drawOp = MCDR_PASS_TERRAIN_LAYER_V1;
+                uint32_t drawBytes = 8;
+                void* layer;
+            };
+            static_assert(sizeof(LayerStream) == 40);
+            const LayerStream stream{.pipeline = pipeline, .layer = layer};
+            require(mcdr_dx12ReplayRenderPassV1(gpu.context, &stream, sizeof(stream), MCDR_PASS_CONTINUE_V1,
+                nullptr) == 1, "Replay pipeline and mixed terrain layer");
             mcdr_dx12DestroyTerrainBatch(layer);
             require(!mcdr_dx12DrawTerrainWorkGraphLayer(gpu.context, layer), "Reject retired layer");
-            mcdr_dx12EndRenderPass(gpu.context);
+            require(mcdr_dx12ReplayRenderPassV1(gpu.context, nullptr, 0, MCDR_PASS_END_V1, attachment) == 1,
+                "Close declared terrain pass before copy");
             mcdr_dx12CopyTextureToBuffer(gpu.context, targetTexture, 0, 0, 0, 0, 64, 4, pixels, 0);
+            mcdr_dx12BeginRenderPass(gpu.context, nullptr, 0, nullptr, nullptr, nullptr,
+                depth, 0, 1, 0.9, 0, 0, width, height);
+            const auto beforeClear = mcdr_dx12TerrainOcclusionEpoch(gpu.context);
+            auto* firstLayer = prepare(cutout, 1);
+            auto* secondLayer = prepare(transparent, 2);
+            require(firstLayer && secondLayer && beforeClear != 0 &&
+                mcdr_dx12TerrainOcclusionEpoch(gpu.context) == beforeClear, "Two programs in one depth epoch");
+            mcdr_dx12DestroyTerrainBatch(firstLayer);
+            mcdr_dx12DestroyTerrainBatch(secondLayer);
+            mcdr_dx12DestroyTerrainWorkGraph(cutout);
+            mcdr_dx12ClearDepthTextureRegion(gpu.context, depth, 0.0, 0, 0, width, height);
+            const auto afterClear = mcdr_dx12TerrainOcclusionEpoch(gpu.context);
+            require(afterClear != 0 && afterClear != beforeClear, "Invalidate depth epoch on clear");
+            vertexOffsets[0] = 16;
+            auto* frozen = prepare(transparent, 2);
+            vertexOffsets[0] = 4;
+            auto* refreshed = prepare(transparent, 3);
+            require(frozen && refreshed, "Retain frozen layer while rebuilding after clear");
+            mcdr_dx12EndRenderPass(gpu.context);
+            mcdr_dx12BeginRenderPass(gpu.context, &targetTexture, 1, nullptr, &clear, black.data(),
+                nullptr, 0, 0, 0.0, 0, 0, 64, 4);
+            require(mcdr_dx12SetPipeline(gpu.context, pipeline, 0) == 1, "Bind Hi-Z layer mesh pipeline");
+            for (auto* prepared : {frozen, refreshed}) {
+                require(mcdr_dx12PushDescriptors(gpu.context, nullptr, 0) == 1, "Bind Hi-Z terrain heap");
+                require(mcdr_dx12DrawTerrainWorkGraphLayer(gpu.context, prepared) == 1, "Draw Hi-Z layer");
+                mcdr_dx12DestroyTerrainBatch(prepared);
+            }
+            mcdr_dx12DestroyTerrainWorkGraph(transparent);
+            mcdr_dx12EndRenderPass(gpu.context);
+            mcdr_dx12CopyTextureToBuffer(gpu.context, targetTexture, 0, 0, 0, 0, 64, 4, pixels, 1024);
             gpu.submitAndWait();
-            const auto colors = gpu.read(pixels, 256);
+            const auto colors = gpu.read(pixels, 512);
             require(colors[66] == UINT32_MAX && colors[82] == UINT32_MAX && colors[98] == 0,
                 "Two live pages drawn at vertex slice positions, empty page skipped");
+            require(colors[256 + 66] == UINT32_MAX && colors[256 + 114] == UINT32_MAX,
+                "Frozen layer retains six sections and new layer sees eight after clear");
+            std::cout << "PASS indirect Hi-Z: cross-program depth, stable scope, clear and early handle release\n";
+            auto* otherPage = gpu.createBuffer(rawSrv | 2 | 4, {99, 0, 1, 2, 3});
+            const auto writesBeforeReuse = mcdr_dx12TerrainDescriptorWriteCountV1();
+            void* previous = nullptr;
+            for (uint32_t recording = 0; recording < 6; ++recording) {
+                gpu.begin();
+                mcdr_dx12BeginRenderPass(gpu.context, &targetTexture, 1, nullptr, &clear, black.data(),
+                    nullptr, 0, 0, 0.0, 0, 0, 64, 4);
+                require(!reuse(solidScope + 1), "Reject a changed visibility scope");
+                vertices[1] = otherPage;
+                require(!reuse(solidScope), "Reject another vertex resource");
+                vertices[1] = vertexPage;
+                vertexOffsets[0] = 8;
+                require(!reuse(solidScope), "Reject a relocated vertex slice");
+                vertexOffsets[0] = 4;
+                void* invalid = nullptr;
+                require(!mcdr_dx12TryReuseTerrainLayerV1(gpu.context, layerProgram, solidScope, buffers[0], 1,
+                    lengths[0], vertices.data(), vertexOffsets.data(), vertexBytes.data(), pageCount, &invalid) &&
+                    !invalid, "Reject unaligned globals");
+                auto* next = reuse(solidScope);
+                require(next && next != previous, "Issue a fresh recording handle for shared visibility");
+                require(mcdr_dx12SetPipeline(gpu.context, pipeline, 0) == 1, "Bind cached layer mesh pipeline");
+                require(mcdr_dx12PushDescriptors(gpu.context, nullptr, 0) == 1, "Bind cached terrain heap");
+                if (previous) {
+                    require(!mcdr_dx12DrawTerrainWorkGraphLayer(gpu.context, previous), "Reject earlier recording");
+                    mcdr_dx12DestroyTerrainBatch(previous);
+                }
+                require(mcdr_dx12DrawTerrainWorkGraphLayer(gpu.context, next) == 1, "Draw cached visibility");
+                previous = next;
+                mcdr_dx12EndRenderPass(gpu.context);
+                mcdr_dx12CopyTextureToBuffer(gpu.context, targetTexture, 0, 0, 0, 0, 64, 4, pixels, 0);
+                gpu.pendingFence = mcdr_dx12Submit(gpu.context);
+                require(gpu.pendingFence != 0, "Submit shared visibility");
+            }
+            mcdr_dx12DestroyTerrainBatch(previous);
+            require(mcdr_dx12TerrainDescriptorWriteCountV1() == writesBeforeReuse, "Reuse existing descriptor leases");
+            gpu.begin();
+            auto* replacement = prepare(layerProgram, solidScope + 1);
+            require(replacement && !reuse(solidScope), "Replace the cache while submitted readers are in flight");
+            mcdr_dx12DestroyTerrainBatch(replacement);
+            gpu.submitAndWait();
+            const auto reusedColors = gpu.read(pixels, 256);
+            require(reusedColors[66] == UINT32_MAX && reusedColors[82] == UINT32_MAX && reusedColors[98] == 0,
+                "Reused visibility draws both pages and skips the empty page");
+            std::cout << "PASS indirect reuse: six submissions, page identity, scope, stale handles and pixels\n";
+            const auto lastSubmitted = mcdr_dx12GetFenceValue(gpu.context);
+            gpu.begin();
+            mcdr_dx12BeginRenderPass(gpu.context, &targetTexture, 1, nullptr, &clear, black.data(),
+                nullptr, 0, 0, 0.0, 0, 0, 64, 4);
+            constexpr uint64_t rejectedScope = solidScope + 2;
+            auto* rejected = mcdr_dx12PrepareTerrainWorkGraphLayerV2(gpu.context, layerProgram,
+                buffers.data(), offsets.data(), lengths.data(), bindingCount, sectionCounts.data(), capacities.data(),
+                pageCount, rejectedScope, vertices.data(), vertexOffsets.data(), vertexBytes.data());
+            require(rejected != nullptr, "Prepare visibility before rejecting the recording");
+            mcdr_dx12DestroyTerrainBatch(rejected);
+            constexpr uint64_t unknownOpcode = UINT32_MAX;
+            require(mcdr_dx12ReplayRenderPassV1(gpu.context, &unknownOpcode, sizeof(unknownOpcode),
+                MCDR_PASS_END_V1, nullptr) == 0 &&
+                mcdr_dx12CommandRecordingStatusV1(gpu.context) == MCDR_COMMAND_OUTCOME_RECORDING_REJECTED,
+                "Reject the producer through the replay ABI");
+            require(mcdr_dx12AbortDisplayFrame(gpu.context) == 1 &&
+                mcdr_dx12GetFenceValue(gpu.context) == lastSubmitted, "Cancel without advancing the fence");
+            mcdr_present_receipt_v1 cancelled{};
+            cancelled.schemaVersion = MCDR_PRESENT_RECEIPT_SCHEMA_VERSION;
+            cancelled.structSize = sizeof(cancelled);
+            require(mcdr_dx12SettleDisplayFrameV1(gpu.context, 0, &cancelled) == MCDR_DISPLAY_SETTLE_COMPLETE &&
+                cancelled.presentOutcome == MCDR_PRESENT_CANCELLED, "Consume the canceled frame receipt");
+            ++frame.identity.realFrameId;
+            gpu.begin();
+            require(mcdr_dx12VanillaBeginFrame(gpu.context, &frame) == 1, "Restart after cancellation");
+            gpu.submitAndWait();
+            require(gpu.completedFence == lastSubmitted + 1, "Submit an unrelated list with the canceled serial");
+            gpu.begin();
+            require(!reuse(rejectedScope), "Reject canceled visibility after fence serial reuse");
+            auto* rebuilt = prepare(layerProgram, rejectedScope);
+            require(rebuilt != nullptr, "Rebuild canceled visibility");
+            mcdr_dx12DestroyTerrainBatch(rebuilt);
+            gpu.submitAndWait();
+            gpu.begin();
+            auto* recovered = reuse(rejectedScope);
+            require(recovered != nullptr, "Reuse visibility from the replacement recording");
+            mcdr_dx12DestroyTerrainBatch(recovered);
+            gpu.submitAndWait();
+            std::cout << "PASS indirect cancellation: rejected recording, reused fence serial and recovery\n";
             mcdr_dx12DestroyPipeline(pipeline);
             mcdr_dx12DestroyTerrainWorkGraph(layerProgram);
             std::cout << "PASS indirect layer: two live pages, one empty page, vertex ranges and retired handle\n";
@@ -918,6 +1093,12 @@ void timeGraphs(DeviceRun& gpu, const std::array<void*, 2>& programs, const fs::
                 std::bit_cast<uint32_t>(test.name == "occluded" ? 0.9f : 0.1f));
             depth[0] = depth[1] = 16u;
             depth[2] = 16u * sizeof(uint32_t);
+            uint32_t offset = 512u;
+            for (uint32_t level = 0, size = 16; size; ++level, size >>= 1) {
+                depth[4 + level * 2] = offset;
+                depth[5 + level * 2] = size * sizeof(uint32_t);
+                offset += size * size * sizeof(uint32_t);
+            }
         }
         auto* pyramid = region ? gpu.createBuffer(2 | 4, depth) : nullptr;
         const uint32_t bindingCount = region ? 5u : 4u;

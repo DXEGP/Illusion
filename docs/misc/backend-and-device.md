@@ -138,6 +138,8 @@ transient 里靠 frame 列表持有的那些缓冲是唯一「不由前端持有
 
 ### 3.2 每帧流程
 
+每个命令上下文按颜色附件数量复用参数数组，按绑定布局身份缓存最多 128 组参数数组。Pass 独立保存当前 uniform 和纹理。每次写入描述符指令前逐槽读取当前值并检查关闭状态，随即把数值复制到命令流。相同布局的多次绘制可复用数组，后续设值只影响后续指令。
+
 ```
 acquireNextTexture()      只置 acquireDeferred；真正的 D3D12AcquireSurface 推迟到 blit 前
       │
@@ -146,9 +148,9 @@ createRenderPass(desc)    D3D12BeginRenderPass：附件 transition → RTV/DSV �
       │                   （每个附件的 RTV 绑的是 desc 里那层 mip，不是恒绑 mip0）
 setPipeline / setVertexBuffer / setIndexBuffer / setUniform* / setScissor
       │
-draw*                     首次绘制前 pushDescriptors()：把本 pass 的绑定写进本帧 drawHeap 段
+draw*                     普通绘制把状态变化、绑定包与绘制命令追加到可复用的堆外命令流
       │
-submitRenderPass()        D3D12EndRenderPass
+submitRenderPass()        D3D12ReplayRenderPassV1 回放剩余命令并结束 pass
       │
 blitFromTexture(tex)      ensureAcquired()（此处才 D3D12AcquireSurface，把等上一帧 Present 的时间
       │                   与本帧录制重叠）→ recordVelocityPass() → D3D12BlitSurface
@@ -168,6 +170,14 @@ surface.present()         D3D12Temporal.onFramePresented() → blitSkipped 时�
   buffer 被连续呈现」的重影（叠加 UI、OSD 时尤其明显）。
 
 ### 3.3 一帧的两种提交模式
+
+原生光栅在帧开始应用配置后选择直绘。要求本帧渲染世界，渲染比例 100%，渲染、显示、主目标和窗口等大，主目标带深度且颜色为 RGBA8_UNORM，抗锯齿和时序链均关闭。场景、后处理和 GUI 共用原版主目标，沿用原版 GUI 前的深度清除和背景模糊顺序，截图读取最终颜色。帧开始时确定实体与粒子运动采集开关。原生光栅关闭时域链时，实体跳过历史表，粒子沿用原版逐层消费器。
+
+`VanillaFrameCoordinator` 只在录制期间借用主目标。发布前核对颜色、深度句柄与帧尺寸，`VanillaWorldOutput.publishRaster` 只发布颜色，录制引用与提交后的 fence 租约由现有 prepared frame 持有。提交和取消都会解除借用。菜单与需要分离场景的帧使用独立 GUI 目标。
+
+等尺寸、采样和子资源布局一致的 RGBA8_UNORM 最终输出在 render pass 外直接复制，缩放和 HDR 使用全屏绘制。
+
+跨适配器的 SDR 子窗在原生交换链、未选帧生成时使用独立呈现队列。`blit` 写入对应槽位的中转纹理，呈现队列等待主提交，复制到后缓冲再 Present。截图读取中转纹理。命令回调与上传租约沿用命令上下文的 fence。显示回执中的 `presentQueueFenceValue` 只在对应的呈现队列上有效。
 
 同步模式（`asyncRenderThread` 关闭，或异步线程未接收本次提交）：
 
@@ -192,7 +202,7 @@ submit() → settlePendingSubmit() → D3D12BeginCommandList（幂等）→ D3D1
   反过来的话主线程已录制的整帧命令会被丢弃，back buffer 永不写入 → 窗口狂闪。
 - 工作线程开始等之前也可以收到录制完成事件，事件保留到工作线程取走。提交结果由 `settlePendingSubmit()` 结算。
 - `present()` 封存本帧显示历史候选，随后结束 JVM 侧录制。共享编码器再次使用或关闭前结算提交，
-  用实际提交 fence 退休 native 帧状态。下一帧的 CPU 提取可以先执行，绘制前仍需消费上一帧 Present 回执。
+  用实际提交 fence 退休 native 帧状态。配置稳定且关闭帧生成、时域处理时，下一帧可以提前提取和录制离屏绘制，最终 blit 前消费上一帧 Present 回执。其他路径在帧首消费回执。
   取消未呈现帧时仍消费一次该帧的回执。等待呈现时取消得到 `CANCELLED`；异步线程已经提交命令并跳过 Present 时得到 `NOT_CALLED`。显示提交的 fence 取自提交结果，同一 context 可能在取消期间提交清理命令并推进 fence。
 - `ensureListOpen()` **先结算 `pendingSubmit` 再读 `listOpen`**。顺序颠倒会在多帧飞行时读到渲染线程
   尚未 Close 的中间态，主线程于是往一条正在被关闭的列表里写命令（数据竞争）。
@@ -205,7 +215,7 @@ submit() → settlePendingSubmit() → D3D12BeginCommandList（幂等）→ D3D1
 | 纹理还有 view | `D3D12GpuTexture.close()` 只看计数 | 计数归零的那次 `removeViews()` 才真正发起销毁 |
 | 管线 | `D3D12CompiledRenderPipeline.close()` | **先取走 handle 再归零**，然后 DestroyPipeline |
 | 管线缓存 | `VanillaPipelineCompiler` 的 reload / close | 缓存与 frontend 各自释放租约，最后一个租约关闭 native 产物 |
-| 瞬时缓冲 | `transientMemory` 的 frame 列表 | `rotate()` 时淘汰超过 2 帧（`FRAMES_IN_FLIGHT`）的 frame |
+| 瞬时缓冲 | `D3D12TransientMemory` | `rotate()` 绑定本次提交的 fence，完成后归还页和读租约 |
 | 交换链 | `D3D12GpuSurface.close()` | 窗口销毁时；耗时被打点 |
 | 设备 | `D3D12Device.close()` | 见 §3.8 的固定顺序 |
 
@@ -219,51 +229,25 @@ submit() → settlePendingSubmit() → D3D12BeginCommandList（幂等）→ D3D1
 而前端关纹理与关视图的先后顺序完全不受后端控制（例如图集重建时先 close 纹理再 close 视图）。
 用计数把「资源存活」与「视图存活」解耦，是最小的安全实现。
 
-### 3.6 延迟删除（pending deletes）为什么存在
+### 3.6 延迟删除与缓冲复用
 
-D3D12 的设计前提是「应用自己保证资源在 GPU 用完之前不被释放」。而 JVM 侧有两个无法控制的释放来源：
+`destroyObject` 从活跃表撤掉句柄，解除映射，并要求队列至少再成功发出一次 fence。`flushPendingDeletes` 取已完成的队列值和所有列表关闭时发布的 fence 值中较小的一个。只有达到要求且录制引用已归零的对象才能回收。呈现线程发布回执并唤醒下一帧后再筛选对象。
 
-1. **GC / 引用消失的时机不可控**：资源是普通 Kotlin 对象，`close()` 可能发生在任意帧、甚至帧中间。
-2. **资源重载是批量、突发、且发生在录制中途的**：改语言、改资源包都会让前端一次性 close 掉大量
-   纹理与管线，而此时命令列表可能刚引用过它们、还没提交。
-
-所以 native 侧把「销毁」拆成两步：
-
-```
-destroyObject(obj)     →  gPendingDeletes.push_back({ obj, requiredFence })
-flushPendingDeletes()  →  对每条：requiredFence <= queueFence->GetCompletedValue() 才真正 delete
-```
-
-细节（`MCDR\src/backend/device/d3d12_device.cpp`）：
-
-- `requiredFence` 是「最后一次可能引用该对象的提交」的围栏值。**无法确定时**用哨兵
-  `kFenceBlockedByOpenList`：等 `gOpenListCount == 0`（没有任何打开的命令列表）后，统一按当前的
-  `queueFenceValue` 结算。这覆盖了「对象被录进一条还没提交的列表」这个最危险的情况。
-- 释放时顺带回收描述符槽位（SRV / sampler 槽位进 free list），否则长跑必然耗尽。
-- **缓冲不直接 delete，先进 free list**：非 READBACK 的缓冲进 96 MiB 上限的池
-  （`kMaxFreeBufferBytes`，`d3d12_device.cpp:114`），后续同容量请求直接复用；只有池满或 READBACK
-  堆才真正 `delete`。
-- **READBACK 缓冲刻意不入池**：它们基本都是一次性读回（典型：每秒一次的截图缓冲，1.6 MB），
-  复用要求尺寸完全一致，实际几乎不命中；进池只会让 96 MiB 上限被这种大块占满，此后每块都新分配，
-  进程私有字节线性上涨。
-- 重入保护：`gPdInProgress` 用 `InterlockedExchange` 抢占，并发/重入调用直接跳过并记一条日志。
-- 清理点：提交/呈现路径、以及「没有打开的命令列表」的时机都会调一次；设备销毁时用
-  `force = true` 无条件全放（此时已保证没有在飞工作）。
+带持久 raw SRV 的地形缓冲在 192 MiB、64 个槽的池内按堆类型、用途和容量精确匹配。取出前核对资源、描述符池、索引、世代及独占租约。闲置 1200 帧后每帧最多淘汰一块。其他可复用缓冲由后台线程放入 96 MiB 通用池，CPU 初始化顶点页另有两块 16 MiB 预备存储。复用时创建新对象和世代。关闭设备时先排空提交与释放队列，再回收预备存储和池内对象，等待后台线程退出。
 
 ### 3.7 围栏：per-command-list 的 token
 
-`createFence()` 返回的 `GpuFence` **不是**队列级信号量，而是「本命令列表当前围栏值 + 1」的 token：
+`createFence()` 返回的 `GpuFence` 对应当前命令上下文的下一次提交。
 
 ```kotlin
 val token = MCDR_ABI.D3D12GetFenceValue(ctx) + 1
 ```
 
-`awaitCompletion(timeoutNS)` 把原版传入的纳秒原样交给 `D3D12WaitForFence`。`0` 只查完成状态，
-`GpuFence.NO_TIMEOUT` 允许阻塞。成功后缓存完成状态。`close()` 只置 `completed = true`。
+同一 command context 的 `GpuFence`、readback 回调和瞬态内存共享已确认完成的最大 fence 值。`awaitCompletion(timeoutNS)` 对更大的目标调用 `D3D12WaitForFence`，`0` 只查完成状态，`GpuFence.NO_TIMEOUT` 允许阻塞。仅实际完成后推进共享值。一次回收中查到未完成的 fence 后，同一上下文的更大值也推迟回收。开始新提交、地形复制批或显式分配时重新查询。显式等待保留调用者的超时参数。`close()` 只结束当前 `GpuFence`。
 
-为什么不能用设备级的 `queueFenceValue`：一次性编码器的提交也会推进全局序列，而
-`StagedVertexBuffer.endFrame` / `MappableRingBuffer.rotate` 这类调用是在帧**中间**取 token 的。
-用全局序列会让 token 提前「已完成」，缓冲提前回收 —— 表现为随机的画面错位，且极难复现。
+`DynamicGpuData.reset` 在 `submit` 和 `present` 之后轮换 `MappableRingBuffer`。此时 D3D12 若仍有异步提交，`rotate` 直接以该上下文提交前的 fence 值加一为目标。多个旧槽可以共享这个目标。取得 token 时保留异步提交，下一次打开列表前核对提交回执。若先在原录制线程无限等待旧槽，则先结算，再确认 GPU 实际完成。提交被拒或等待失败会中止复用。
+
+帧中轮换和 `StagedVertexBuffer.endFrame` 使用常规 `createFence()`。只比较同一上下文的 fence。一次性编码器也会推进设备级 `queueFenceValue`，使用全局值会提前回收缓冲。
 
 原版 `StagedVertexBuffer` 按 fence 完成状态把缓冲移到 `available`。D3D12 每个原版池会将至多两个 256 KiB 的可用缓冲留给后续帧。帧尾关闭其它闲置缓冲，池关闭时由原版关闭全部缓冲。
 
@@ -380,6 +364,7 @@ D3D12 的标准纹理图集按 mip 合成静态 RGBA 图块。`D3D12AtlasUpload`
 - `copyTextureToBuffer(tex, dst, offset, callback, mip)`：目标必须是 READBACK 堆缓冲
   （`USAGE_MAP_READ`），回调归本 encoder 的 pending/submitted 队列，提交时绑定实际 fence。`device == null`（一次性编码器）时立刻
   `submit()`，成功等待该 fence 后跑回调。
+- 世界输出仅在 `IllusionLogger.debugEnabled()` 时记录 CPU 与 GPU 诊断时间。每 120 组 GPU 时间戳同步回读一次。帧输入和世界输出结构使用线程本地 FFM 内存，按布局大小清零后填写，嵌套调用使用独立作用域。
 - `D3D12GpuQueryPool` 的读取是**阻塞**的：native 把时间戳 resolve 到 readback 缓冲、提交、等围栏，
   然后返回。它不适合放在热路径上按帧调用。
 - 其他 encoder 的提交不能提前触发此回调；失败或超时保留对应提交与回读资源。

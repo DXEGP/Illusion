@@ -41,6 +41,7 @@ class TerrainGeometryAllocations(private val lock: ReentrantLock) {
     internal val identity = nextOwnerIdentity.incrementAndGet()
 
     internal class Heap(val buffer: GpuBuffer, val region: AutoCloseable?) {
+        val residentPage = region as? D3D12TerrainRegionPage
         private val returned = AtomicReference<Allocation?>()
         private val draining = AtomicBoolean()
         @Volatile var detached = false
@@ -109,6 +110,12 @@ class TerrainGeometryAllocations(private val lock: ReentrantLock) {
     ) {
         val buffer get() = heap.buffer
         // Only the extraction collector touches extractionRead, only the terminal release links nextReturned.
+        // Only the dispatcher writes/reads the current row. Older recordings own their frozen row lists.
+        internal var residentGroup: D3D12TerrainRegionPage.Region? = null
+        internal var rowInRegion = -1
+        internal val residentRow get() = residentGroup?.let { it.firstRow + rowInRegion } ?: -1
+        internal val residentRegion get() = residentGroup?.maskIndex(rowInRegion) ?: -1
+        internal var residentDraw: D3D12MeshDrawCapture.DrawSnapshot? = null
         internal var extractionRead: D3D12MeshDrawCapture.ExtractionRead? = null
         internal var nextReturned: Allocation? = null
         private val references = AtomicInteger(1)
@@ -162,17 +169,12 @@ class TerrainGeometryAllocations(private val lock: ReentrantLock) {
         private val retirements = Retirements()
         private var retiringView = false
         internal val releasingView get() = lock.isHeldByCurrentThread && retiringView
-        private val loadingBudget = TerrainSectionUploads.LoadingBudget()
-        private var loading = false
 
         fun tryUploadLoading(dispatcher: SectionRenderDispatcher) {
             if (!lock.tryLock()) return
             try {
-                loadingBudget.reset()
-                loading = true
                 dispatcher.uploadTerrainBuffersToGpu()
             } finally {
-                loading = false
                 lock.unlock()
             }
         }
@@ -180,7 +182,7 @@ class TerrainGeometryAllocations(private val lock: ReentrantLock) {
         internal fun prepareUploads() {
             check(lock.isHeldByCurrentThread)
             retirements.drain(256)
-            uploads.drain(this, if (loading) loadingBudget else null)
+            uploads.drain(this)
         }
 
         internal fun releaseView(releaseSections: Runnable) {
@@ -214,6 +216,19 @@ class TerrainGeometryAllocations(private val lock: ReentrantLock) {
 
         private val layers = arrayOfNulls<Layer>(ChunkSectionLayer.entries.size)
 
+        // All terms advance under copyLock. A view swap starts a new upload queue and revision domain.
+        internal val residentRevision: Long
+            get() {
+                check(lock.isHeldByCurrentThread)
+                var revision = 0L
+                for (layer in layers) {
+                    if (layer == null) continue
+                    revision += (layer.vertex as D3D12TerrainVertexBuffer).residentRevision
+                    revision += checkNotNull((layer.index as TerrainGeometryAllocationOwner).terrainGeometryAllocations).revision
+                }
+                return revision
+            }
+
         internal fun vertexBuffer(layer: ChunkSectionLayer) =
             checkNotNull(layers[layer.ordinal]?.vertex) as D3D12TerrainVertexBuffer
 
@@ -237,12 +252,23 @@ class TerrainGeometryAllocations(private val lock: ReentrantLock) {
             return (buffers.vertex as? D3D12TerrainVertexBuffer)?.compactAllocation(mesh)
         }
 
-        internal fun captureResident(mesh: SectionMesh, layer: ChunkSectionLayer, draw: SectionMesh.SectionDraw,
-            sectionNode: Long, fade: Float, extraction: D3D12MeshDrawCapture.ResidentExtraction): Boolean {
+        internal fun residentAllocation(mesh: SectionMesh, layer: ChunkSectionLayer, draw: SectionMesh.SectionDraw,
+            sectionNode: Long): Allocation? {
             check(lock.isHeldByCurrentThread) { "Terrain extraction must hold dispatcher copyLock" }
-            val buffers = layers[layer.ordinal] ?: return false
-            if (draw.hasCustomIndexBuffer() && buffers.index?.getAllocation(mesh) == null) return false
-            return (buffers.vertex as? D3D12TerrainVertexBuffer)?.captureResident(mesh, draw, sectionNode, fade, extraction) == true
+            val buffers = layers[layer.ordinal] ?: return null
+            if (draw.hasCustomIndexBuffer() && buffers.index?.getAllocation(mesh) == null) return null
+            return (buffers.vertex as? D3D12TerrainVertexBuffer)?.residentAllocation(mesh, draw, sectionNode)
+        }
+
+        internal fun indexRevision(layer: ChunkSectionLayer): Long {
+            check(lock.isHeldByCurrentThread)
+            val index = layers[layer.ordinal]?.index as? TerrainGeometryAllocationOwner ?: return 0L
+            return checkNotNull(index.terrainGeometryAllocations).revision
+        }
+
+        internal fun indexedExposureRevision(layer: ChunkSectionLayer): Long {
+            check(lock.isHeldByCurrentThread)
+            return (layers[layer.ordinal]?.vertex as? D3D12TerrainVertexBuffer)?.indexedExposureRevision ?: 0L
         }
 
         fun captureReads(mesh: SectionMesh, layer: ChunkSectionLayer,
@@ -277,6 +303,7 @@ class TerrainGeometryAllocations(private val lock: ReentrantLock) {
     @Volatile private var activePages = emptyArray<Heap>()
     private val allocations = ConcurrentHashMap<TlsfAllocator.Allocation, Allocation>()
     private var retired = false
+    private var revision = 0L
 
     internal fun drainReturnedRanges() {
         check(lock.isHeldByCurrentThread)
@@ -335,6 +362,7 @@ class TerrainGeometryAllocations(private val lock: ReentrantLock) {
             byteLength, allocation.size, nextGeneration.incrementAndGet())
         heap.attachRange()
         allocations[allocation] = fact
+        revision++
         fact
     }
 
@@ -344,6 +372,7 @@ class TerrainGeometryAllocations(private val lock: ReentrantLock) {
 
     fun retireAllocation(allocation: TlsfAllocator.Allocation): Boolean = lock.withLock {
         val fact = allocations.remove(allocation) ?: return@withLock false
+        revision++
         fact.release()
         if (!fact.heap.detached) fact.heap.drain()
         true
@@ -357,6 +386,7 @@ class TerrainGeometryAllocations(private val lock: ReentrantLock) {
     fun retireAll() = lock.withLock {
         if (retired) return@withLock
         retired = true
+        revision++
         for (fact in allocations.values) fact.release()
         allocations.clear()
         drainReturnedRanges()

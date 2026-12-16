@@ -15,6 +15,7 @@ import io.github.dxegp.d3d12.shader.D3D12PipelineCompiler;
 import io.github.dxegp.d3d12.surface.D3D12GpuSurface;
 import io.github.dxegp.render.frame.vanilla.VanillaCommandRecordingFactory;
 import io.github.dxegp.render.frame.vanilla.VanillaFrameCoordinator;
+import com.mojang.renderpearl.api.commands.GpuFence;
 import java.lang.reflect.Proxy;
 import net.minecraft.client.renderer.state.GameRenderState;
 
@@ -106,8 +107,18 @@ public final class DisplayCancellationProbe {
             coordinator.beginDisplayFrame$io_github_dxegp_dxr_mc(state);
             active.acquireNextTexture();
             active.blitFromTexture(encoder, view);
+            long before = abi.D3D12GetFenceValue(context);
             encoder.submit();
             active.present();
+            try (var first = encoder.pendingRingFence$io_github_dxegp_dxr_mc();
+                 var second = encoder.pendingRingFence$io_github_dxegp_dxr_mc()) {
+                if (first == null || second == null) throw new AssertionError("Ring rotation settled submission");
+                if (!first.awaitCompletion(GpuFence.NO_TIMEOUT) || !second.awaitCompletion(0)
+                    || abi.D3D12GetFenceValue(context) != before + 1
+                    || encoder.pendingRingFence$io_github_dxegp_dxr_mc() != null) {
+                    throw new AssertionError("Ring slots did not share the submitted fence");
+                }
+            }
             coordinator.closeDisplayFrames$io_github_dxegp_dxr_mc();
             requireSettledDisplay(context);
         } finally {

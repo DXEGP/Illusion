@@ -19,7 +19,7 @@ foreach ($file in @('MCDR.dll', 'D3D12Core.dll', 'dxcompiler.dll', 'dxil.dll')) 
 
 $runtime = & "$PSScriptRoot/../terrain_validation/runtime-classpath.ps1"
 $production = @((Join-Path $projectRoot 'build/classes/kotlin/main'),
-    (Join-Path $projectRoot 'build/classes/java/main'), $runtime) -join ';'
+    (Join-Path $projectRoot 'build/classes/java/main'), (Join-Path $projectRoot 'build/resources/main'), $runtime) -join ';'
 $sources = @((Join-Path $PSScriptRoot 'DisplayCancellationProbe.java'))
 $sources += Get-ChildItem (Join-Path $PSScriptRoot 'host') -Recurse -Filter '*.java' |
     Select-Object -ExpandProperty FullName

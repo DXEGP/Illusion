@@ -64,6 +64,8 @@ FSR 的 scene-only Present 需要当帧 UI 注册成功。DLSS-G、XeSS-FG 仍�
 
 配套的开关语义：`setUiComposition(1)` 请求 FSR 对本次 scene-only Present 合成 UI；`0` 使用完整 composite。GUI 完成后准备请求，晚期 DisplayFrame 接受后再次确认当帧 readiness，JVM 的 latch 与 native 同步。准备失败、本帧未被 SDK 接受或 GUI 已包含模糊场景背景时关闭 scene-only 呈现。菜单和加载帧显示完整 GUI。
 
+加载 Streamline 和使用 Reflex 时可以使用原生 DXGI 工厂。DLSS-G 启用时在帧首准备代理交换链，先排空旧链提交和呈现。`chainOwner` 描述实际接管交换链的后端，选择的后端和目标模式由配置单独记录。
+
 FG、时域历史及配置变更路径在帧首结算上一帧 Present。配置稳定且 FG、时域处理均关闭时，下一帧可在上一帧 Present 期间录制离屏命令，使用独立序号与回执，直到最终 blit 需要交换链才消费上一帧结果。重新配置、重载及关闭均须排空相应提交。UiDisplay 清理前必须完成上一帧 Present 与 SDK 源读取等待。工作图对最终像素的 depth/MV/validity/provenance 作统一变换；整层或像素运动缺失、未知 post 映射、GUI 已含场景时跳过本帧 FG，真实帧继续呈现。
 
 ### 1.5 为什么有些后端不可用（发行包只带 XeSS 运行库）
@@ -228,7 +230,7 @@ JVM 的 requested/applied 表达配置请求与成功发布；native 的运行�
 
 ### 3.5 每帧调用
 
-Reflex 每帧两个点：`before_present`（帧起点 + 限帧 sleep）与 `after_present`（渲染提交标记），此外还要发 PCL 标记（`eSimulationEnd` = 1、`eRenderSubmitStart` = 2）。
+`slSetD3DDevice` 成功后，设备把已加载的 interposer 交给 `mcdr_reflex_bind_device` 解析一次函数入口。缺少运行库时按设备缓存不可用状态，关闭时清除入口。帧开始取得 token 并发 `eSimulationStart`，GUI 前发 `eSimulationEnd` 和 `eRenderSubmitStart`。呈现前应用选项、发 `eRenderSubmitEnd` 与 `ePresentStart` 后调用 sleep，呈现后发 `ePresentEnd` 并归还 token。
 
 **关闭 Reflex 时这些调用仍然每帧照发**，只是 mode 是 `eOff`。官方文档明确要求：不发 sleep 与标记会让 PCL 统计断链，也会让「用户刚关掉 Reflex」的那几帧出现虚假的低延迟读数。所以 native 侧不做「关了就不调用」的短路。
 

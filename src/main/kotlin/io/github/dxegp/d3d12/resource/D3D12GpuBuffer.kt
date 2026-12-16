@@ -8,7 +8,7 @@ import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.TreeMap
 /**
- * D3D12 缓冲。heap 类型由 native 按 usage 选（MAP_WRITE→UPLOAD，MAP_READ→READBACK，其余 DEFAULT），
+ * D3D12 缓冲。native 按用途和设备能力选堆，地形输入允许 GPU_UPLOAD。
  * [map] 返回持久映射内存上的 direct ByteBuffer。
  */
 class D3D12GpuBuffer private constructor(private val usageFlags: Int, private val bufferSize: Long,
@@ -23,11 +23,43 @@ class D3D12GpuBuffer private constructor(private val usageFlags: Int, private va
     private var uploadReadPins = 0
     private var destroyed = false
     private val gpuWriteRevision = java.util.concurrent.atomic.AtomicLong()
+    private var uniformBytes: ByteArray? = null
+    private var uniformRecording: D3D12UploadRecording? = null
+    private var uniformRevision = 0L
 
     internal val recordedWriteRevision: Long get() = gpuWriteRevision.get()
 
     internal fun recordWrite() {
         if (usageFlags and GpuBuffer.USAGE_UNIFORM != 0) gpuWriteRevision.incrementAndGet()
+    }
+
+    @Synchronized
+    internal fun recordUniformUpload(recording: D3D12UploadRecording, payload: ByteBuffer) {
+        require(bufferSize in 1L..MAX_UNIFORM_COPY && payload.remaining().toLong() == bufferSize)
+        uniformRevision = gpuWriteRevision.incrementAndGet()
+        uniformRecording = null
+        val bytes = uniformBytes ?: ByteArray(bufferSize.toInt()).also { uniformBytes = it }
+        payload.get(payload.position(), bytes)
+        uniformRecording = recording
+    }
+
+    @Synchronized
+    internal fun copyUniformPrefix(slice: GpuBufferSlice, recording: D3D12UploadRecording,
+        destination: ByteArray, start: Int, bytes: Int): Boolean {
+        val offset = slice.offset()
+        if (closed || slice.buffer() !== this || !recording.isRecording || usageFlags and GpuBuffer.USAGE_UNIFORM == 0 ||
+            bytes <= 0 || bytes > slice.length() || offset < 0L || offset > bufferSize - bytes) return false
+        val root = uploadRoot
+        if (root != null) {
+            val upload = mappedUpload ?: return false
+            if (uploadAllocations.isNotEmpty() || !root.canRead(offset, bytes.toLong())) return false
+            upload.get(offset.toInt(), destination, start, bytes)
+            return true
+        }
+        if (uniformRecording !== recording || uniformRevision != recordedWriteRevision) return false
+        val source = uniformBytes ?: return false
+        source.copyInto(destination, start, offset.toInt(), offset.toInt() + bytes)
+        return uniformRevision == recordedWriteRevision
     }
 
     init {
@@ -60,56 +92,70 @@ class D3D12GpuBuffer private constructor(private val usageFlags: Int, private va
         val persistent = write && !read && usageFlags and GpuBuffer.USAGE_MAP_WRITE != 0 &&
             usageFlags and GpuBuffer.USAGE_MAP_READ == 0 && bufferSize <= Int.MAX_VALUE
         val data = if (persistent) {
-            val page = mappedUpload ?: MCDR_ABI.D3D12MapBuffer(handle, 0L, bufferSize, false, true)
-                ?.also { mappedUpload = it }
-            page?.slice(offset.toInt(), length.toInt())
+            persistentUpload().slice(offset.toInt(), length.toInt())
         } else MCDR_ABI.D3D12MapBuffer(handle, offset, length, read, write)
         if (data == null) throw IllegalStateException(mapFailureMessage(offset, length, read, write))
         data.order(ByteOrder.LITTLE_ENDIAN)
-        val writes = if (write && usageFlags and GpuBuffer.USAGE_MAP_WRITE != 0) {
-            val root = checkNotNull(uploadRoot)
-            buildList {
-                add(root)
-                var entry = uploadAllocations.floorEntry(offset) ?: uploadAllocations.ceilingEntry(offset)
-                while (entry != null && entry.key < offset + length) {
-                    val allocation = entry.value
-                    if (allocation.byteOffset + allocation.byteLength > offset) add(allocation)
-                    entry = uploadAllocations.higherEntry(entry.key)
-                }
-            }.also { allocations -> for (allocation in allocations) allocation.beginWrite() }
-        } else emptyList()
+        val root = if (write) checkNotNull(uploadRoot) else null
+        // Registered ranges do not overlap. Most staging writes cover one exact range.
+        val exact = if (write && length > 0L) uploadAllocations[offset]?.takeIf { it.byteLength == length } else null
+        val overlaps = if (!write || exact != null || uploadAllocations.isEmpty()) emptyList() else buildList {
+            forEachOverlappingUpload(offset, length) { add(it) }
+        }
+        root?.beginWrite()
+        exact?.beginWrite()
+        for (allocation in overlaps) allocation.beginWrite()
         var mappingClosed = false
-        return GpuBufferSlice.MappedView(this.slice(offset, length), data
-        ) {
+        return GpuBufferSlice.MappedView(this.slice(offset, length), data) {
             synchronized(this) {
-                if (!mappingClosed) {
-                    mappingClosed = true
-                    if (!persistent && mappedUpload == null) MCDR_ABI.D3D12UnmapBuffer(handle)
-                    for (allocation in writes) allocation.completeWrite(offset, length)
-                    if (writes.isNotEmpty()) {
-                        var entry = uploadAllocations.floorEntry(offset) ?: uploadAllocations.ceilingEntry(offset)
-                        while (entry != null && entry.key < offset + length) {
-                            val allocation = entry.value
-                            if (allocation.byteOffset + allocation.byteLength > offset && allocation !in writes) {
-                                allocation.beginWrite()
-                                allocation.completeWrite(offset, length)
-                            }
-                            entry = uploadAllocations.higherEntry(entry.key)
-                        }
+                if (mappingClosed) return@synchronized
+                mappingClosed = true
+                if (!persistent && mappedUpload == null) MCDR_ABI.D3D12UnmapBuffer(handle)
+                if (root == null) return@synchronized
+                root.completeWrite(offset, length)
+                exact?.completeWrite(offset, length)
+                for (allocation in overlaps) allocation.completeWrite(offset, length)
+                // Ranges registered or replaced during an open map must also observe this write.
+                if (uploadAllocations.isEmpty() || exact != null && uploadAllocations[offset] === exact) return@synchronized
+                forEachOverlappingUpload(offset, length) { allocation ->
+                    if (allocation !in overlaps) {
+                        allocation.beginWrite()
+                        allocation.completeWrite(offset, length)
                     }
                 }
             }
         }
     }
 
+    private inline fun forEachOverlappingUpload(offset: Long, length: Long, visit: (D3D12UploadAllocation) -> Unit) {
+        var entry = uploadAllocations.floorEntry(offset) ?: uploadAllocations.ceilingEntry(offset)
+        while (entry != null && entry.key < offset + length) {
+            val allocation = entry.value
+            if (allocation.byteOffset + allocation.byteLength > offset) visit(allocation)
+            entry = uploadAllocations.higherEntry(entry.key)
+        }
+    }
+
+    internal class UploadMappingFailure(message: String) : IllegalStateException(message)
+
+    private fun persistentUpload(): ByteBuffer = mappedUpload
+        ?: MCDR_ABI.D3D12MapBuffer(handle, 0L, bufferSize, false, true)?.also { mappedUpload = it }
+        ?: throw UploadMappingFailure(mapFailureMessage(0L, bufferSize, false, true))
+
     @Synchronized
     internal fun writeUnpublishedVertices(offset: Long, vertices: ByteBuffer) {
         check(!closed)
         require(offset >= 0L && vertices.remaining() <= bufferSize - offset)
-        val page = mappedUpload ?: checkNotNull(MCDR_ABI.D3D12MapBuffer(handle, 0L, bufferSize, false, true)) {
-            mapFailureMessage(offset, vertices.remaining().toLong(), false, true)
-        }.also { mappedUpload = it }
-        page.put(Math.toIntExact(offset), vertices, vertices.position(), vertices.remaining())
+        persistentUpload().put(Math.toIntExact(offset), vertices, vertices.position(), vertices.remaining())
+    }
+
+    // Only for fresh ranges on the recording's private terrain page. No range escapes to a later submission.
+    @Synchronized
+    internal fun mapTerrainInput(offset: Long, bytes: Long): ByteBuffer {
+        check(!closed && usageFlags and USAGE_TERRAIN_RAW_SRV != 0 && usageFlags and GpuBuffer.USAGE_MAP_WRITE != 0)
+        check(uploadAllocations.isEmpty() && uploadReadPins == 0)
+        require(bufferSize <= Int.MAX_VALUE && offset >= 0L && bytes in 1L..(bufferSize - offset))
+        return persistentUpload().slice(offset.toInt(), bytes.toInt()).order(ByteOrder.LITTLE_ENDIAN)
     }
 
     @Synchronized
@@ -144,10 +190,11 @@ class D3D12GpuBuffer private constructor(private val usageFlags: Int, private va
         } else uploadRoot ?: return D3D12UploadRead.Unavailable(D3D12UploadRead.Reason.OWNER_UNAVAILABLE)
         val read = allocation.readRange(offset, length)
         if (read !is D3D12UploadRead.Available) return read
-        uploadReadPins = Math.incrementExact(uploadReadPins)
+        val pins = Math.incrementExact(uploadReadPins)
         val lease = D3D12UploadSubmissionLease(recording, AutoCloseable {
             synchronized(this) {
                 check(uploadReadPins > 0)
+                allocation.releaseSubmission()
                 uploadReadPins--
                 if (closed && uploadReadPins == 0 && !destroyed) {
                     destroyed = true
@@ -155,7 +202,10 @@ class D3D12GpuBuffer private constructor(private val usageFlags: Int, private va
                 }
             }
         })
-        return read.retainSubmission(lease)
+        val retained = read.retainSubmission(lease)
+        allocation.retainSubmission()
+        uploadReadPins = pins
+        return retained
     }
 
     companion object {
@@ -163,6 +213,7 @@ class D3D12GpuBuffer private constructor(private val usageFlags: Int, private va
             GpuBuffer.USAGE_VERTEX or GpuBuffer.USAGE_COPY_SRC or GpuBuffer.USAGE_COPY_DST, capacity, label,
             MCDR_ABI.D3D12CreateCpuInitializedVertexPage(capacity))
 
+        internal const val MAX_UNIFORM_COPY = 64L
         internal const val USAGE_STORAGE = 1024
         internal const val USAGE_TERRAIN_RAW_SRV = 0x10000
 
@@ -208,7 +259,7 @@ class D3D12GpuBuffer private constructor(private val usageFlags: Int, private va
 
     /**
      * `mcdr_dx12MapBuffer` 返回 null 的完整报错：native 对五种情况都返回 0（句柄无效 / 缺 `MAP_WRITE` /
-     * 偏移越界 / 不是 UPLOAD|READBACK 堆 / 真正 Map 失败），具体哪一种在 `mcdrLastError` 里，必须带上。
+     * 偏移越界 / 堆不可映射 / Map 失败），具体哪一种在 `mcdrLastError` 里，必须带上。
      */
     private fun mapFailureMessage(offset: Long, length: Long, read: Boolean, write: Boolean): String {
         val handleHex = this.handle.toULong().toString(16)

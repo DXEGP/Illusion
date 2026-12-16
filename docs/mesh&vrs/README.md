@@ -33,25 +33,40 @@
 
 ## 2. 网格着色器管线
 
+图层间接绘制的 32 B 表头后按每段 16 B 排列 XYZ 和 fade，后接每个 meshlet 8 B 的可见列表。WG 和 Mesh Shader 共用 `terrainInstanceStride`。V6 模式 4 按每段 16 B 核算原生容量，模式 3 保留每段 32 B。只有通过剔除且含 meshlet 的区块写入实例数据，Mesh Shader 只按可见列表引用读取实例。
+
 ### 2.1 区块编译与分页上传
 
-26.3 的 D3D12 区块编译按实际 builder 写入范围区分块模型、流体及 NeoForge 追加几何。`LayerUpload.sources` 按源顶点序号查询；相邻且同来源的范围合并。索引重排后先解析源顶点，再查来源。
+`SectionCompilerSourcesMixin` 在模型、原版流体、自定义流体和 NeoForge 追加几何调用前标记来源。仅 D3D12 创建采集对象。原方法直接调用各渲染器，来源切换时按实际 builder 写入范围结算。`LayerUpload.sources` 按源顶点序号查询；相邻且同来源的范围合并。索引重排后先解析源顶点，再查来源。
 
-普通与强制不透明的模型输出都在实际目标层登记源 quad。`modelSurface(quad)` 返回该面的声明朝向和材质，包括图集与 sprite 资源键、染色索引、发光、AO 和着色朝向覆盖。没有对应模型面的序号返回 `null`。模型出面时只登记来源和材质。模组完成追加和修改后，区块编译线程按层从最终 `MeshData` 一次编码 20 B 顶点。
+D3D12 在 `ClientLevel.calculateBlockTint` 的混色循环里复用采样坐标。每个世界的 `D3D12TerrainTintSamples` 按原版 `BiomeManager` 的种子、角点顺序和距离算法选取 quart 坐标。每线程保存 1024 个方块的选取结果和 256 个角点的偏移，方块表使用六个整数槽，直接以坐标三元组判断命中。混色半径为 1 至 7 时，一次取得线程内的坐标表，按原版 Z 外、X 内的顺序逐点从当前区块读取群系，调用原版颜色解析器，对 RGB 分通道做整数平均。红蓝分别在高低 16 位累加，每通道上限为 225 × 255 = 57375。半径和颜色缓存失效仍由原版管理。
 
-D3D12 区块编译和透明重排由 worker 并行完成。`TerrainSectionUploads` 在原版 builder 归还前复制各层字节，按整块编译结果或单次重排入队。每个 dispatcher 以 4 KiB 为单位限制等待中的副本，常规总量 64 MiB，单笔超限独占额度。渲染线程在上传入口消费，暂存空间用完时保留图层和下一段，全部回调完成才发布。空区块保留原版 EMPTY 标记，含方块实体的空层保留编译网格。加载时 `tryLock` 失败则留到下次上传。
+D3D12 的 `LevelExtractor` 用 `D3D12SectionUpdateTracker` 按上次访问顺序保存原版 dirty state。相机移动时先让原版更新槽位，再重置读取位置。只有完整 section 坐标仍相同才复用。剔除模式下的 `ModelBlockRenderer` 在 AO 和平面渲染的部件循环复用迭代器。模型填充原列表，嵌套遍历和自定义列表使用各自的迭代器。
 
-`advanceLoadingTerrain` 每帧只给非阻塞队列消费 8 MiB 原始顶点和索引副本、48 个区块编译或重排请求的额度。空结果占一次，超额单笔可独占首批。扩容打断上传时优先完成暂存回调，队首部分写入保留游标。同步编译主动清空 staging 和正常世界绘制使用原有入口。D3D12 创建设备时只加载复制、租约和 WG 相关类，延后静态初始化。
+启用剔除时，`SectionCompiler` 对原版 16³ 区块使用 `D3D12SectionTraversal`。中心 `D3D12SectionCopy` 的调色板和位存储取自同一个 `PalettedContainer.Data`。单状态只分类一次。四位的原版 `SimpleBitStorage` 每个 64 位字正好保存一行 16 格，相邻字相同时沿用上一行的方块状态和三个掩码。其余位宽解包到当前 worker 的 4096 项数组。多状态按 ID 低八位索引，核对完整 ID 后复用本次分类。按 X 方向每 16 格记录非空气、完全不透明和可跳过的模型三个掩码。调试世界、空副本和自定义容器交给原版遍历。只有无方块实体、无流体且完全不透明的模型方块可以跳过。`SingleVariant` 或 `WeightedVariants` 的每个变体都须为 `SimpleModelWrapper`，使用原版 `QuadCollection` 且无常显面。六邻均为原版完全不透明方块时，只将该位置写入原版 `VisGraph`。左右边界各取一次相邻区块副本。上下和前后边界按行读取邻区的调色板和位存储，空副本按空气处理。调试世界和自定义副本或容器沿用副本的方块查询。其余非空气位置按原版 X、Y、Z 顺序交还编译器。
+
+只有借到中心副本的编译线程直接读取这批方块，其他线程沿用副本原有的读取方法。迭代完成时按身份撤销借用，清空方块引用并归还线程内数组。嵌套遍历使用独立数组。`D3D12SectionVisibility` 按 `VisGraph` 的 X、Z、Y 位序查找与边界相连的空格，同一行按连通的 X 位一起扩展。入栈前清除已访问位，每个连通域记录所有可达面组合，含同向组合。
+
+普通与强制不透明的模型输出都在实际目标层登记源 quad。`modelSurface(quad)` 返回该面的声明朝向和材质，包括图集与 sprite 资源键、染色索引、发光、AO 和着色朝向覆盖。没有对应模型面的序号返回 `null`。区块冻结时，材质数至多 8191 的区块每面保存 16 位，低 3 位为朝向，高 13 位为从 1 开始的材质编号。超过上限时整区块使用 32 位。模型出面时只登记来源和材质。模组完成追加和修改后，区块编译线程按层从最终 `MeshData` 一次编码 20 B 顶点。
+
+D3D12 区块编译和透明重排由 worker 并行完成。`D3D12SectionTaskQueue` 让提交者把任务放入待取列表。worker 交换列表后按原版距离、重编译配额和取消标记取任务，距离扫描期间允许继续入队。有至少两个可用 builder 时，并发上限取初始可用数与逻辑处理器数三分之一（至少两个）的较小值。worker 返回后仍有任务和空闲 builder 时继续投递，提交失败归还名额。清场包含尚未交接的任务，销毁 dispatcher 时拒绝晚到的重试。
+
+`TerrainSectionUploads` 在原版 builder 归还前复制各层字节，按整块编译结果或单次重排入队。`TerrainUploadStorage` 按 4 KiB 至 512 KiB 的 2 次幂复用 direct 缓冲，每档最多 64 份且不超过 2 MiB。关闭时释放空闲缓冲，迟到的归还直接释放。每个 dispatcher 按实际分配容量向上取整到 4 KiB，常规额度 64 MiB，单笔超限独占，空结果占一份额度。上传预算只计算有效字节。渲染线程在上传入口消费，暂存空间用完时保留图层和下一段，全部回调完成才发布。发布时只退休有分配的前任，跳过 `UNCOMPILED` 和 `EMPTY`。空区块保留原版 EMPTY 标记，含方块实体的空层保留编译网格。加载时 `tryLock` 失败则留到下次上传。
+
+`TerrainSectionUploads.drain` 在加载界面和正常世界绘制时，每次最多消费 8 MiB 原始顶点和索引副本、48 个 worker 编译或重排请求。空结果占一次，超额单笔可独占首批。扩容打断上传时优先完成暂存回调，队首部分写入保留游标。同步编译仍可主动清空 staging。D3D12 创建设备时提前加载复制、租约、WG 和世界首次绘制所需的 Mixin 目标类，并提前初始化 JFR 的 `TerrainCopyBatchEvent`。
 
 整图重建与卸载时等待录制重新取得 `copyLock`，由原版 `reset` 取消任务并换回 `UNCOMPILED`，关闭旧网格后跳过逐层移除。关闭旧上传队列并按层交换页表、索引映射与租约所有者，最后发布新队列。页表切换与已发布区块数无关，原版取消任务和暂存清理仍按实际数量执行。每次上传入口最多退休 256 个旧范围，销毁 dispatcher 时排空。堆脱离后由最后一个提取或提交读者触发回收，旧候选表按已有提交租约保活。
 
-渲染线程把后台编译的普通不透明层与裁切层的原始 28 B 顶点写到 CPU 可见 CUSTOM 页（常规首页 4 MiB，增长页 16 MiB，单笔超大分配按需扩容），只把 20 B 顶点复制到 mesh/WG 设备页。原版切片保留 `VERTEX | COPY_SRC | COPY_DST`，上传完成后可在持有 dispatcher 锁的线程同步取得。页一旦通过原版接口交给调用方，该页的几何改走 indexed，以便后续绘制读到模组写入；后续写入改用其他 CPU 可见页。两种 indexed 页在同一把 dispatcher 锁下按 SectionMesh 身份记录已暴露页的驻留份数；发布与退休时更新，提取时只查一次。透明层、自定义索引和同步构建继续使用常规设备页。
+各层的 indexed、CPU 可见原始顶点、压缩顶点分别分配首页和增长页。首页取配置页长与 4 MiB 的较小值，增长页取配置页长与 16 MiB 的较小值，单笔超大分配按需扩容。优先在最近写入的页预留，空间不足时回收已归还的范围并扫描其他可用页。CPU 写入跳过已暴露的页。渲染线程把后台编译的普通不透明层与裁切层的原始 28 B 顶点写到 CPU 可见 CUSTOM 页，只把 20 B 顶点复制到 mesh/WG 设备页。原版切片保留 `VERTEX | COPY_SRC | COPY_DST`，上传完成后可在持有 dispatcher 锁的线程同步取得。页一旦通过原版接口交给调用方，该页的几何改走 indexed，以便后续绘制读到模组写入；后续写入改用其他 CPU 可见页。两种 indexed 页在同一把 dispatcher 锁下按 SectionMesh 身份记录已暴露页的驻留份数；发布与退休时更新，提取时只查一次。透明层、自定义索引和同步构建继续使用常规设备页。
 
-每层每次处理上传最多从稀疏的压缩页迁移一个范围，限 1 MiB，目标取已有页中的空闲范围。复制命令持有两端的租约，先前已提取的帧保有旧范围。允许无序绘制的 mesh/WG 层在 dispatcher 的 `copyLock` 内读取当前页映射，直接按页分批。有序透明、线框及缺少压缩范围的层继续使用 indexed 绘制。
+每层每次处理上传最多从稀疏的压缩页迁移一个范围，限 1 MiB，目标取已有页中的空闲范围。复制命令持有两端的租约，先前已提取的帧保有旧范围。整批上传按 indexed 和压缩顶点分别冻结写入范围列表，录制取消或提交 Fence 完成时按组归还。允许无序绘制的 mesh/WG 层在 dispatcher 的 `copyLock` 内读取当前页映射，直接按页分批。有序透明、线框及缺少压缩范围的层继续使用 indexed 绘制。
 
-相邻帧仍可见的分配沿用提取时持有的读取引用。每个分配初始持有一个 owner 引用。单次和成组读取通过原子计数借还，退休时撤销 owner 引用。已有读者可向提交队列交接，计数归零后永久拒绝新读取。活跃页的 TLSF 范围在分配或清理时集中归还，脱离 dispatcher 的页由最后归还的线程串行清理并关闭。离开可见集时释放提取引用，已提交的 GPU 命令按批次另行持有各分配，直到对应 fence 完成。
+Tier 3 的 `D3D12TerrainVisibility` 在 `copyLock` 内核对上传队列身份、压缩页发布版本、indexed 暴露与索引分配版本、透明排序策略及有序可见列表。逐项比较 section 和 mesh 身份、可绘制状态、坐标与淡入值。原版 mesh 条件相同才沿用分层批次、掩码和剩余 indexed 列表。全部绘制都已捕获时，允许其他页的版本推进，前提是各选中页仍持有相同布局，indexed 暴露版本相同，且选中自定义索引的各层索引分配版本相同。可见列表变化时按 section 身份和坐标复用原版 mesh 的各层候选项，范围已退休或 indexed 暴露变化时重新查找顶点和索引。仅自定义索引版本变化时，核对该 mesh 的索引分配是否存在，缺失时移出驻留批次。候选首次遍历各层时直接记录驻留分配。需要重查时从当前 mesh 取对应层的绘制信息。自定义 mesh 每帧重新收集。区块候选每 16 次重新收集遍历一次已占用的槽位，清掉最近 16 次都未使用的项。缓存数超过可见数的两倍加 64 时只保留本次使用的项。每批调用一次 `beginTerrainInputs()` 打开命令列表并回收已完成的提交。各切片核对当前录制身份和活动状态。每次派发将掩码、淡入值和图层常量直接写入地形专用 staging 页的新范围，按 512 B 对齐并核对写满的字节数。地形输入单独复用 512 KiB 页，空闲预算 1.5 MiB。`SubmissionUploadArena` 按提交 Fence 回收整页。跨录制读取的候选表仍逐范围登记身份和读租约。
+
+每个分配初始持有一个 owner 引用，退休时撤销。`D3D12TerrainVisibility` 按 `ViewArea.size()` 分配候选数组，按 `RenderSection.index` 定位并核对 section、mesh 和空间坐标。自定义 mesh 和超出数组范围的索引逐次采集。页按 4×4×4 section 的空间区域保存发布顺序。增删或替换只重算该区域的局部行号和包围盒，每 64 行对应一个可达掩码。dispatcher 在锁内拼接各区域的行引用与不可变包围盒，用区域起点和局部行号核对分配身份。每版布局独立保存掩码起始行，旧帧读者按自己的布局和位图归还引用。`ResidentRows` 按组持有 `RegionRead`，首次选择时对每个入选范围借一次读取引用。页布局变化时，包围盒对象与 64 位掩码均相同、且仍有读者的组可单独复用。组内只保存掩码和统计量，末次释放按归还者布局的 `firstRows` 定位。相邻两次提取若页布局身份与各 region 的位掩码完全相同，可共用尚有读者的驻留行，淡入值单独采集。提取器和在途录制共同持有这份选择。每次录制首次使用时借一次，提交 fence 完成或录制取消后归还。更换选择时释放提取引用，最后一位读者归还时才释放各范围。引用归零后禁止复活。活跃页集中归还 TLSF 范围，脱离 dispatcher 的页由最后归还的线程清理并关闭。
 
 - `SectionCompilerSourcesMixin` 在 D3D12 区块编译结束时按层生成 meshlet 和 20 B 顶点。编译结果在安装前持有这份几何，取消时随 `Results.release()` 释放。`CompiledSectionGeometryMixin` 在构造末尾接收产物并清空结果中的引用。上传重试和透明索引重排复用同一份描述符。
+- 同一轮区块编译按 `BakedQuad.MaterialInfo` 身份缓存调色板下标，首次遇到时再按图集、精灵、染色、发光、环境遮蔽和着色方向去重。来源发生变化时，按图层枚举读取已有 builder 的顶点数。每个 worker 最多保留一套临时数组和材质索引，编译开始时取出，复制结果并清空引用后归还。嵌套编译使用独立数组。单数组容量超过 16,384 项或材质身份超过 1,024 个时丢弃整套临时存储。
 - 原版只有在全部上传完成后才激活 mesh。绘制采集直接读取实际参与绘制的 mesh，见 §2.3；
   新旧网格、不同世界和取消的构建不共享图层状态，空层不会从旧版本继承。
 - `CompiledSectionMesh.close()` 调用 `retire()`：清空 owner 持有的图层并拒绝后续上传。
@@ -61,9 +76,15 @@ D3D12 区块编译和透明重排由 worker 并行完成。`TerrainSectionUpload
 
 ### 2.2 meshlet 怎么切（`D3D12MeshletBuilder`）
 
-纯 CPU 函数，不碰 GPU：输入一段顶点字节，输出 meshlet 描述符数组。
+`D3D12CompactTerrainVertex` 按 256 B 到 512 KiB 分档复用 CPU 顶点缓冲。每档最多 64 份且不超过 4 MiB。借出和归还从线程编号乘 17 对桶长取模的位置开始，环绕扫描整桶，以 CAS 交接所有权。
 
-- 原版输入使用 `DefaultVertexFormat.BLOCK`，步长 28 B。WG 输入使用 20 B，位置、颜色、UV 和光照分别从偏移 0、8、12、16 读取。下列字段描述原版输入。
+UV 量化值加 1 表示正偏移，加 32767 同时编码负偏移和最高位标志。量化值 0 固定正偏移，32767 和 32768 固定负偏移。
+
+区块 worker 用同一次量化得到的位置计算方向和包围盒。每段先合并方向掩码，再连续扫描该段从首个顶点到末个顶点的 XYZ 三元组。每个候选 meshlet 用 8 B 暂存量化边界、四边形数和方向。若拆分后发生表面重叠，回退当前组的写入位置。最终按顺序写入图层独占的字节数组。每条 16 B 描述符用两个小端 64 位字保存边界和首顶点号，末尾 4 B 为零。上传时整段复制到图集。临时数组按线程复用，单层超过 16,384 个四边形时单独分配。
+
+每个压缩顶点在图层独占的 `ByteArray` 内按小端写入两个 64 位字和一个 32 位字，写入前核对数组起点和可用长度。压缩顶点暂存在 JVM 堆中，256 B 到 512 KiB 按 2 的幂分桶，每桶最多保留 64 份且总容量最多 4 MiB，全部空闲缓冲合计小于 20 MiB。渲染线程把数据复制到独立的 mapped staging 范围并成功发布顶点页后，才归还 CPU 缓冲。上传重试保留原字节，取消后失去引用的缓冲交给 GC。GPU 使用的 staging 范围按提交 fence 回收。
+
+- 原版输入使用 `DefaultVertexFormat.BLOCK`，步长 28 B。WG 输入使用 20 B，位置、颜色、UV 和光照分别从偏移 0、8、12、16 读取。UV 先检查落在闭区间 [0, 1]，乘 65536 后取整数，加 1 再右移一位，得到按 32768 量化、半值向上舍入的坐标，再施加面中心偏移。下列字段描述原版输入。
   - Position `RGB32_FLOAT` @0（12 B）
   - Color `RGBA8_UNORM` @12（4 B）
   - UV0 `RG32_FLOAT` @16（8 B）
@@ -71,11 +92,10 @@ D3D12 区块编译和透明重排由 worker 并行完成。`TerrainSectionUpload
   - **没有法线**。
 - 默认一个 meshlet = `QUADS_PER_MESHLET = 16` 个四边形 = `64` 顶点 = `32` 三角形；
   `[mesh] quadsPerMeshlet` 还支持 32 和 64。描述符 `MESHLET_DESC_BYTES = 16`。
-- 法线靠绕序算：`cross(p1 - p0, p2 - p0)`；最大绝对分量 < `1e-6` 或非有限值视为退化。
+- 四个量化顶点在同一轴的坐标完全相等，且 `(0,1,2)` 和 `(0,2,3)` 两个三角形在另外两轴上的有向面积非零且同号时，才写入对应轴向。
 - 方向掩码按「面朝哪个轴」分 7 类：
   - `DIR_POS_X = 1 shl 0` … `DIR_NEG_Z = 1 shl 5`（六个纯轴方向）
   - `DIR_NON_AXIS = 1 shl 6`（交叉面、双面材质：草、花、斜面 —— 这类不能背面剔除）
-  - 判据 `AXIS_EPSILON = 1e-6f`：另两轴绝对分量都不超过最大分量乘该容差才算轴对齐，否则算 `NON_AXIS`。
 - 包围盒量化：`QUANTIZE = 15.9375f`，把 `[0, 16]` 映射到 `[0, 255]`
   （`16 × 15.9375 = 255`，正好塞进 uint8）；解码就是 `q / 15.9375`。
   最小值向下取整、最大值向上取整，不能把包围盒向内收缩。
@@ -84,11 +104,11 @@ D3D12 区块编译和透明重排由 worker 并行完成。`TerrainSectionUpload
   - `packedMin` = `minXYZ | quadCount << 24`
   - `packedMax` = `maxXYZ | directionMask << 24`
   - 然后依次是 `localVertexOffset = firstQuad * 4` 与一个保留 uint。
-  - 静态表不含批次 section 下标；四条描述符占一条 64 B cache line。
-  - 连续 16 quad 直接聚合，方向统计同时更新，不再分配每 quad 的方向和 min/max 数组（28 B/quad）。
-- `isPure = Integer.bitCount(directionMask) == 1`：单方向 meshlet 占比是切分质量的主要指标
+  - 静态表不含批次 section 下标。区块编译线程把最终顺序写成连续的小端字节，上传和图集重排按层复制。按下标检查单条描述符时才解码成 `Meshlet`。
+  - 无自定义索引的 SOLID 层可按连续同方向拆分，最短长度为每组 quad 上限的四分之一。若拆分后的包围盒可能有重叠表面，则整组保持原序。
+- `isPure = directionMask.countOneBits() == 1`：单方向 meshlet 占比是切分质量的主要指标
   （按朝向分桶后，理论上大部分应为纯方向）。
-- `build()` 在 `stride < 28` 或四边形数为 0 时返回 null，调用方必须把它当「切不出」处理。
+- `build()` 要求非空、四边形完整的直接缓冲。位置、UV 或光照超出编码范围时，该层沿用原始几何。
 
 ### 2.3 按顶点页提交区块绘制（`D3D12MeshDrawCapture`）
 
@@ -108,8 +128,7 @@ MS 的顶点属性来自最终 naga manifest，由 `NagaVertexAdapter` 生成稳
 ### 2.5 MS / AS 生成（`D3D12MeshletShader`）
 
 `build` 接收编译结果、顶点格式和管线名称；返回 null 表示所请求的变体不可用。
-默认档常量：`THREADS = 64`、`MAX_PRIMITIVES = 32`；32/64 quad 档使用 128 个线程，
-最大图元数分别为 64/128，各档的 `DISPATCH_ROW_WIDTH` 都是 256。
+16、32、64 quad 档分别使用 32、64、128 个线程，最大图元数分别为 32、64、128。各档的 `DISPATCH_ROW_WIDTH` 都是 256。
 
 前置要求：编译器适配层能将 VS 的 `main(... : LOCn)` 与最终 manifest 一一对应，
 生成 `D3D12VertexInput` / `D3D12VertexOutput` 和 `vs_main`；terrain 不解析编译器私有的结构名。
@@ -151,22 +170,9 @@ MS 的顶点属性来自最终 naga manifest，由 `NagaVertexAdapter` 生成稳
 
 #### 2.5.2 网格着色器（MS）
 
-- 默认档 `[numthreads(64, 1, 1)] [outputtopology("triangle")]`，最多输出 64 个顶点、32 个三角形。
-  32/64 quad 档的输出容量分别为 128/256 顶点、64/128 三角形，64 档以步长 128 循环写顶点。
-- 生产 visible MS 编号是 `gVisibleBase + gid.x + gid.y * 256`，`gVisibleBase` 来自间接参数中的 b9 root constant。
-  辅助直接派发版使用 `gid.x + gid.y * 256`，AS 版使用 `payload.slot[gid.x]`。
-- 解析描述符：`quadCount = (packedMin >> 24) & 0xFF`，
-  `vertexCount = quadCount * 4`，`primCount = quadCount * 2`。
-- visible MS 的尾组检查 `meshletId < gSections.Load(0)`（GPU 可见数），不读取越界描述符。
-  无效组使用零输出；`SetMeshOutputCounts(vertexCount, primCount)` 在统一控制流里仅有一个调用点。
-- 顶点索引 = `s.vertexBase + m.localVertexOffset + vid`，
-  其中 `s.vertexBase` 是相对**当前绑定的顶点切片**的偏移。
-- 三角形用算术索引生成，**完全不读索引缓冲**：
-  - `tris[vid*2]     = (baseV, baseV + 1, baseV + 2)`
-  - `tris[vid*2 + 1] = (baseV, baseV + 2, baseV + 3)`
-  - `baseV = vid * 4`
-- 该算术来自原版地形几何的固定绕序假设：段的四边形按 4 顶点一块排列。
-  代码里没有对「非地形几何」做这条假设的兜底 —— 所以 mesh 变体只用于地形批（见 2.7）。
+- 16、32、64 quad 档分别用 32、64、128 个线程。每线程以组大小为步长处理至多两个顶点，输出容量分别为 64、128、256 顶点和 32、64、128 三角形。
+- Tier 3 使用 b9 的页号与切片参数定位 8 B 可见条目。先校验片内组号和页容量，再校验 section 行号、quad 数和切片内的顶点范围。其他 visible MS 从 b9 读取 `gVisibleBase`，用 `gSections.Load(0)` 检查尾组。
+- `SetMeshOutputCounts(quadCount * 4, quadCount * 2)` 在统一控制流中调用一次，无效组输出零。线程 `vid` 输出一个三角形，`baseV = (vid >> 1) * 4`，偶数线程写 `(0,1,2)`、奇数线程写 `(0,2,3)` 相对索引。
 
 #### 2.5.3 资源布局
 
@@ -211,10 +217,10 @@ MS 的顶点属性来自最终 naga manifest，由 `NagaVertexAdapter` 生成稳
   `depth(GpuFormat.D32_FLOAT.ordinal, writeDepth, depthTest)`、`topology(cull, polygonMode)`。
 
 - 每条生产地形管线缓存一个 `TerrainProgram` 和三个容量的 visible MS PSO。
-- Resource Binding Tier 3 为地形 backing buffer 保留 SRV/UAV。prepare 同时提交所有页的顶点范围。GPU 从根 SRV `t18` 读页元数据，按非空可见列表写出命令数和间接命令。每条命令携带页索引、起始 meshlet 和 DispatchMesh 参数；一层只调用一次 ExecuteIndirect。层内混合 16、32、64 quad 的页时，按该层最大值绑定 mesh PSO。较低绑定等级每组最多四页，按页绘制。
+- Resource Binding Tier 3 为地形 backing buffer 保留 SRV/UAV。`mcdr_dx12PrepareTerrainWorkGraphLayerV3` 同时提交所有页的顶点范围。整层只写一组 uniforms 和一份 48 B 全局常量，每页追加驻留表、atlas、可达掩码与 fade 三个范围。每页的 section 数和 meshlet 容量由页元数据提供。GPU 从根 SRV `t18` 读页元数据，按非空可见列表写出命令数和间接命令。每条 20 B 命令先写 b9 的页索引和切片参数，再写 DispatchMesh 三维参数。切片参数低 22 位是本次有效项数，高 10 位是切片序号。每片最多 4,194,048 项，MS 先校验片内有效项数与整页容量；一层只调用一次 ExecuteIndirect。层内混合 16、32、64 quad 的页时，按该层最大值绑定 mesh PSO。较低绑定等级每组最多四页，按页绘制。
 - OIT 的深度范围、透射率和颜色累积在可见性输入版本一致时共用同一份地形可见列表。视角、深度或区块页变化时重算。
 - 每组读取 `D3D12Settings.meshTerrainCull`，写入 b8；开关只改变工作图剔除，不重新编译或切换 AS。
-- `SectionEntry` 写出 32 B 区段记录，对可见区段派发 `MeshletRange`。后者读取静态描述符，执行 meshlet 剔除，每个有可见项的 wave 原子领取一次连续槽位，按 wave 前缀写入可见表。关闭剔除时仍生成间接参数，容量溢出时终结器将该批绘制数量清零。
+- `SectionEntry` 将 meshlet 范围和相机相对坐标传给 `MeshletRange`。间接层另传顶点起点，只写 32 B 区段记录后 16 B 的原点和 fade。`MeshletRange` 读取静态描述符，执行 meshlet 剔除，每个有可见项的 wave 原子领取一次连续槽位。间接层每个 8 B 可见项包含页内起始顶点、24 位区段号和 8 位 quad 数。MS 核对区段号、quad 数和顶点切片上界后直接读取实例与顶点。按页绘制路径沿用描述符号与区段号。关闭剔除时仍生成间接参数，容量溢出时终结器将该批绘制数量清零。
 - 普通半透明及其它非 OIT 混合管线必须保持原版绘制顺序，沿有序 indexed indirect 路径执行；
   这是显式的排序契约，不是 Work Graph 失败后的自动回退。
 
@@ -232,32 +238,33 @@ MS 的顶点属性来自最终 naga manifest，由 `NagaVertexAdapter` 生成稳
 - `tryMeshletDraw` 的前置条件（任一不满足就明确抛出错误）：
   mesh 派发开关、已绑定管线、存在 mesh 变体、能按参数偏移找到捕获的 MDI 批、
   `drawCount` 一致、层名可识别、slot 0 顶点缓冲存在、顶点切片偏移已知、段表 / meshlet 表完整。
-- Tier 3 使用 V6。每个顶点页按 4×4×4 个 section 的空间划分 region，把 40 B 驻留 section 行与 32 B region 边界放进可跨帧读取的 GPU 表。页布局变化或 meshlet atlas 更换后才发布新表。新表优先追加到本页 upload buffer 的未写范围，起点按 256 B 对齐，提交实际表长。一个缓冲最多容纳四版，额外预留最多 512 KiB；容量用尽时换缓冲，已提交的读者持有原缓冲直到 fence 完成。每帧另传各 region 的 64 位可达掩码、fade 起始索引和被选 section 的 fade。WG 对空掩码直接返回，随后检查 region、section 和 meshlet。SOLID 使用视锥，具有有效深度的后续层还使用 Hi-Z。较低绑定层级沿用原入口。
+- Tier 3 使用 V6。每个顶点页按 4×4×4 个 section 的空间划分 region，把 40 B 驻留 section 行与 32 B region 边界放进可跨帧读取的 GPU 表。页布局或 meshlet atlas 的偏移版本变化后才发布新表。每个区域在页内缓存小端行数据，偏移版本匹配时只更新发生位移的行号，再批量写入新范围。构建页布局时把行号记在分配对象上，提取时逐行校验对象身份。在途录制持有原布局及掩码。分配版本、可见顺序、区块、网格和位置均匹配时复用选中行。按可见区块顺序保存选中页序号和布局行号。仅 fade 变化时复用只读掩码和行租约，在新帧的数组上按页序号和行号写入仍在淡入的值。存在未选中任何行的页时重新收集，以免页序号错位。最后一个提取或提交读者释放后，页才收回 fade 数组。每页最多缓存四个数组，每个最多 16,384 行，借出前有效行全部重置为 1。每页 upload buffer 最多容纳四个 256 B 对齐的候选表范围，步长从 128 KiB 起，额外预留最多 512 KiB。常规候选表和掩码页都使用 512 KiB 的持久 raw SRV 缓冲。写新表时只用空位，或已退休、写入结束且所有 context 的读租约都已归还的范围。每次复用重新登记范围身份。写入并取得提交租约后才替换当前表。所有范围都忙或尺寸超限时更换缓冲，旧缓冲由在途读者持有到对应 fence 完成。重新派发时另传各 region 的 64 位可达掩码、fade 起始索引和被选 section 的 fade。首次录制直接写入 staging，同一批次再次录制时才缓存这些字节。WG 对空掩码直接返回，随后检查 region、section 和 meshlet。SOLID 使用视锥，具有有效深度的后续层还使用 Hi-Z。较低绑定层级沿用原入口。
+- Tier 3 的 SOLID 层只在整层冻结选择、剔除设置和相机字节一致时跨帧复用可见输出。`D3D12TerrainWorkGraph` 核对相机字段布局，比较 Globals 前 28 B、模型视图矩阵和最终投影矩阵各 64 B。普通 UBO 取本次录制中成功写入的完整内容，映射 UBO 只读已结束写入的有效范围。布局未知、部分改写、投影抖动、淡入或页变化均重新派发。命中时仍取得本次完整选择的提交租约，按当前 VRS 填写 48 B 常量。
+- 地形管线创建时保存位置字符串，并按首次出现的顺序对可见性 uniform 名称去重。OIT 按此顺序记录切片，复用前核对完整程序、批次、录制、深度版本、剔除与着色率，以及各切片的缓冲、范围、写入版本和上传租约。Tier 3 的 OIT 能沿用 CUTOUT 绘制前的 Hi-Z。限同一次录制、相同 D32 附件和完整视口，归约着色器与遮挡版本须匹配。清除、覆盖复制或可能写出更远深度后，下一层重新生成 Hi-Z。
   globals 为 48 B，起点 256 B 对齐，前 16 B 为 meshlet 容量、剔除开关、驻留 section 行数和保留 uint。
   `D3D12MeshletResidency` 归 encoder 所有，按不可变 LayerUpload 身份缓存 DEFAULT heap 偏移。
-  同一捕获批次复用去重后的几何列表；全部几何已驻留时直接返回 atlas，不创建缺失项列表或安排复制。
+  每页在发布和退休时按几何身份维护引用数和 meshlet 总数。几何无重复时直接沿用驻留行序，有重复时按身份去重。几何集合相同时复用不可变列表和按列表顺序排列的偏移数组。物理缓冲的世代号用于核对读租约，几何偏移按 `offsetEpoch` 校验，版本不匹配时查当前 atlas 的弱引用表。写候选行时若其他 encoder 已替换偏移，按该批次保留的偏移数组建立反向索引。追加或重排成功后才发布新地址。复用地址表也要为本次录制取得读租约。
   首次使用才复制静态内容；跨帧与 OIT pass 复用。增长时压缩弱引用中仍存活的几何，
   总字节与候选 offset 只遍历一次，append/replacement 向上传函数直接传入已计算的字节数；
   checked copy 成功后才发布候选 offset，超过 2 GB 的累计范围在转换为 Int 前拒绝。
-  替换或上传失败的 atlas buffer 都登记到当前 encoder 的提交退休队列，只有对应 fence 完成后才释放。
+  追加需要扩容、保留原偏移仍在 2 GiB 上限内时，若旧容量小于 8 MiB，或存活与新增数据之和超过旧容量一半，GPU 直接复制已用前缀，CPU 只上传新增项。新缓冲继承偏移版本，已有选择重新绑定到新缓冲。其余扩容重排存活项并更新偏移版本，按存活与新增数据之和的两倍向上取整到二次幂，最小 8 MiB，最大为 Int 上限向下对齐到 16 B。新旧缓冲均登记当前提交的读租约，复制失败时保留旧表，替换或失败的缓冲在相关 fence 完成后才释放。
   terrain prepare 同时保留 atlas 的 COM 引用和 `retainObjectForRecording` 租约；列表 slot 的租约在对应
   fence 等待成功并 Reset 后释放。
   `flushPendingDeletes` 不回收 recordingReferences 非零的对象，强制清理也遵守此限制。
   `retainUntilCommandsClosed` 管理最后一个 atlas owner 的关闭；退休队列与录制租约共同覆盖扩容旧 atlas 的安全性。
-- 绑定顺序有讲究：先 `D3D12SetPipeline(meshletPipeline)`，再 `pushDescriptors` ——
-  设管线会重设根签名，之前推的根描述符会失效。
+- Tier 3 在同一段 pass 命令流里依次写 mesh 管线、描述符和图层句柄，立即回放，在 `Prepared.close()` 前完成录制。其余层级先回放状态再逐页绘制。
 - native 顺序为初始化 compute → `DispatchGraph` → 参数终结 compute → `ExecuteIndirect` → visible MS。
-  初始化、图完成和参数终结之间具有 UAV 顺序；绘制前将可见表转为 SRV、参数转为 INDIRECT_ARGUMENT。
+  Tier 3 整层输出按页顺序共享可见表缓冲，每页的偏移和长度独立，单块上限为 `INT_MAX` 字节。初始化、图完成和参数终结之间按缓冲执行 UAV 屏障。绘制前将可见表转为 SRV、参数转为 INDIRECT_ARGUMENT。
 - 每个间接参数切片最多 `2^22` 个 meshlet，宽度最多 256，尾组由 MS 丢弃。零可见时 X=0，不发出几何。
   GPU 溢出标记会将间接计数置零；CPU 输入必须通过候选容量校验。
-- 派发完在 `finally` 恢复原图形管线并标记描述符需要重新绑定；Prepared 关闭只释放外部 batch 句柄，
+- 无运动附件时，选择地形管线或结束 mesh 派发后只保留普通光栅管线的待绑定句柄。下一条依赖它的指令或外部 flush 前补写管线。直接进入下一次 mesh 派发、切换管线或结束 pass 时省去闲置绑定。其他路径在派发结束时写入恢复命令。两条路径都在 `finally` 标记描述符需要重新绑定，管线 owner 持有到 pass 结束。Prepared 关闭只释放外部 batch 句柄，
   图、输入与输出的命令租约持续到 GPU 完成。
 - `[mesh] terrain=true` 时 mesh/WG/SM 能力缺失在设备创建阶段拒绝；准备、绑定或绘制失败带原生错误终止该路径。
 
 ### 2.8 性能上换到了什么
 
 - **省掉索引缓冲带宽**：三角形由线程组 ID + 算术索引生成，顶点按 `vertexBase + localVertexOffset` 线性取。
-- **默认一个线程组最多 32 三角形**：64 线程负责最多 64 顶点，前 16 个线程各写 2 个三角形；其他档见组大小对照。
+- **默认一个线程组最多 32 三角形**：32 线程负责最多 64 顶点，每线程各写 1 个三角形；其他档见组大小对照。
 - **GPU 图剔除视锥外的 MS 与光栅化**：代价是工作图节点、可见表和间接参数生成；
   WG 先用整数计算区块与相机的坐标差，再用 AABB 对相机矩阵的四个侧平面和 `w` 平面求支撑距离，并保留随坐标量级变化的误差。固定 `slack = 64` 仅用于辅助 AS。
 - **动态表每批现传**：每个段 40 B；静态描述符首次使用上传 16 B/条，8 B/meshlet 的可见引用由 GPU 写出。
@@ -293,7 +300,7 @@ MS 的顶点属性来自最终 naga manifest，由 `NagaVertexAdapter` 生成稳
 
 粒度为**图元**：MS 给每个三角形写 `SV_ShadingRate`。
 
-- 生成条件：`D3D12MeshletShader` 成功解析出相机 uniform（`cu != null`）。
+- 生成条件为非阴影 `solid_terrain` 管线且 `D3D12MeshletShader` 成功解析相机 uniform。
   缺 uniform 时 MS 不写 `SV_ShadingRate`，组合器取 MIN，粗档被压回 1X1 —— 这是安全的失败方向。
 - 定档用的是**段盒子**（16³ 方块）而不是 meshlet 盒子：
   - `vrsBase = chunk - CameraBlockPos + CameraOffset`
@@ -367,9 +374,9 @@ D3D12 设备创建后会推一次并打 `VRS combiners = MIN / PASSTHROUGH.`。O
 - 组合器必须在 `SetShadingRateNow` **之前**设置：`RSSetShadingRate` 把基率与两个组合器
   一起写进命令列表状态。设置函数是幂等的（缓存上一次的值）。
 - 作用域 `scope(ctx, location, body)`：
-  - `rate <= 0` → 直接执行 `body()`，AUTO 之外零 native 调用。
+  - `rate <= 0` 时传入全零距离带，跳过着色率绑定。
   - 否则：尝试绑定已启用且就绪的着色率图 → 按实际绑定结果设组合器 →
-    `D3D12SetShadingRateNow(ctx, rate)` → 执行 `body()` →
+    `D3D12SetShadingRateNow(ctx, rate)` → 成功时传入 `msBand(rate)`，失败时传入全零距离带 →
     `finally` 解绑图像 + `SetShadingRateNow(ctx, 1X1)`。
   - 计数 `scopedBatches / scopedImages / scopedRestores` 用于 F3 与回归对比：
     `scopedBatches` 应与 `scopedRestores` 同增；仅实际绑定图像时才增加 `scopedImages`。
@@ -446,9 +453,7 @@ mip 会选得偏高（更模糊）。
 ## 6. 耦合点（两块机制在哪里互相影响）
 
 1. **mesh 的逐图元档位是 VRS 侧算出来的。** MS 自己不读配置，`gVrsBand` 的四个 float
-   来自 `D3D12VariableShadingRate.msBand()`，每批次上传。VRS 为 OFF 或 native 拒绝时启用位为 0，
-   逐图元档位随之失效 —— 但 `SV_ShadingRate` 能否写入仍由「能否解析出相机 uniform」单独控制，
-   两个条件相互独立。
+   由 `D3D12VariableShadingRate.scope` 在批次中传递。成功下发粗粒度时取 `msBand(rate)`，其余情况使用全零向量。只有非阴影的 `solid_terrain` 管线且能解析相机 uniform 时才输出 `SV_ShadingRate`。
 2. **图像在场时逐图元档位被主动放弃。** 3.4 的 stage0 = PASSTHROUGH 意味着「图像优先于距离带」。
    所以开 `[vrs] sri` 之后，`terrainNearBlocks` / `terrainFarBlocks` 不再是唯一的档位来源。
 3. **渲染比例与 VRS 是乘法关系，且都作用于屏幕像素。** 比例降到 58% 时屏幕像素约剩 1/3，

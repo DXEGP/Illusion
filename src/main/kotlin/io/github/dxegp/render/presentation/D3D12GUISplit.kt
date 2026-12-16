@@ -31,7 +31,7 @@ class D3D12GUIRenderTarget(useStencil: Boolean) :
 object D3D12GUISplit : AutoCloseable {
     private data class DisplayScreenshot(val directory: File, val callback: Consumer<Component>)
 
-    private val compositePipeline = RenderPipeline.builder()
+    internal val compositePipeline = RenderPipeline.builder()
         .withLocation(Identifier.fromNamespaceAndPath("dxr_mc", "pipeline/gui_composite"))
         .withVertexShader("core/screenquad")
         .withFragmentShader("core/blit_screen")
@@ -43,7 +43,7 @@ object D3D12GUISplit : AutoCloseable {
     private var target: D3D12GUIRenderTarget? = null
     private var owner: D3D12CommandEncoderBackend? = null
     private var composite: D3D12GUIRenderTarget? = null
-    private var frameTarget: D3D12GUIRenderTarget? = null
+    private var frameTarget: RenderTarget? = null
     private var preparedThisFrame = false
     private var hudlessArmed = false
     private var hudlessPushed = false
@@ -60,7 +60,7 @@ object D3D12GUISplit : AutoCloseable {
     fun isHudlessArmed(): Boolean = hudlessArmed
 
     @JvmStatic
-    fun targetForFrame(): RenderTarget = frameTarget ?: ensureTarget()
+    fun targetForFrame(): RenderTarget = frameTarget ?: VanillaFrameCoordinator.directRasterTarget ?: ensureTarget()
 
     internal fun uiTextureForFrame(): D3D12GpuTexture? = (frameTarget?.getColorTexture() as? D3D12GpuTexture)?.takeIf {
         guiCompleted && !it.isClosed()
@@ -105,7 +105,7 @@ object D3D12GUISplit : AutoCloseable {
     @JvmStatic
     fun prepareForGui() {
         check(!preparedThisFrame) { "GUI target was prepared twice" }
-        val gui = ensureTarget()
+        val gui = targetForFrame()
         frameTarget = gui
         val encoderOwner = checkNotNull(D3D12Device.sharedCommandEncoder()) { "GUI has no command owner" }
         check(owner == null || owner === encoderOwner) { "GUI display changed command owner" }
@@ -113,9 +113,10 @@ object D3D12GUISplit : AutoCloseable {
             encoderOwner.retainUntilCommandsClosed(this)
             owner = encoderOwner
         }
-        val depth = checkNotNull(gui.getDepthTexture() as? D3D12GpuTexture)
-        val encoder = checkNotNull(D3D12Device.sharedCommandEncoder()) { "GUI has no command encoder" }
-        encoder.clearDepthTexture(depth, 0.0)
+        if (gui !== VanillaFrameCoordinator.directRasterTarget) {
+            val depth = checkNotNull(gui.getDepthTexture() as? D3D12GpuTexture)
+            encoderOwner.clearDepthTexture(depth, 0.0)
+        }
         preparedThisFrame = true
     }
 
@@ -143,6 +144,11 @@ object D3D12GUISplit : AutoCloseable {
         check(preparedThisFrame && !guiCompleted) { "GUI completed without preparation or more than once" }
         val ui = checkNotNull(frameTarget?.getColorTexture() as? D3D12GpuTexture)
         check(!ui.isClosed()) { "Completed GUI texture is closed" }
+        if (frameTarget === VanillaFrameCoordinator.directRasterTarget) {
+            clearHudlessComposition()
+            guiCompleted = true
+            return
+        }
         if (ui.handle() != pushedUiHandle) {
             check(MCDR_ABI.D3D12FgSetUiTexture(ui.handle()) == 1) { "Frame generation rejected GUI texture" }
             pushedUiHandle = ui.handle()
@@ -211,6 +217,10 @@ object D3D12GUISplit : AutoCloseable {
     @JvmStatic
     fun resetForNoWorld() {
         discardFrame()
+        clearHudlessComposition()
+    }
+
+    private fun clearHudlessComposition() {
         if (hudlessPushed) check(MCDR_ABI.D3D12FgSetUiComposition(false) == 1) {
             "Frame generation still owns the GUI composition"
         }

@@ -66,8 +66,7 @@ internal interface D3D12ReadbackCompletion : Runnable {
 }
 
 /**
- * D3D12 [CommandEncoderBackend]（镜像官方 VulkanCommandEncoder）。native 侧持有两个 allocator + 一个 fence：
- * submit() 执行已录制的列表、signal fence、等 value-2（vanilla 双缓冲提交）。一个设备只有一个共享实例。
+ * D3D12 [CommandEncoderBackend]。每个 native 上下文独立追踪三组 allocator 和对应的提交 fence。
  */
 class D3D12CommandEncoderBackend internal constructor(
     private val device: D3D12Device?,
@@ -97,7 +96,7 @@ class D3D12CommandEncoderBackend internal constructor(
                     "Device shutdown: display submission remains unknown serial=${settlement.receipt.serial}")
             }
             if (!MCDR_ABI.D3D12WaitForFence(ctx,
-                    MCDR_ABI.D3D12GetFenceValue(ctx), 5_000_000_000L)) {
+                    MCDR_ABI.D3D12GetFenceValue(commandContext), 5_000_000_000L)) {
                 IllusionLogger.warnMessage("Device shutdown: GPU fence timed out")
                 error("Device shutdown: GPU commands remain active")
             }
@@ -117,6 +116,7 @@ class D3D12CommandEncoderBackend internal constructor(
     }
 
     private val ctx: Long
+    private val commandContext: MCDR_ABI.CommandContextHandle
     private val renderPassCommands: D3D12RenderPassCommands
 
     /** GUI 的防御性 `RSSetShadingRate` 复位要用同一条列表的上下文（只给同包调用方）。 */
@@ -196,7 +196,8 @@ class D3D12CommandEncoderBackend internal constructor(
             try { recording.close() } catch (cleanup: Throwable) { failure.addSuppressed(cleanup) }
             throw failure
         }
-        renderPassCommands = D3D12RenderPassCommands(MCDR_ABI.CommandContextHandle(ctx))
+        commandContext = MCDR_ABI.CommandContextHandle(ctx)
+        renderPassCommands = D3D12RenderPassCommands(commandContext)
         try {
             this.transientMemory = D3D12TransientMemory(
                 this.ctx, Runnable { this.openCommandList() }, Runnable { renderPassCommands.flush() },
@@ -204,7 +205,7 @@ class D3D12CommandEncoderBackend internal constructor(
             retainUntilCommandsClosed(recording)
             retainUntilCommandsClosed(renderPassCommands)
             MCDR_ABI.D3D12BeginCommandList(this.ctx)
-            check(MCDR_ABI.D3D12IsListOpen(this.ctx)) { "Initial command list could not be opened" }
+            check(MCDR_ABI.D3D12IsListOpen(commandContext)) { "Initial command list could not be opened" }
         } catch (failure: Throwable) {
             try {
                 check(MCDR_ABI.D3D12DestroyCommandEncoderCheckedV1(this.ctx) == CommandDestructionOutcome.DESTROYED) {
@@ -224,9 +225,6 @@ class D3D12CommandEncoderBackend internal constructor(
         return this.ctx
     }
 
-    /**
-     * 懒加载打开命令列表（幂等）。列表未打开时会 allocator reset —— 内部按 fenceValue-2 等 GPU 释放该 allocator。
-     */
     private fun ensureListOpen() {
         openCommandList()
         renderPassCommands.flush()
@@ -238,9 +236,9 @@ class D3D12CommandEncoderBackend internal constructor(
         settleCommandWork()
         check(!submissionFailed) { "Command submission failed; context remains retained" }
         drainCompletedCallbacks()
-        if (!MCDR_ABI.D3D12IsListOpen(this.ctx)) {
+        if (!MCDR_ABI.D3D12IsListOpen(commandContext)) {
             MCDR_ABI.D3D12BeginCommandList(this.ctx)
-            check(MCDR_ABI.D3D12IsListOpen(this.ctx)) { "Command list could not be opened" }
+            check(MCDR_ABI.D3D12IsListOpen(commandContext)) { "Command list could not be opened" }
         }
     }
 
@@ -270,7 +268,7 @@ class D3D12CommandEncoderBackend internal constructor(
         }
         when (outcome) {
             is CommandSubmissionOutcome.Submitted -> {
-                check(outcome.fence > pendingFenceBefore) { "Async submission did not publish its fence" }
+                check(outcome.fence == Math.incrementExact(pendingFenceBefore)) { "Unexpected asynchronous submission fence" }
                 this.pendingSubmit = false
                 acceptSubmission(outcome.fence)
             }
@@ -353,7 +351,7 @@ class D3D12CommandEncoderBackend internal constructor(
     private fun drainCompletedCallbacks() {
         while (submittedCallbacks.isNotEmpty()) {
             val submission = submittedCallbacks.first()
-            if (!MCDR_ABI.D3D12WaitForFence(ctx, submission.first, 0L)) return
+            if (!transientMemory.awaitFence(submission.first, 0L)) return
             submittedCallbacks.removeFirst()
             for (callback in submission.second) {
                 try {
@@ -378,34 +376,26 @@ class D3D12CommandEncoderBackend internal constructor(
         return this.transientMemory
     }
 
+    private val passColors = MCDR_ABI.RenderPassColors()
+
     override fun createRenderPass(descriptor: RenderPassDescriptor): RenderPassBackend {
         check(currentRenderPass == null) { "A render pass is already open" }
         val colorAttachments: List<RenderPassDescriptor.Attachment<Optional<Vector4fc>>?> =
             descriptor.colorAttachments()
         val colorCount = colorAttachments.size
-        var colorTextures = LongArray(colorCount)
-        var colorMips = IntArray(colorCount)
-        var colorClearFlags = ByteArray(colorCount)
-        var clearColors = FloatArray(colorCount * 4)
+        require(colorCount <= MCDR_ABI.RenderPassColors.MAX_TARGETS) { "Too many render targets: $colorCount" }
+        ensureListOpen()
         for (i in 0 until colorCount) {
-            val attachment = colorAttachments.get(i)
+            val attachment = colorAttachments[i]
             if (attachment == null) {
-                colorTextures[i] = 0L
+                passColors.bind(i, 0L, 0)
                 continue
             }
             val view = attachment.textureView()
-            colorTextures[i] = (view.texture() as D3D12GpuTexture).handle()
-            if (view is D3D12GpuTextureView) {
-                colorMips[i] = view.baseMip()
-            }
-            if (attachment.clearValue().isPresent) {
-                val color = attachment.clearValue().get()
-                colorClearFlags[i] = 1
-                clearColors[i * 4] = color.x()
-                clearColors[i * 4 + 1] = color.y()
-                clearColors[i * 4 + 2] = color.z()
-                clearColors[i * 4 + 3] = color.w()
-            }
+            val mip = if (view is D3D12GpuTextureView) view.baseMip() else 0
+            passColors.bind(i, textureHandle(view.texture()), mip)
+            val color = attachment.clearValue().orElse(null) ?: continue
+            passColors.clear(i, color.x(), color.y(), color.z(), color.w())
         }
 
         var depthTexture = 0L
@@ -426,20 +416,9 @@ class D3D12CommandEncoderBackend internal constructor(
         }
 
         val area = descriptor.renderArea
-        var x = 0
-        var y = 0
-        var w = 0
-        var h = 0
-        x = area.x()
-        y = area.y()
-        w = area.width()
-        h = area.height()
-
-        this.ensureListOpen()
         try {
-            MCDR_ABI.D3D12BeginRenderPass(this.ctx, colorTextures, colorMips,
-                colorClearFlags, clearColors, depthTexture, depthMip,
-                depthClearFlag, depthClearValue, x, y, w, h)
+            MCDR_ABI.D3D12BeginRenderPass(commandContext, passColors, colorCount, depthTexture, depthMip,
+                depthClearFlag, depthClearValue, area.x(), area.y(), area.width(), area.height())
             declaredRenderPassToken = recording.beginRasterPass(this.ctx)
         } catch (failure: Throwable) {
             abortRasterPass(declaredRenderPassToken, failure)
@@ -548,7 +527,7 @@ class D3D12CommandEncoderBackend internal constructor(
             val payload = prepared?.payload ?: data
             this.ensureListOpen()
             val staging = this.transientMemory.uploadStaging(payload, 1L, GpuBuffer.USAGE_COPY_SRC)
-            this.transientMemory.recordBufferCopy(staging, destination, payload.remaining().toLong())
+            this.transientMemory.recordBufferCopy(staging, destination, payload.remaining().toLong(), payload)
             prepared?.confirmRecorded()
         } catch (failure: Throwable) {
             try { prepared?.discard() }
@@ -605,10 +584,11 @@ class D3D12CommandEncoderBackend internal constructor(
         }
         MCDR_ABI.D3D12CopyTextureToBuffer(this.ctx, textureHandle(source), mipLevel, 0,
             x, y, width, height, bufferHandle(destination), offset)
+        (destination as D3D12GpuBuffer).recordWrite()
         this.pendingCallbacks.add(callback)
         if (this.device == null) {
             this.submit()
-            check(MCDR_ABI.D3D12WaitForFence(ctx, MCDR_ABI.D3D12GetFenceValue(ctx), 5_000_000_000L)) {
+            check(MCDR_ABI.D3D12WaitForFence(ctx, MCDR_ABI.D3D12GetFenceValue(commandContext), 5_000_000_000L)) {
                 "Readback submission remains active"
             }
             drainCompletedCallbacks()
@@ -624,20 +604,34 @@ class D3D12CommandEncoderBackend internal constructor(
 
     override fun createFence(): GpuFence {
         this.ensureListOpen()
-        val fenceValue = MCDR_ABI.D3D12GetFenceValue(this.ctx)
-        val target = fenceValue + 1
-        return object : GpuFence {
-            private var completed = false
+        return contextFence(Math.incrementExact(MCDR_ABI.D3D12GetFenceValue(commandContext)))
+    }
 
-            override fun awaitCompletion(timeoutNS: Long): Boolean {
-                if (!this.completed) {
-                    this.completed = MCDR_ABI.D3D12WaitForFence(this@D3D12CommandEncoderBackend.ctx, target, timeoutNS)
-                }
-                return this.completed
+    // DynamicGpuData.reset rotates after submit. No further command can use that slot until we regain ownership.
+    internal fun pendingRingFence(): GpuFence? {
+        if (!pendingSubmit) return null
+        check(!commandsDestroyed && !closing && !submissionFailed)
+        return contextFence(Math.incrementExact(pendingFenceBefore), Thread.currentThread())
+    }
+
+    private fun contextFence(target: Long, ringOwner: Thread? = null): GpuFence = object : GpuFence {
+        private var completed = false
+
+        override fun awaitCompletion(timeoutNS: Long): Boolean {
+            if (completed) return true
+            check(!commandsDestroyed) { "Fence belongs to a destroyed command context" }
+            if (ringOwner != null && timeoutNS == GpuFence.NO_TIMEOUT) {
+                check(ringOwner === Thread.currentThread()) { "Ring buffer changed recording threads" }
+                if (pendingSubmit) settlePendingSubmit()
+                check(target <= lastSubmittedFence) { "Ring buffer submission was rejected" }
             }
-
-            override fun close() { this.completed = true }
+            completed = transientMemory.awaitFence(target, timeoutNS)
+            // MappableRingBuffer ignores the return value of an infinite wait and would overwrite a live slot.
+            check(ringOwner == null || completed || timeoutNS != GpuFence.NO_TIMEOUT) { "GPU fence $target did not complete" }
+            return completed
         }
+
+        override fun close() { completed = true }
     }
 
     override fun writeTimestamp(pool: GpuQueryPool, index: Int) {
@@ -650,7 +644,7 @@ class D3D12CommandEncoderBackend internal constructor(
         if (currentRenderPass != null) submitRenderPass()
         openCommandList()
 
-        val fenceBefore = MCDR_ABI.D3D12GetFenceValue(this.ctx)
+        val fenceBefore = MCDR_ABI.D3D12GetFenceValue(commandContext)
 
         val asyncStarted = this.device != null && MCDR_ABI.D3D12AsyncRenderBeginFrame(this.ctx)
         if (!asyncStarted) {

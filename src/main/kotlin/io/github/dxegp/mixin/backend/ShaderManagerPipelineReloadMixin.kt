@@ -157,6 +157,8 @@ abstract class ShaderManagerPipelineReloadMixin {
         val oldPipelineCache = RenderSystem.currentPipelineCache
         val closePostChains = checkNotNull(closeRetired.get()) { "Old post-chain cleanup was not retained" }
         val installation = object : FrontendReloadInstall {
+            override val device = frontend.illusionDevice()
+
             override fun install() {
                 original.call(cache)
             }

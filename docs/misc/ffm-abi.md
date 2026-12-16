@@ -75,7 +75,7 @@ MCDR_MeshPipelineDesc.kt
 | --- | --- | --- |
 | `mcdr_mesh_pipeline_desc` | 104 | MS/AS/PS 字节码、附件/绑定与显式 raw MRT 标记 |
 | `mcdr_frame_identity` | 32 | 世界、真实帧、配置和资源版本 |
-| `mcdr_raster_camera` | 256 | double 原点、实际投影/旋转、jitter 与可选镜头参数 |
+| `mcdr_raster_camera` | 256 | double 原点、jitter 与可选镜头参数。偏移 40 B 起依次为投影、光栅投影和视图旋转，原版帧与显示帧均一次复制这 192 B |
 | `mcdr_frame_settings` | 56 | 本帧选定的 AA、SR、FG 和 TAA 参数 |
 | `mcdr_vanilla_frame_input` | 696 | 完整输入，含当前与可选相容前帧 |
 | `mcdr_prepared_binding` | 16 | 实际 texture/view 与精确 subresource 范围 |
@@ -106,13 +106,19 @@ VRS 的候选输出与两份列主序 clip 映射仍在调用内复制，`pipeli
 
 `mcdr_dx12MultiDrawBound` 为新增必需导出，沿用现有 40 字节 `mcdr_binding_slot`，不修改结构体布局。draw 参数统一使用 first/count/base 三元组；共享绑定、覆盖槽索引和逐 draw 完整覆盖绑定在调用内消费。Kotlin 分别使用四个独立 scratch 槽编码参数、共享绑定、覆盖索引和覆盖绑定，任一槽扩容不使其他槽失效；大目标、高对齐或嵌套调用改由同一次调用的 confined arena 持有。native 保序录制，使用原有 descriptors/draw 入口，失败不重放已录制命令；调用返回后不保留宿主数组。新 JVM 需要包含此符号的当前 DLL，版本号相同的旧产物仍不可混用。
 
-`mcdr_dx12VanillaBeginRasterPass(context, tokenOut)` 紧接 native `BeginRenderPass`。native 从实际附件范围和当前帧冻结的 `resourceVersion` 创建父声明，空附件集合也会取得 token。
+`RenderPassColors` 由编码器复用。每次创建 pass 直接把有效颜色附件和清屏值写入堆外数组，native 按实际附件数读取。`mcdr_dx12VanillaBeginRasterPass(context, tokenOut)` 紧接 native `BeginRenderPass`。native 从实际附件范围和当前帧冻结的 `resourceVersion` 创建父声明，空附件集合也会取得 token。
 
-ABI 37 提供 `mcdr_dx12ReplayRenderPassV1`。JVM 编码器复用堆外缓冲，依次写入管线、视口、裁剪、顶点和索引输入、描述符、push constants 及普通绘制。每条命令以两个 32 位值存放 opcode 和载荷字节数，头部和载荷从 8 字节边界开始。native 在调用内读取数据，并使用原有入口录制 D3D12 命令。绘制录制完成后，native 持有使用过的资源直到 fence 退休。
+`mcdr_dx12ReplayRenderPassV1` 回放一个 pass 内的有序命令。JVM 编码器复用堆外缓冲，依次写入管线、视口、裁剪、顶点和索引输入、描述符、push constants 及普通绘制。每条命令以两个 32 位值存放 opcode 和载荷字节数，头部和载荷从 8 字节边界开始。native 在调用内读取数据，并使用原有入口录制 D3D12 命令。绘制录制完成后，native 持有使用过的资源直到 fence 退休。
+
+编码器复用命令上下文的 `MemorySegment`。`GetFenceValue` 和 `IsListOpen` 通过 `critical(false)` 读取当前字段值。涉及等待的提交和 Fence 结算使用普通下调。ABI 40 的 `MCDR_PASS_TERRAIN_LAYER_V1` 操作码为 12，载荷是一个 8 B 非零借用句柄。Tier 3 的 mesh 管线、描述符和图层绘制同段立即回放，返回后允许关闭 `Prepared`。恢复管线随下一段回放。
 
 普通 pass 用一次 END 回放尾段、处理附件并结算声明。Work Graph、motion 多绘制、时间戳、复制及其他直接操作 native 列表的路径先用 CONTINUE 回放已排队的段，再执行原有操作。回放失败时拒绝当前列表，JVM 清空尾段并清理 pass。管线对象从写入命令起保持引用，直到 pass 结束或取消。
 
-附件声明和实际 transition 使用同一 mip/slice/plane 范围，结束时验证 `COMMON`。实际 CBV/SRV/VB/IB/indirect 输入由 native draw 消费边界导入，JVM 不为逐 draw 增加声明 downcall；bulk 按全部实际覆盖绑定冻结兼容读取并集。普通父/输入声明 effects 为 0，专用外部 pass 仍声明自己的 graphics/descriptor effects。native foreign-state 恢复会重绑成功保存的实际 IA 视图，随后使 descriptor 快照失效，不要求 JVM 补建一份 IA manager。
+命令流中的相邻 32 位参数按小端 64 位写入，ABI 字节布局保持不变。
+
+录制循环保持 8 字节对齐。多绘制参数数组仍按原元素顺序写入，native 回放无需分支。
+
+附件声明和实际 transition 使用同一 mip/slice/plane 范围。原生尺寸 100%、无抗锯齿、重建、帧生成和运动附件的世界光栅声明在 pass 末校验附件写状态，列表关闭时回到 `COMMON`。其余 pass 在结束时恢复附件到 `COMMON`。实际 CBV/SRV/VB/IB/indirect 输入由 native draw 消费边界导入，JVM 不为逐 draw 增加声明 downcall；bulk 按全部实际覆盖绑定冻结兼容读取并集。普通父/输入声明 effects 为 0，专用外部 pass 仍声明自己的 graphics/descriptor effects。native foreign-state 恢复会重绑成功保存的实际 IA 视图，随后使 descriptor 快照失效，不要求 JVM 补建一份 IA manager。
 
 未进入当前生产调用的 bundle/pool、旧 executor、预过渡、frame-slot 与分区 descriptor 的 JVM 句柄、包装及必需符号查找已删除，`D3D12AsyncContext` 和三个无效 bundle 配置也已移除。native 公开 ABI7 导出和实际实现保留给现有 C 消费方，当前 JVM 不实例化这套 owner。真实 `Init/DestroyAsyncRenderer`、录制/提交握手、context fence 和已保留的 AsyncFence 包装继续独立工作；不能把删除闲置包装解释为关闭异步提交。
 
@@ -282,9 +288,10 @@ MCDRPipelineDesc().apply { /* 填字段 */ }.pack(arena)   // 返回的段只在
 
 | Arena | 位置 | 生命周期 | 装什么 |
 | --- | --- | --- | --- |
-| `ARENA = Arena.ofShared()` | `MCDR_ABI` 字段 | 进程 | `libraryLookup` 的库句柄、upcall stub（**永不关闭**） |
+| `ARENA = Arena.global()` | `MCDR_ABI` 字段 | 进程 | `libraryLookup` 的库句柄、upcall stub（**永不关闭**） |
 | `Arena.ofConfined().use { }` | 单个函数体内 | 本次调用 | 一次性的路径串、长度出参、临时结构体 |
 | `SCRATCH`（ThreadLocal，4 个 auto slot） | 每线程 | 有界复用，GC 回收 | 小型数组与结构体打包 |
+| `Arena.ofAuto()` | 命令编码器 | 随容量增长替换，关闭时丢弃引用，GC 回收旧段 | 普通绘制命令流和地形复制参数数组，native 在返回前读完，GPU 资源由独立提交租约持有 |
 | `FfmScratch.withScope` 的 confined arena | 单次 downcall | 编码、native 同步消费和结果复制结束即关闭 | 大目标、高对齐目标或嵌套作用域内的全部参数 |
 | 调用方传入的 arena（`pack(arena)`） | 描述符 | 跟随调用方 | 管线描述符 + 嵌套 shader blob |
 
@@ -361,7 +368,7 @@ native 一次派发整组，录制成功后才返回各页的句柄。各页独�
 ABI 36 增加 `mcdr_dx12CreateTerrainWorkGraphV4` 和 `mcdr_dx12PrepareTerrainWorkGraphLayer`。层接口沿用按页扁平化的参数，
 使用描述符页表读取最多 65,535 页。`mcdr_dx12TerrainOcclusionEpoch` 提供当前录制中活动 D32 附件的遮挡版本。
 
-Tier 3 的 `mcdr_dx12CreateTerrainWorkGraphV6` 使用 V5 的创建签名，bindingMode 取 1。层 prepare 的每页绑定依次为 uniforms、globals、驻留表、meshlet atlas、可达掩码与 fade。驻留表由每 section 40 B 和每 region 32 B 组成；动态输入每 region 12 B，随后每个命中 section 占 4 B。绑定切片的声明长度必须与实际数据一致。
+Tier 3 的 `mcdr_dx12CreateTerrainWorkGraphV6` 使用 V5 的创建签名。整层间接绘制的 `bindingMode` 取 3，按页返回句柄的驻留表取 2。层 prepare 将 uniforms 与 globals 放在共享前缀中。每页独立绑定驻留表、meshlet atlas、可达掩码与 fade。驻留表由每 section 40 B 和每 region 32 B 组成；动态输入每 region 12 B，随后每个命中 section 占 4 B。绑定切片的声明长度必须与实际数据一致。
 
 普通 compute、SRI 和三纹理 compute 共用内联的常量编码作用域：0～8 个 dword 按实际数量从 scratch 分配并一次复制，零常量传 `NULL`。三个入口的 dispatch lambda 各展开一次，小参数调用不再逐次新建 confined arena；嵌套调用仍使用独立 arena。
 
@@ -369,7 +376,7 @@ DXIL、Work Graph 节点代码和寄存器数组按真实字节数直接分配�
 
 显式 `inline` 用于接收 lambda 的编码作用域和 staging writer。作用域的业务 lambda 只在源码中调用一次，再按大小选择其 arena；把业务 lambda 分别写进小缓存和大分配分支会让 Kotlin 复制整段批量编码。结构体按实际 `byteSize()` 和 `byteAlignment()` 分配；不能用对齐值代替长度，也不能按指针大小估算指向的数据。
 
-CPU 调用参数和 GPU 上传具有不同寿命。GPU 上传继续由 `SubmissionUploadArena` 按页切片，并保留到实际 submission fence 完成；大页的回收由上传池预算决定，不能在 FFM 调用返回时释放。DXIL、字节串和固定常量按各自字节长度分配，不能套用结构体数组 stride。以上阈值是当前缓存预算选择，尚无本轮 CPU 帧时间或 GC 性能实测。
+CPU 调用参数和 GPU 上传具有不同寿命。GPU 上传继续由 `SubmissionUploadArena` 按页切片，内联传递资源和字节偏移。暂存写入仅返回实际写入长度对应的切片，页保留到实际 submission fence 完成；大页的回收由上传池预算决定，不能在 FFM 调用返回时释放。DXIL、字节串和固定常量按各自字节长度分配，不能套用结构体数组 stride。`SubmissionRetirement` 每个命令上下文独立维护批次，要求提交 Fence 严格递增。按提交顺序从队首检查完成值，整批释放后最多保留三个空容器。释放途中出错时保留当前游标。
 
 **索引必须按"实际起始偏移"算**：索引"每槽一份"的类型数组时用 `startDraw` 之后的绝对下标，不要用 slot 下标 —— 后者只在 `startDraw == 0` 的 worker 上正确，其余 worker 抛 `ArrayIndexOutOfBoundsException`，整条并行录制退化成串行。
 
@@ -520,7 +527,9 @@ upcall 这条要单独说：`onFenceComplete` 在 native 线程上执行，异�
 
 ## native 资源所有者
 
-Tier 3 地形使用 `mcdr_dx12PrepareTerrainWorkGraphLayerV2`。FFM 在一次同步调用中提交绑定范围、各页容量以及顶点句柄、字节偏移和长度。调用返回一个图层句柄，供 `mcdr_dx12DrawTerrainWorkGraphLayer(ctx, layer)` 绘制和 OIT 阶段复用。调用方通过 `mcdr_dx12DestroyTerrainBatch` 释放句柄；录制中引用的 GPU 资源由对应提交保留至 fence 完成。
+ABI 39 提供 `mcdr_dx12TryReuseTerrainLayerV1`。无深度输入的 SOLID 整层可用上次准备的非零 scope 请求复用。输入为 context、program、scope、当前 globals 句柄与字节范围、并行的顶点句柄和范围数组、页数及输出指针。返回 1 时，新句柄供当前录制绘制，空指针要求重新准备。返回 0 时通过 `mcdrLastError` 报错。每次录制单独持有顶点和输出租约。
+
+Tier 3 地形使用 `mcdr_dx12PrepareTerrainWorkGraphLayerV3`。每线程复用 `TerrainLayerBindings` 的堆外列，按页数和绑定数扩容。先写顶点范围供可见结果复用校验。需要重新准备时，范围数须为 `uniformCount + 1 + 3 × pageCount`，页数为 1 到 65,535。V2 调用者仍逐页提供完整绑定。入参校验句柄、偏移、长度、加法溢出和各列数量。FFM 在一次同步调用中提交绑定范围、各页容量以及顶点句柄、字节偏移和长度。调用返回一个图层句柄，命令流回放时调用 `mcdr_dx12DrawTerrainWorkGraphLayer(ctx, layer)`，OIT 各阶段可复用。调用方通过 `mcdr_dx12DestroyTerrainBatch` 释放句柄；录制中引用的 GPU 资源由对应提交保留至 fence 完成。
 
 原版选中 D3D12 后，`d3d12.ffi.NativeLibraryResources` 启动一次后台解包，读取 vendor 清单并按内容刷新运行库与 `MCDR.dll`。
 文件先分块比较，有变化时先写临时文件再替换。OpenGL 和 Vulkan 的后端选择不触发解包。

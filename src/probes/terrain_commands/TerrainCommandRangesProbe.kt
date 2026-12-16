@@ -11,12 +11,52 @@ import com.mojang.renderpearl.api.buffers.GpuBuffer
 import io.github.dxegp.d3d12.resource.D3D12GpuBuffer
 import net.minecraft.client.renderer.DynamicGpuData
 import net.minecraft.client.renderer.chunk.SectionMesh
+import net.minecraft.client.renderer.chunk.VisGraph
+import net.minecraft.core.BlockPos
 import net.minecraft.core.SectionPos
+import java.util.BitSet
 import net.minecraft.core.Direction
 import java.util.concurrent.locks.ReentrantLock
 import kotlin.concurrent.withLock
 
 fun main() {
+    val visibility = D3D12SectionVisibility.workers.get()
+    val random = kotlin.random.Random(5082)
+    val position = BlockPos.MutableBlockPos()
+    repeat(320) { sample ->
+        val vanilla = VisGraph()
+        val blocked = BitSet(4096)
+        val density = random.nextInt(4097)
+        for (cell in 0 until 4096) {
+            val x = cell and 15
+            val y = cell ushr 8
+            val z = (cell ushr 4) and 15
+            val opaque = when (sample) {
+                0 -> false
+                1 -> true
+                2 -> x == 7 && cell != 7
+                3 -> x == 7
+                4 -> y == 7
+                5 -> z == 7
+                6 -> x != 8 || y != 8
+                7 -> (x + y + z) and 1 == 0
+                else -> random.nextInt(4096) < density
+            }
+            if (opaque) {
+                blocked.set(cell)
+                vanilla.setOpaque(position.set(x - 32, y - 64, z + 48))
+            }
+        }
+        val expected = vanilla.resolve()
+        val actual = visibility.resolve(blocked, 4096 - blocked.cardinality())
+        for (from in Direction.entries) for (to in Direction.entries) {
+            check(expected.visibilityBetween(from, to) == actual.visibilityBetween(from, to)) {
+                "Section visibility differs at $sample, $from to $to"
+            }
+        }
+    }
+    println("PASS section visibility: walls, threshold, tunnels, random cells and boundary directions")
+
     fun buildSection(quadCount: Int): D3D12SectionGeometry {
         val layer = ChunkSectionLayer.SOLID
         val byteCount = 4 * quadCount * layer.vertexFormat().vertexSize
@@ -81,8 +121,11 @@ fun main() {
     check(residentFrame.add(regions, residentDraws[0].vertexAllocation, 0.25f))
     check(residentFrame.add(regions, residentDraws[0].vertexAllocation, 0.25f))
     check(residentFrame.batches().getValue(ChunkSectionLayer.SOLID).single().drawCount == 1)
+    check(residentFrame.hasCurrentLayouts())
     regions.retire(residentDraws[0].vertexAllocation)
+    check(!residentFrame.hasCurrentLayouts())
     val afterEdit = checkNotNull(regions.snapshot())
+    check(!residentFrame.hasCurrentLayouts())
     check(afterEdit !== beforeEdit && beforeEdit.draws.size == 3 && afterEdit.draws.size == 2)
     check(!D3D12MeshDrawCapture.ResidentExtraction().add(regions, residentDraws[0].vertexAllocation, 1f))
     regions.close()
@@ -116,6 +159,119 @@ fun main() {
     D3D12MeshDrawCapture.finishExtraction()
     check(allocations.all { it.isFreed } && pages.all { it.isClosed })
     println("PASS terrain batches: per-layer and per-buffer ordering, section and primitive facts, frame leases")
+
+    val selectionOwner = TerrainGeometryAllocations(ReentrantLock())
+    val selectionBuffer = D3D12GpuBuffer(GpuBuffer.USAGE_VERTEX, 4096)
+    val selectionAllocator = TlsfAllocator(TlsfAllocator.Heap(selectionBuffer.size()))
+    val selectionPage = D3D12TerrainRegionPage(ChunkSectionLayer.SOLID)
+    val ranges = List(2) { index ->
+        val range = checkNotNull(selectionAllocator.allocate(80, 20))
+        val fact = checkNotNull(selectionOwner.reserveUpload(selectionAllocator, range, selectionBuffer, 80))
+        selectionPage.publish(SectionPos.asLong(index, 0, 0), residentDraws[index].geometry, fact)
+        fact
+    }
+    val firstSelection = D3D12MeshDrawCapture.ResidentExtraction()
+    D3D12MeshDrawCapture.beginExtraction()
+    check(firstSelection.add(selectionPage, ranges[0], 1f))
+    val frozen = firstSelection.batches()
+    val solidPages = frozen.getValue(ChunkSectionLayer.SOLID)
+    check(D3D12MeshDrawCapture.solidSelection(solidPages) === firstSelection)
+    check(D3D12MeshDrawCapture.solidSelection(solidPages.subList(0, solidPages.size)) == null)
+    D3D12MeshDrawCapture.finishExtraction()
+    val submissions = List(3) {
+        D3D12MeshDrawCapture.beginExtraction()
+        check(firstSelection.reuse() && firstSelection.batches() === frozen)
+        D3D12MeshDrawCapture.finishExtraction()
+        firstSelection.retainSubmission()
+    }
+    val fadedSelection = D3D12MeshDrawCapture.ResidentExtraction(firstSelection)
+    D3D12MeshDrawCapture.beginExtraction()
+    check(fadedSelection.add(selectionPage, ranges[0], 0.25f))
+    val faded = fadedSelection.batches()
+    check(D3D12MeshDrawCapture.solidSelection(faded.getValue(ChunkSectionLayer.SOLID))?.id != firstSelection.id)
+    check(faded !== frozen && faded.getValue(ChunkSectionLayer.SOLID).single().drawCount == 1)
+    D3D12MeshDrawCapture.finishExtraction()
+    val fadeSubmission = fadedSelection.retainSubmission()
+    val nextSelection = D3D12MeshDrawCapture.ResidentExtraction(fadedSelection)
+    D3D12MeshDrawCapture.beginExtraction()
+    check(nextSelection.add(selectionPage, ranges[1], 0.5f))
+    check(nextSelection.batches() !== frozen)
+    D3D12MeshDrawCapture.finishExtraction()
+    selectionOwner.retireAll()
+    check(selectionOwner.closeHeap(selectionBuffer) && !selectionBuffer.isClosed)
+    D3D12MeshDrawCapture.beginExtraction()
+    check(!firstSelection.reuse() && nextSelection.reuse())
+    D3D12MeshDrawCapture.clearExtractionReads()
+    D3D12MeshDrawCapture.finishExtraction()
+    check(ranges[1].allocation.isFreed && !ranges[0].allocation.isFreed)
+    check(runCatching { nextSelection.retainSubmission() }.isFailure)
+    submissions[2].close()
+    submissions[2].close()
+    submissions[0].close()
+    check(!ranges[0].allocation.isFreed && !selectionBuffer.isClosed)
+    submissions[1].close()
+    check(!ranges[0].allocation.isFreed && !selectionBuffer.isClosed)
+    check(runCatching { firstSelection.retainSubmission() }.isFailure)
+    fadeSubmission.close()
+    check(ranges[0].allocation.isFreed && selectionBuffer.isClosed)
+    selectionPage.close()
+    println("PASS resident selection: frame reuse, changed fades, replacement and out-of-order retirement")
+
+    val splitPage = D3D12TerrainRegionPage(ChunkSectionLayer.SOLID)
+    val splitBuffer = D3D12GpuBuffer(GpuBuffer.USAGE_VERTEX, 16 * 1024L)
+    val splitAllocator = TlsfAllocator(TlsfAllocator.Heap(splitBuffer.size()))
+    val splitOwner = TerrainGeometryAllocations(ReentrantLock())
+    val splitRanges = List(67) { index ->
+        val range = checkNotNull(splitAllocator.allocate(80, 20))
+        val vertex = checkNotNull(splitOwner.reserveUpload(splitAllocator, range, splitBuffer, 80, splitPage))
+        val node = when (index) {
+            0 -> negative
+            66 -> SectionPos.asLong(4, 0, 0)
+            else -> SectionPos.asLong(index % 4, 0, 0)
+        }
+        splitPage.publish(node, edited, vertex)
+        vertex
+    }
+    val split = checkNotNull(splitPage.snapshot())
+    check(split.firstRows.contentEquals(intArrayOf(0, 1, 65, 66)))
+    check(split.bounds.map { it.count } == listOf(1, 64, 1, 1))
+    check(runCatching { splitPage.publish(negative, edited, splitRanges[65]) }.isFailure)
+    check(splitPage.snapshot() === split)
+    splitPage.retire(splitRanges[0])
+    val shifted = checkNotNull(splitPage.snapshot())
+    check(shifted.firstRows.contentEquals(intArrayOf(0, 64, 65)))
+    check(shifted.bounds.indices.all { shifted.bounds[it] === split.bounds[it + 1] })
+    check(splitRanges[0].residentRow == -1 && splitRanges[0].residentRegion == -1)
+    check(splitRanges[65].residentRow == 64 && splitRanges[65].residentRegion == 1)
+    val shiftedSelection = D3D12MeshDrawCapture.ResidentExtraction()
+    D3D12MeshDrawCapture.beginExtraction()
+    for (index in 64..66) check(shiftedSelection.add(splitRanges[index], 0.5f))
+    check(shiftedSelection.batches().getValue(ChunkSectionLayer.SOLID).single().drawCount == 3)
+    D3D12MeshDrawCapture.finishExtraction()
+    val shiftedRead = shiftedSelection.retainSubmission()
+    splitPage.retire(splitRanges[1])
+    val merged = checkNotNull(splitPage.snapshot())
+    check(merged.firstRows.contentEquals(intArrayOf(0, 64)) && merged.bounds[1] === shifted.bounds[2])
+    check(splitRanges[65].residentRegion == 0 && splitRanges[66].residentRegion == 1)
+    check(split.draws[65].vertexAllocation === splitRanges[65] && shifted.draws[64] === merged.draws[63])
+    check(shifted.firstRows.contentEquals(intArrayOf(0, 64, 65)))
+    val mergedSelection = D3D12MeshDrawCapture.ResidentExtraction(shiftedSelection)
+    D3D12MeshDrawCapture.beginExtraction()
+    check(mergedSelection.add(splitRanges[66], 1f))
+    check(mergedSelection.batches().getValue(ChunkSectionLayer.SOLID).single().drawCount == 1)
+    D3D12MeshDrawCapture.finishExtraction()
+    val mergedRead = mergedSelection.retainSubmission()
+    D3D12MeshDrawCapture.clearExtractionReads()
+    splitOwner.retireAll()
+    check(splitOwner.closeHeap(splitBuffer))
+    check(splitRanges.indices.all { splitRanges[it].allocation.isFreed == (it < 64) })
+    shiftedRead.close()
+    check(splitRanges.indices.all { splitRanges[it].allocation.isFreed == (it < 66) })
+    check(!splitBuffer.isClosed)
+    mergedRead.close()
+    check(splitBuffer.isClosed && splitRanges.all { it.allocation.isFreed })
+    splitPage.close()
+    println("PASS resident regions: shifted mask origins, split tails and frozen selection leases")
 
     val meshes = List(2) {
         object : SectionMesh {
@@ -203,6 +359,16 @@ fun main() {
     exposed.close()
     check(copyLock.withLock { !exposed.indexedBufferExposed(first) && !exposed.indexedBufferExposed(oversized) })
 
+    val freshWrites = D3D12TerrainVertexPages(4096, 32, copyLock, reuse = D3D12TerrainVertexPages.RangeReuse.FRESH_CPU_WRITES)
+    val writable = publish(freshWrites, first, 56).allocation
+    freshWrites.exposeIndexedBuffer(writable.allocation)
+    val nextWrite = publish(freshWrites, oversized, 56)
+    check(nextWrite.grew && nextWrite.allocation.buffer !== writable.buffer)
+    freshWrites.retire(first)
+    check(freshWrites.releaseEmptyPages() && writable.buffer.isClosed)
+    check(publish(freshWrites, first, 56).allocation.buffer === nextWrite.allocation.buffer)
+    freshWrites.close()
+
     val firstOversized = D3D12TerrainVertexPages(256, 20, copyLock)
     publish(firstOversized, first, 400)
     val large = firstOversized.leases.requireAllocation(checkNotNull(firstOversized.allocation(first)))
@@ -260,6 +426,42 @@ fun main() {
     check(oldA.buffer.isClosed && oldA.allocation.isFreed && oldB.allocation.isFreed)
     check(!fresh.buffer.isClosed)
     nextPages.close()
+    val storage = TerrainUploadStorage()
+    check(storage.capacityFor(0) == 0 && storage.capacityFor(1) == 4096)
+    check(storage.capacityFor(4097) == 8192 && storage.capacityFor(524289) == 524289)
+    val scratch = checkNotNull(storage.acquire(8192)).limit(4097)
+    scratch.putInt(17)
+    storage.release(scratch)
+    val recycled = checkNotNull(storage.acquire(8192))
+    check(recycled === scratch && recycled.position() == 0 && recycled.remaining() == 8192)
+    storage.release(recycled)
+    val borrowed = java.util.concurrent.CountDownLatch(8)
+    val shutdown = java.util.concurrent.CountDownLatch(1)
+    java.util.concurrent.Executors.newFixedThreadPool(8).use { workers ->
+        val copies = List(8) { id ->
+            workers.submit {
+                val buffer = checkNotNull(storage.acquire(8192))
+                try {
+                    buffer.putInt(0, id)
+                    borrowed.countDown()
+                    shutdown.await()
+                    check(buffer.getInt(0) == id)
+                } finally {
+                    storage.release(buffer)
+                }
+            }
+        }
+        try {
+            check(borrowed.await(30, java.util.concurrent.TimeUnit.SECONDS))
+            storage.close()
+        } finally {
+            shutdown.countDown()
+        }
+        for (copy in copies) copy.get()
+    }
+    check(storage.acquire(8192) == null)
+    println("PASS terrain worker storage: exact limit, exclusive borrows and late returns")
+
     val frameBudget = TerrainSectionUploads.LoadingBudget()
     check(frameBudget.admit(8 shl 20) && !frameBudget.admit(1))
     frameBudget.reset()

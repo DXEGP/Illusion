@@ -24,7 +24,7 @@ internal class VanillaPipelineVariants : D3D12PipelineVariants {
     private val semantics = VanillaPipelineSemantics()
     private val logger = LoggerFactory.getLogger("dxrmc")
 
-    override fun compile(compilation: D3D12PipelineCompilation) {
+    override fun prepare(compilation: D3D12PipelineCompilation): (() -> Unit)? {
         val result = compilation.pipeline
         val pipeline = result.info()
         val name = pipeline.location.toString()
@@ -32,7 +32,7 @@ internal class VanillaPipelineVariants : D3D12PipelineVariants {
         val lineTopology = topology == PrimitiveTopology.LINES || topology == PrimitiveTopology.DEBUG_LINES
         val descriptor = compilation.baseDescriptor
         val composition = D3D12RasterMotionShader.composition(pipeline)
-        if (compilation.orientation == D3D12PipelineOrientation.ORIGINAL &&
+        val motion = if (compilation.orientation == D3D12PipelineOrientation.ORIGINAL &&
             (descriptor.hasDepth || compilation.celestialMotionExact || pipeline === RenderPipelines.OIT_COMPOSITE) &&
             descriptor.colorTargets.size == 1 && composition != null &&
             (!name.contains("terrain") || D3D12TerrainWorkGraph.requiresOrderedDraw(pipeline)) &&
@@ -47,8 +47,12 @@ internal class VanillaPipelineVariants : D3D12PipelineVariants {
                     D3D12RasterMotionSource.VERTEX_HISTORY
                 else -> D3D12RasterMotionSource.CONTRIBUTION_ONLY
             }
-            val motion = D3D12RasterMotionShader.build(compilation.shaders, 1,
-                D3D12RasterMotionContract(source, composition))
+            D3D12RasterMotionShader.build(compilation.shaders, 1, D3D12RasterMotionContract(source, composition))
+        } else null
+        val terrain = semantics.route(pipeline) == D3D12RasterRoute.TERRAIN_WORK_GRAPH
+        if (motion == null && !lineTopology && !terrain) return null
+
+        return {
             if (motion != null) {
                 val motionTarget = MCDRPipelineDesc.ColorTarget().format(GpuFormat.RGBA32_FLOAT.ordinal).writeMask(15)
                     .blend(BlendFactor.SRC_ALPHA.ordinal, BlendFactor.ONE_MINUS_SRC_ALPHA.ordinal, BlendOp.ADD.ordinal,
@@ -78,23 +82,22 @@ internal class VanillaPipelineVariants : D3D12PipelineVariants {
                     throw failure
                 }
             }
-        }
-        if (topology == PrimitiveTopology.LINES || topology == PrimitiveTopology.DEBUG_LINES) {
-            val quadDescriptor = compilation.createDescriptor()
-            quadDescriptor.topology(PrimitiveTopology.TRIANGLES.ordinal, false, pipeline.polygonMode.ordinal)
-            val quadPipeline = MCDR_ABI.D3D12CreateGraphicsPipeline(quadDescriptor, pipeline.pushConstantSize())
-            if (quadPipeline != 0L) {
-                result.attachLineQuadVariant(quadPipeline)
-                logger.info("line quad variant for {}: pso={}", name, quadPipeline)
-            } else {
-                logger.warn("line quad variant for {} failed; lines stay 1px", name)
+            if (lineTopology) {
+                val quadDescriptor = compilation.createDescriptor()
+                quadDescriptor.topology(PrimitiveTopology.TRIANGLES.ordinal, false, pipeline.polygonMode.ordinal)
+                val quadPipeline = MCDR_ABI.D3D12CreateGraphicsPipeline(quadDescriptor, pipeline.pushConstantSize())
+                if (quadPipeline != 0L) {
+                    result.attachLineQuadVariant(quadPipeline)
+                } else {
+                    logger.warn("Line quad pipeline failed ({})", name)
+                }
             }
-        }
-        if (semantics.route(pipeline) == D3D12RasterRoute.TERRAIN_WORK_GRAPH) {
-            check((D3D12AdapterInfo.current?.workGraphsTier ?: 0) >= 10) {
-                "Terrain requires Work Graph Tier 1.0"
+            if (terrain) {
+                check((D3D12AdapterInfo.current?.workGraphsTier ?: 0) >= 10) {
+                    "Terrain requires Work Graph Tier 1.0"
+                }
+                TerrainPipelineCompiler.compile(compilation)
             }
-            TerrainPipelineCompiler.compile(compilation)
         }
     }
 

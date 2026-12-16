@@ -12,7 +12,7 @@ V6 模式 2 把 section 和 region 表上传到 DEFAULT heap，三页共享带�
 
 压缩页迁移检查用 `mcdr_dx12CopyBufferChecked` 把三个 20 B 顶点从默认堆源页的 340 B 偏移搬到目标页的 620 B 偏移。旧帧先录制并跨迁移保留对源页的引用，待迁移完成、源页请求释放以及新帧完成后提交。分别在各自的 encoder fence 完成后读回整页，校验新旧顶点和迁移范围两侧的哨兵数据；日志记录上传、迁移、新帧及旧帧的 fence 值。
 
-另外用独立的 64 线程 broadcasting WG 报告实际运行的 `WaveGetLaneCount()`。只给离线编译副本的 `MeshletRange` 增加 `WaveSize(32)`/`WaveSize(64)`，分别编译；不创建或派发这两份强制波宽变体。独立 Hi-Z 检查经生产 terrain ABI 创建 63×37 的 D32 附件，执行复制、逐级归约、地形 WG 和 Initialize/Finalize，再读回可见数和溢出位。场景覆盖完全遮挡、单像素洞、前方、等深、禁用、近裁面、越界及 V5 根描述符分组复用同层深度。测试不执行最终间接 mesh 绘制。
+另外用独立的 64 线程 broadcasting WG 报告实际运行的 `WaveGetLaneCount()`。只给离线编译副本的 `MeshletRange` 增加 `WaveSize(32)`/`WaveSize(64)`，分别编译；不创建或派发这两份强制波宽变体。独立 Hi-Z 检查经生产 terrain ABI 创建 63×37 的 D32 附件，执行复制、逐级归约、地形 WG 和 Initialize/Finalize，再读回可见数和溢出位。场景覆盖完全遮挡、单像素洞、前方、等深、禁用、近裁面、越界及 V5 根描述符分组复用同层深度。独立 Hi-Z 检查到此结束。
 
 计时复用真实 query pool ABI，在同一录制里交替旧新次序，各 16 次。三个输入分别是 16×4096 全可见、16×4096 每 64 项仅存活 1 项、1024×1 小 section；候选、atlas、容量相同。timestamp 范围含 DispatchGraph 与既有 UAV barrier，初始化 copy 在计时前，结果读回在 fence 完成后。每图先做一次不计时 warmup，报告保留每次原始值、最大值和中位数。每次原始计时保存在 `timings.csv`。游戏内总体速度、动态观感与其他 GPU 的波宽需分别确认。
 
@@ -20,6 +20,6 @@ V6 模式 2 把 section 和 region 表上传到 DEFAULT heap，三页共享带�
 
 每次输出位于 `build/reports/workgraph/terrain-nodes/<时间>/`，包含构建与 GPU 日志、DLL/source SHA-256、实际送给 DXC 的 HLSL、DXIL 和原始计时。程序只在 fence 成功等待、context 销毁后释放查询池；等待失败交由进程退出保留资源。
 
-整层绘制另建 64×4 的颜色附件。三页共用顶点缓冲的不同切片，其中两页可见，一页为空。通过生产 prepare/draw ABI 执行间接 mesh 绘制，等待 fence 后读回三处像素，同时检查越界顶点范围和已释放的图层句柄。
+整层绘制另建 64×4 的颜色附件。三页共用顶点缓冲的不同切片，其中两页可见，一页为空。首次准备三页共写入两个输出描述符。使用原版光栅附件声明按清屏、加载两个 pass 录制，通过 V3 共享常量前缀准备整层，回放管线与图层命令执行间接 mesh 绘制，等待 fence 后读回三处像素。检查范围总数多一项或少一项、错误顶点偏移、越界范围和已释放的图层句柄。
 
 使用 `-PairsOnly` 可运行针对性对照：每轮只录制一对旧/新 dispatch，提交并等待 fence，再开始下一轮；保留 `pair-submission-lifecycle.csv` 的录制序号、query 和完成 fence。该模式只重复 dense/sparse 两组，不覆盖完整正确性矩阵。

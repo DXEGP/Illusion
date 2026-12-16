@@ -14,6 +14,23 @@ internal class D3D12UploadAllocation(
     private var writtenLength = 0L
     private var retired = false
     private var overlappingWrites = false
+    private var submissionReaders = 0
+
+    internal val canReuseRange: Boolean
+        @Synchronized get() = retired && openWrites == 0 && submissionReaders == 0
+
+    @Synchronized
+    internal fun retainSubmission() {
+        check(!retired)
+        submissionReaders = Math.incrementExact(submissionReaders)
+    }
+
+    @Synchronized
+    internal fun releaseSubmission() {
+        check(submissionReaders > 0)
+        submissionReaders--
+    }
+
     val hasOpenWrites: Boolean
         @Synchronized get() = openWrites != 0
 
@@ -34,19 +51,27 @@ internal class D3D12UploadAllocation(
         writtenLength = minOf(Math.addExact(offset, length), Math.addExact(byteOffset, byteLength)) - writtenOffset
     }
 
-    @Synchronized
-    fun readRange(offset: Long, length: Long): D3D12UploadRead {
-        if (retired) return D3D12UploadRead.Unavailable(D3D12UploadRead.Reason.ALLOCATION_RETIRED)
+    private fun unavailable(offset: Long, length: Long): D3D12UploadRead.Reason? {
+        if (retired) return D3D12UploadRead.Reason.ALLOCATION_RETIRED
         if (offset < byteOffset || length <= 0L || offset > byteOffset + byteLength ||
             length > byteOffset + byteLength - offset) {
-            return D3D12UploadRead.Unavailable(D3D12UploadRead.Reason.RANGE_MISMATCH)
+            return D3D12UploadRead.Reason.RANGE_MISMATCH
         }
-        if (openWrites != 0) return D3D12UploadRead.Unavailable(D3D12UploadRead.Reason.WRITE_OPEN)
-        if (overlappingWrites) return D3D12UploadRead.Unavailable(D3D12UploadRead.Reason.OVERLAPPING_WRITES)
+        if (openWrites != 0) return D3D12UploadRead.Reason.WRITE_OPEN
+        if (overlappingWrites) return D3D12UploadRead.Reason.OVERLAPPING_WRITES
         if (contentVersion == 0L || offset < writtenOffset || offset > writtenOffset + writtenLength ||
             length > writtenOffset + writtenLength - offset) {
-            return D3D12UploadRead.Unavailable(D3D12UploadRead.Reason.WRITE_RANGE_UNAVAILABLE)
+            return D3D12UploadRead.Reason.WRITE_RANGE_UNAVAILABLE
         }
+        return null
+    }
+
+    @Synchronized
+    internal fun canRead(offset: Long, length: Long) = unavailable(offset, length) == null
+
+    @Synchronized
+    fun readRange(offset: Long, length: Long): D3D12UploadRead {
+        unavailable(offset, length)?.let { return D3D12UploadRead.Unavailable(it) }
         return D3D12UploadRead.Available(this, identity, contentVersion, buffer.handle(), offset, length)
     }
 

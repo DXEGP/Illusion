@@ -16,23 +16,35 @@ class D3D12SectionGeometry(renderedLayers: Map<ChunkSectionLayer, MeshData>, mes
         val indexBytes: Int,
         meshlets: List<D3D12MeshletBuilder.Meshlet>,
         val sources: D3D12TerrainLayerSources? = null,
-        internal var compactUpload: ByteBuffer? = null,
     ) {
-        val meshlets: List<D3D12MeshletBuilder.Meshlet> = meshlets.toList()
-        val quadCount: Int
-            get() = indexCount / D3D12TerrainVertexV1.INDICES_PER_QUAD
-        val maximumMeshletQuads = meshlets.maxOfOrNull { it.quadCount } ?: 0
-        val bounded = meshlets.all { it.directionMask and D3D12MeshletBuilder.BOUNDS_OUTSIDE_SECTION == 0 }
+        internal var compactUpload: ByteBuffer? = null
+            private set
+
+        internal constructor(generation: Long, layer: String, input: D3D12TerrainVertexV1,
+            encoded: D3D12MeshletBuilder.Encoded, sources: D3D12TerrainLayerSources?) : this(generation, layer,
+            input.indexCount, encoded.vertices.remaining(), input.indexBytes, encoded.meshlets, sources) {
+            compactUpload = encoded.vertices
+        }
+
+        internal fun finishUpload() {
+            val vertices = compactUpload ?: return
+            compactUpload = null
+            D3D12CompactTerrainVertex.recycle(vertices)
+        }
+
+        internal val descriptors = meshlets as? D3D12MeshletBuilder.Descriptors ?: D3D12MeshletBuilder.Descriptors(meshlets)
+        val meshlets: List<D3D12MeshletBuilder.Meshlet> get() = descriptors
+        @Volatile internal var descriptorLocation: D3D12MeshletResidency.DescriptorLocation? = null
+        val quadCount: Int get() = descriptors.quadCount
+        val maximumMeshletQuads: Int get() = descriptors.maximumQuads
+        val bounded: Boolean get() = descriptors.bounded
 
         init {
             require(generation > 0L && layer.isNotEmpty() && indexCount > 0 &&
                 indexCount % D3D12TerrainVertexV1.INDICES_PER_QUAD == 0)
-            require(vertexBytes > 0 && indexBytes >= 0 && meshlets.isNotEmpty())
+            require(vertexBytes > 0 && indexBytes >= 0 && descriptors.isNotEmpty())
+            require(quadCount == indexCount / D3D12TerrainVertexV1.INDICES_PER_QUAD)
             require(sources == null || sources.vertexCount == quadCount * D3D12TerrainVertexV1.VERTICES_PER_QUAD)
-            require(meshlets.zipWithNext().all { (first, second) -> first.firstQuad < second.firstQuad })
-            require(meshlets.all { it.firstQuad >= 0 && it.quadCount > 0 &&
-                it.firstQuad + it.quadCount <= quadCount })
-            require(meshlets.sumOf { it.quadCount } == quadCount)
         }
     }
 
@@ -42,12 +54,10 @@ class D3D12SectionGeometry(renderedLayers: Map<ChunkSectionLayer, MeshData>, mes
             try {
                 val input = D3D12TerrainVertexV1.borrow(mesh)
                 val sources = layerSources?.getValue(layer)
-                val compact = D3D12CompactTerrainVertex.encode(mesh.vertexBuffer()) ?: continue
                 val partition = if (layer == ChunkSectionLayer.SOLID && input.indexBytes == 0)
                     D3D12MeshletBuilder.Partition.DIRECTION_RUNS else D3D12MeshletBuilder.Partition.FIXED
-                val meshlets = D3D12MeshletBuilder.build(compact, meshQuads, partition)
-                table[layer.ordinal] = LayerUpload(generation, layer.name, input.indexCount,
-                    compact.remaining(), input.indexBytes, meshlets, sources, compact)
+                val encoded = D3D12MeshletBuilder.build(mesh.vertexBuffer(), meshQuads, partition) ?: continue
+                table[layer.ordinal] = LayerUpload(generation, layer.name, input, encoded, sources)
             } catch (failure: IllegalArgumentException) {
                 throw IllegalArgumentException("SectionCompiler ${layer.pipeline(false).location}: ${failure.message}", failure)
             }

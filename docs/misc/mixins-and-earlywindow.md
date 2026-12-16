@@ -115,12 +115,14 @@ file="META-INF/accesstransformer.cfg"
 父 classloader 唯一定义的 provider 持有一次性 `EarlyWindowLease`；游戏通过 `EarlyLoadingScreenController.current()`
 取得当前 provider，再调用 `claimWindow()`。不使用系统属性传递 native 句柄。
 
-### 3.3 渲染管线与着色器登记（3）
+### 3.3 渲染管线与着色器登记（5）
 
 | Mixin | 目标（类#方法） | 注入点 | 目的 |
 | --- | --- | --- | --- |
 | `render\FrontendGpuDeviceCompilePipelineMixin` | `FrontendGpuDevice#compilePipeline(RenderPipeline,ShaderSource,Executor)` | `@Inject` HEAD | 把 `ShaderSource` 与管线登记进 `D3D12PipelineBridge`：26.3 的 `CreateInfo` 只有 SPIR-V 与状态，后端还要 GLSL 源、shaderDefines 与 mesh 变体判据 |
 | `backend\ShaderManagerRequiredFailureMixin` | `ShaderManager#apply(GpuDevice,PendingResults)` | `@WrapOperation` at `@At("NEW") target=java/lang/RuntimeException` | 必需管线加载失败时记录 ERROR。已有管线缓存时保留缓存，首次加载失败时调用 `Minecraft#delayCrash` |
+| `backend\MappableRingBufferMixin` | `MappableRingBuffer#rotate` | `@WrapOperation` 调用 `CommandEncoder#createFence` | D3D12 帧尾轮换时绑定刚交给提交线程的 fence，其他情况调用原方法 |
+| `presentation\PipelineCachePostSourceMixin` | `PipelineCache#get、close` | `@ModifyReturnValue`、`@WrapOperation` | 仅对 `minecraft:post/invert` 和 `minecraft:post/blit` 加锁核对编译实例，实例变化时校验源码指纹。关闭时由 D3D12 管线缓存安排源码释放 |
 | `backend\GameRendererPreloadUiShaderMixin` | `GameRenderer#preloadUiShader`（static） | `@Inject` HEAD、`@WrapOperation`（INVOKE `RenderSystem#setFallbackPipelineCache`） | 保存启动用的 `ResourceManager`，预热 D3D12 的 UI 管线 |
 
 `preloadUiShader` 的处理器在 Kotlin companion 中用 `@JvmStatic` 生成静态入口。`ShaderManager$PendingResults` 是私有 record，必需管线失败的处理器通过包装异常构造取得错误消息。
@@ -157,6 +159,7 @@ file="META-INF/accesstransformer.cfg"
 | `render\LevelRendererMainPassDepthMixin` | `LevelRenderer#lambda$addMainPass$0` | `@Inject` RETURN, remap=false | 采时域数据、录速度 pass、深度快照、OIT 透射率（唯一无条件入帧图的 pass，且在任何清深度之前） |
 | `render\ChunkSectionsToRenderSamplerMixin` | `ChunkSectionsToRender#renderGroup` / `#renderOit` | `@ModifyVariable`（HEAD, argsOnly）×2 | 只给地形专用 sampler 加超分 mip bias，不污染共享 sampler 缓存 |
 | `antialiasing\GameRendererTransparencyMixin` | `GameRenderer#useImprovedTransparency` | `@Inject` HEAD, cancellable | 实际 D3D12 设备强制 OIT，GL/VK 继续读取原版选项和线框状态 |
+| `terrain\ClientLevelTintMixin` | `ClientLevel` 构造器、`#calculateBlockTint` | `@Inject` RETURN、`@WrapOperation` 第二处 `getBiome` | D3D12 混色时按世界和线程复用原版选出的群系采样坐标 |
 | `terrain\CompiledSectionGeometryMixin` | `CompiledSectionMesh` 构造器、`#close` | `@Inject` RETURN / HEAD | 按实际设备为 D3D12 构建逐层描述符，关闭时释放该代引用 |
 | `terrain\LevelRendererMeshCaptureMixin` | `LevelRenderer#extractSectionDrawGroups`、`#resetLevelRenderData` | `@ModifyExpressionValue` NEW + `@Local` + `@Inject` | 将 IndexedDraw 绑定到实际网格的图层快照及段信息，并清理帧缓存 |
 | `terrain\DynamicGpuDataCaptureMixin` | `DynamicGpuData#writeChunkSectionCommands` | `@Inject` RETURN | 将参数 buffer 身份、offset、length 绑定到冻结的绘制快照 |
@@ -203,7 +206,7 @@ file="META-INF/accesstransformer.cfg"
 | `options\VideoSettingsInactivityFpsMixin` | `VideoSettingsScreen#displayOptions` | `@WrapOperation` | 在原位置显示含「永不」的循环按钮 |
 | `client\FpsLimitTrackerMixin` | `FramerateLimitTracker#getFramerateLimit` / `#getThrottleReason` | `@Inject` HEAD | 「永不」返回无限帧率，降帧原因为 `NONE` |
 
-`FpsLimitCompat` 的 `OptionInstance` 支持 `minimized`、`afk` 和已有存档的 `never`，复用原版前两档的名称与提示。D3D12 下选「永不」会在所有界面和窗口状态下跳过游戏帧率上限，包括手动设置的上限。其它后端使用原版控件，存档里的 `never` 在该后端按 `afk` 生效，改选后按新值保存。
+`FpsLimitCompat` 的 `OptionInstance` 支持 `minimized`、`afk` 和已有存档的 `never`，复用原版前两档的名称与提示。所有后端共用「永不」选项。选中后，主菜单、世界内和后台窗口都跳过游戏帧率上限，包括手动设置的上限。切换后端时沿用同一取值。
 
 ### 3.10 阶段计时（10）
 
@@ -432,7 +435,7 @@ mixin 侧：Java 路径相对 `src/main/java/io/github/dxegp/`，Kotlin 路径�
 | `Illusion/src/main/java/io/github/dxegp/bootstrap/earlywindow/service/DxrmcEarlyWindowProvider.java` | 独立 jar 里的 provider：SDL 窗口 + AWT 加载屏 + 交接 |
 | `Illusion/src/main/kotlin/io/github/dxegp/bootstrap/earlywindow/service/EarlyWindowLease.kt` | 一次性窗口租约、未领用窗口的幂等销毁 |
 | `Illusion/src/main/kotlin/io/github/dxegp/bootstrap/earlywindow/service/DxrmcGraphicsBootstrapper.kt` | 首次启动 provider 选择与旧服务冲突检查 |
-| `Illusion/src/main/kotlin/io/github/dxegp/client/compat/FpsLimitCompat.kt` | D3D12 闲置限帧选项和兼容取值 |
+| `Illusion/src/main/kotlin/io/github/dxegp/client/compat/FpsLimitCompat.kt` | 跨后端闲置限帧选项和兼容取值 |
 | `Illusion\src\main\resources\dxr_mc.mixins.json`、`...\META-INF\accesstransformer.cfg` | 44 条注册；两条 AT |
 | `Illusion\src\main\resources\META-INF\services\net.neoforged.neoforgespi.earlywindow.ImmediateWindowProvider`、`...\neoforge.mods.toml` | provider 的 service 声明；`[[mixins]]` 与 `[[accessTransformers]]` 登记 |
 | `Illusion\build.gradle.kts` | `earlyWindowJar` 任务、主 jar 的排除与嵌入、`jarALL` |

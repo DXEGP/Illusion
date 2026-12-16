@@ -11,6 +11,7 @@ internal class FfmScratch {
     }
 
     private val segments = arrayOfNulls<MemorySegment>(4)
+    private val views = arrayOfNulls<MemorySegment>(4)
     private val alignments = LongArray(4) { 1L }
 
     private var scopeDepth = 0
@@ -66,7 +67,9 @@ internal class FfmScratch {
         }
         val existing = segments[index]
         if ((existing != null) && (existing.byteSize() >= need) && (alignments[index] >= alignment)) {
-            return existing.asSlice(0L, need)
+            val view = views[index]
+            if (view != null && view.byteSize() == need) return view
+            return existing.asSlice(0L, need).also { views[index] = it }
         }
         var capacity = maxOf(INITIAL_CAPACITY, existing?.byteSize() ?: 0L)
         while (capacity < need) {
@@ -79,6 +82,6 @@ internal class FfmScratch {
         val created = Arena.ofAuto().allocate(capacity, actualAlignment)
         segments[index] = created
         alignments[index] = actualAlignment
-        return created.asSlice(0L, need)
+        return created.asSlice(0L, need).also { views[index] = it }
     }
 }

@@ -1,8 +1,10 @@
 package io.github.dxegp.render.terrain.mesh
 
+import it.unimi.dsi.fastutil.longs.LongArrayList
+import org.lwjgl.system.MemoryUtil
+import java.lang.invoke.MethodHandles
 import java.nio.ByteBuffer
-import kotlin.math.ceil
-import kotlin.math.floor
+import java.nio.ByteOrder
 
 /**
  * meshlet 生成器（CPU 纯函数，不碰 GPU）：切分 + 量化 AABB + 方向掩码。
@@ -37,6 +39,11 @@ object D3D12MeshletBuilder {
     /** 量化系数：`[0,16] * 15.9375 = [0,255]`（16 -> 255 而非 256，正好装进 uint8）。 */
     private const val QUANTIZE = 15.9375f
 
+    private fun packedWord(x: Int, y: Int, z: Int, extra: Int): Int =
+        (x and 255) or ((y and 255) shl 8) or ((z and 255) shl 16) or (extra shl 24)
+
+    private fun packedBounds(lo: Int, hi: Int): Long = (lo.toLong() and 0xffffffffL) or (hi.toLong() shl 32)
+
     /** meshlet 元数据；打包布局为两个量化 AABB、localVertexOffset 和保留字段。 */
     data class Meshlet(
         /** 在 section 内的 quad 序号（不是索引号）。 */
@@ -47,23 +54,11 @@ object D3D12MeshletBuilder {
         /** 该 meshlet 内出现过的方向位（多个 = 混合朝向）。 */
         val directionMask: Int,
     ) {
-        val isPure: Boolean get() = Integer.bitCount(directionMask) == 1
+        val isPure: Boolean get() = directionMask.countOneBits() == 1
 
-        internal fun overlapsSurface(other: Meshlet): Boolean {
-            if ((directionMask or other.directionMask) and BOUNDS_OUTSIDE_SECTION != 0) return true
-            val x = minOf(quantMaxX, other.quantMaxX) - maxOf(quantMinX, other.quantMinX)
-            val y = minOf(quantMaxY, other.quantMaxY) - maxOf(quantMinY, other.quantMinY)
-            val z = minOf(quantMaxZ, other.quantMaxZ) - maxOf(quantMinZ, other.quantMinZ)
-            return x >= 0 && y >= 0 && z >= 0 && ((x > 0 && y > 0) || (y > 0 && z > 0) || (z > 0 && x > 0))
-        }
+        fun packedAabbMin(): Int = packedWord(quantMinX, quantMinY, quantMinZ, quadCount)
 
-        fun packedAabbMin(): Int =
-            (quantMinX and 0xFF) or ((quantMinY and 0xFF) shl 8) or
-                ((quantMinZ and 0xFF) shl 16) or ((quadCount and 0xFF) shl 24)
-
-        fun packedAabbMax(): Int =
-            (quantMaxX and 0xFF) or ((quantMaxY and 0xFF) shl 8) or
-                ((quantMaxZ and 0xFF) shl 16) or ((directionMask and 0xFF) shl 24)
+        fun packedAabbMax(): Int = packedWord(quantMaxX, quantMaxY, quantMaxZ, directionMask)
 
         /** 写一条 16 B 静态 descriptor。 */
         fun pack(dst: ByteBuffer) {
@@ -74,59 +69,162 @@ object D3D12MeshletBuilder {
         }
     }
 
-    internal enum class Partition { FIXED, DIRECTION_RUNS }
+    private val descriptorWords = MethodHandles.byteArrayViewVarHandle(LongArray::class.java, ByteOrder.LITTLE_ENDIAN)
 
-    internal fun build(vertices: ByteBuffer, quadsPerMeshlet: Int, partition: Partition): List<Meshlet> {
-        require(quadsPerMeshlet == 16 || quadsPerMeshlet == 32 || quadsPerMeshlet == 64)
-        val quads = vertices.remaining() / (VERTEX_STRIDE * VERTICES_PER_QUAD)
-        val meshlets = ArrayList<Meshlet>((quads + quadsPerMeshlet - 1) / quadsPerMeshlet)
-        val positions = IntArray(quadsPerMeshlet * 12)
-        val directions = IntArray(quadsPerMeshlet)
-        for (first in 0 until quads step quadsPerMeshlet) {
-            val count = minOf(quadsPerMeshlet, quads - first)
-            for (q in 0 until count) {
-                for (corner in 0..3) {
-                    val address = ((first + q) * 4 + corner) * VERTEX_STRIDE
-                    val high = vertices.getInt(address)
-                    val low = vertices.getInt(address + 4)
-                    for (axis in 0..2) {
-                        val shift = axis * 10
-                        positions[q * 12 + corner * 3 + axis] =
-                            (((high ushr shift and 1023) shl 10) or (low ushr shift and 1023)) - 8 * 32768
-                    }
-                }
-                directions[q] = quadDirection(positions, q * 12)
+    /** Immutable little-endian atlas bytes. Only callers inspecting an individual meshlet need its object form. */
+    internal class Descriptors(bounds: LongArrayList) : AbstractList<Meshlet>(), RandomAccess {
+        constructor(source: List<Meshlet>) : this(LongArrayList(source.size).apply {
+            var first = 0
+            for (meshlet in source) {
+                require(meshlet.firstQuad == first && meshlet.quadCount in 1..64)
+                first = Math.addExact(first, meshlet.quadCount)
+                add(packedBounds(meshlet.packedAabbMin(), meshlet.packedAabbMax()))
             }
-            val firstDescriptor = meshlets.size
+        })
+
+        override val size = bounds.size
+        private val packed = ByteArray(Math.multiplyExact(size, MESHLET_DESC_BYTES))
+        val maximumQuads: Int
+        val quadCount: Int
+        val bounded: Boolean
+
+        init {
+            var nextQuad = 0
+            var largest = 0
+            var directions = 0
+            for (index in 0 until size) {
+                val words = bounds.getLong(index)
+                val count = words.toInt() ushr 24
+                require(count in 1..64 && nextQuad <= Int.MAX_VALUE / VERTICES_PER_QUAD - count)
+                val offset = index * MESHLET_DESC_BYTES
+                descriptorWords.set(packed, offset, words)
+                descriptorWords.set(packed, offset + Long.SIZE_BYTES, (nextQuad * VERTICES_PER_QUAD).toLong())
+                nextQuad += count
+                largest = maxOf(largest, count)
+                directions = directions or (words ushr 56).toInt()
+            }
+            maximumQuads = largest
+            quadCount = nextQuad
+            bounded = directions and BOUNDS_OUTSIDE_SECTION == 0
+        }
+
+        override fun get(index: Int): Meshlet {
+            if (index !in indices) throw IndexOutOfBoundsException("Meshlet $index of $size")
+            val offset = index * MESHLET_DESC_BYTES
+            val words = descriptorWords.get(packed, offset) as Long
+            val lo = words.toInt()
+            val hi = (words ushr 32).toInt()
+            val vertex = descriptorWords.get(packed, offset + Long.SIZE_BYTES) as Long
+            return Meshlet(vertex.toInt() / VERTICES_PER_QUAD, lo ushr 24,
+                lo and 255, (lo ushr 8) and 255, (lo ushr 16) and 255,
+                hi and 255, (hi ushr 8) and 255, (hi ushr 16) and 255, hi ushr 24)
+        }
+
+        fun writeTo(destination: ByteBuffer) {
+            destination.put(packed)
+        }
+    }
+
+    private const val MAX_CACHED_QUADS = 16 * 1024
+
+    private class Workspace {
+        val positions = IntArray(64 * 12)
+        val directions = IntArray(64)
+        val bounds = LongArrayList(64)
+        private val runEnds = IntArray(64)
+
+        fun splitDirectionRuns(count: Int, minimumRun: Int): Int {
+            var runs = 0
             var start = 0
-            val minimumRun = quadsPerMeshlet / 4
             var cursor = 0
-            while (partition == Partition.DIRECTION_RUNS && cursor < count) {
+            while (cursor < count) {
                 val direction = directions[cursor]
                 var end = cursor + 1
                 while (end < count && directions[end] == direction) end++
                 if (direction != DIR_NON_AXIS && end - cursor >= minimumRun) {
-                    if (start < cursor) meshlets.add(descriptor(first, start, cursor, positions, directions))
-                    meshlets.add(descriptor(first, cursor, end, positions, directions))
+                    if (start < cursor) runEnds[runs++] = cursor
+                    runEnds[runs++] = end
                     start = end
                 }
                 cursor = end
             }
-            if (start < count) meshlets.add(descriptor(first, start, count, positions, directions))
-            // DispatchGraph may schedule split descriptors in either order at equal depth.
-            for (i in firstDescriptor until meshlets.size) {
-                val a = meshlets[i]
-                if ((firstDescriptor until i).any { j -> a.overlapsSurface(meshlets[j]) }) {
-                    meshlets.subList(firstDescriptor, meshlets.size).clear()
-                    meshlets.add(descriptor(first, 0, count, positions, directions))
-                    break
+            if (start < count) runEnds[runs++] = count
+            return runs
+        }
+
+        fun appendMeshlets(output: LongArrayList, count: Int, runs: Int) {
+            val first = output.size
+            var start = 0
+            for (run in 0 until runs) {
+                val end = if (runs == 1) count else runEnds[run]
+                val current = descriptor(start, end, positions, directions)
+                // DispatchGraph may schedule split descriptors in either order at equal depth.
+                for (previous in first until output.size) {
+                    if (!overlapsSurface(current, output.getLong(previous))) continue
+                    output.size(first)
+                    output.add(descriptor(0, count, positions, directions))
+                    return
                 }
+                output.add(current)
+                start = end
             }
         }
-        return meshlets
     }
 
-    private fun descriptor(first: Int, start: Int, end: Int, positions: IntArray, directions: IntArray): Meshlet {
+    private val workspaces = ThreadLocal.withInitial(::Workspace)
+
+    internal enum class Partition { FIXED, DIRECTION_RUNS }
+
+    internal class Encoded(val vertices: ByteBuffer, val meshlets: Descriptors)
+
+    internal fun build(vertices: ByteBuffer, quadsPerMeshlet: Int, partition: Partition): Encoded? {
+        require(quadsPerMeshlet == 16 || quadsPerMeshlet == 32 || quadsPerMeshlet == 64)
+        val quadBytes = VERTICES_PER_QUAD * D3D12TerrainVertexV1.STRIDE
+        require(vertices.isDirect && vertices.hasRemaining() && vertices.remaining() % quadBytes == 0)
+        val quads = vertices.remaining() / quadBytes
+        val packed = D3D12CompactTerrainVertex.acquire(quads * VERTICES_PER_QUAD)
+        val scratch = workspaces.get()
+        val bounds = if (quads <= MAX_CACHED_QUADS) {
+            scratch.bounds.also { it.clear() }
+        } else LongArrayList((quads + quadsPerMeshlet - 1) / quadsPerMeshlet)
+        val positions = scratch.positions
+        val directions = scratch.directions
+        val startAddress = MemoryUtil.memAddress(vertices)
+        val output = packed.array()
+        val packedQuadBytes = VERTICES_PER_QUAD * VERTEX_STRIDE
+        check(packed.arrayOffset() == 0 && packed.position() == 0 && packed.limit() == quads * packedQuadBytes)
+        for (first in 0 until quads step quadsPerMeshlet) {
+            val count = minOf(quadsPerMeshlet, quads - first)
+            for (q in 0 until count) {
+                val address = startAddress + (first + q).toLong() * quadBytes
+                val offset = (first + q) * packedQuadBytes
+                if (!D3D12CompactTerrainVertex.encodeQuad(address, output, offset, positions, q * 12)) {
+                    D3D12CompactTerrainVertex.recycle(packed)
+                    return null
+                }
+                directions[q] = quadDirection(positions, q * 12)
+            }
+            val runs = if (partition == Partition.DIRECTION_RUNS) scratch.splitDirectionRuns(count, quadsPerMeshlet / 4) else 1
+            scratch.appendMeshlets(bounds, count, runs)
+        }
+        return Encoded(packed, Descriptors(bounds))
+    }
+
+    private fun overlapsSurface(a: Long, b: Long): Boolean {
+        val directions = ((a or b) ushr 56).toInt()
+        if (directions and BOUNDS_OUTSIDE_SECTION != 0) return true
+        var positiveAxes = 0
+        for (axis in 0..2) {
+            val shift = axis * 8
+            val lower = maxOf((a ushr shift).toInt() and 255, (b ushr shift).toInt() and 255)
+            val upper = minOf((a ushr (shift + 32)).toInt() and 255, (b ushr (shift + 32)).toInt() and 255)
+            if (lower > upper) return false
+            if (lower < upper) positiveAxes++
+        }
+        return positiveAxes >= 2
+    }
+
+    private fun descriptor(start: Int, end: Int, positions: IntArray, directions: IntArray): Long {
         var mask = 0
         var minX = Int.MAX_VALUE
         var minY = Int.MAX_VALUE
@@ -134,21 +232,25 @@ object D3D12MeshletBuilder {
         var maxX = Int.MIN_VALUE
         var maxY = Int.MIN_VALUE
         var maxZ = Int.MIN_VALUE
-        for (quad in start until end) {
-            mask = mask or directions[quad]
-            for (corner in quad * 12 until (quad + 1) * 12 step 3) {
-                minX = minOf(minX, positions[corner])
-                maxX = maxOf(maxX, positions[corner])
-                minY = minOf(minY, positions[corner + 1])
-                maxY = maxOf(maxY, positions[corner + 1])
-                minZ = minOf(minZ, positions[corner + 2])
-                maxZ = maxOf(maxZ, positions[corner + 2])
-            }
+        for (quad in start until end) mask = mask or directions[quad]
+        var corner = start * 12
+        val limit = end * 12
+        while (corner < limit) {
+            val x = positions[corner]
+            val y = positions[corner + 1]
+            val z = positions[corner + 2]
+            minX = minOf(minX, x)
+            maxX = maxOf(maxX, x)
+            minY = minOf(minY, y)
+            maxY = maxOf(maxY, y)
+            minZ = minOf(minZ, z)
+            maxZ = maxOf(maxZ, z)
+            corner += 3
         }
-        if (minOf(minX, minY, minZ) < 0 || maxOf(maxX, maxY, maxZ) > 16 * 32768) mask = mask or BOUNDS_OUTSIDE_SECTION
-        return Meshlet(first + start, end - start,
-            quantizeMin(minX / 32768f), quantizeMin(minY / 32768f), quantizeMin(minZ / 32768f),
-            quantizeMax(maxX / 32768f), quantizeMax(maxY / 32768f), quantizeMax(maxZ / 32768f), mask)
+        if (minOf(minX, minY, minZ) < 0 || maxOf(maxX, maxY, maxZ) > SECTION_UNITS) mask = mask or BOUNDS_OUTSIDE_SECTION
+        return packedBounds(
+            packedWord(quantizeMin(minX), quantizeMin(minY), quantizeMin(minZ), end - start),
+            packedWord(quantizeMax(maxX), quantizeMax(maxY), quantizeMax(maxZ), mask))
     }
 
     private fun quadDirection(p: IntArray, base: Int): Int {
@@ -171,9 +273,11 @@ object D3D12MeshletBuilder {
         return DIR_NON_AXIS
     }
 
-    private fun quantizeMin(value: Float): Int = floor(value.toDouble() * QUANTIZE).toInt().coerceIn(0, 255)
+    // Compact positions use 15 fractional bits. Round bounds outwards before clamping to the section.
+    private const val SECTION_UNITS = 16 * 32768
+    private fun quantizeMin(value: Int): Int = value.coerceIn(0, SECTION_UNITS) * 255 / SECTION_UNITS
 
-    private fun quantizeMax(value: Float): Int = ceil(value.toDouble() * QUANTIZE).toInt().coerceIn(0, 255)
+    private fun quantizeMax(value: Int): Int = (value.coerceIn(0, SECTION_UNITS) * 255 + SECTION_UNITS - 1) / SECTION_UNITS
 
     /** 量化值的反解（GLSL 侧应写成 `q / 15.9375`，与这里互为逆运算）。 */
     fun dequantize(q: Int): Float = (q and 0xFF) / QUANTIZE

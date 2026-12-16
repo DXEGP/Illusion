@@ -181,22 +181,27 @@ object D3D12VariableShadingRate {
         if (!isEnabled()) {
             return -1
         }
-        if (location.contains("shadow") || !location.contains("solid_terrain")) {
+        if (!supportsTerrainRate(location)) {
             return -1
         }
         if (D3D12ShadingRateImage.requiresFine()) return -1
         return terrainRateCap()
     }
 
+    internal fun supportsTerrainRate(location: String): Boolean =
+        location.contains("solid_terrain") && !location.contains("shadow")
+
+    private val fullRateBand = FloatArray(4)
+
     /**
      * 把 `body` 包成一次"允许变粗"的作用域：进入时下发 `RSSetShadingRate(rate)`，`finally` 恢复 1X1
      * （异常也不会把粗粒度漏给后面的绘制）。`ctx` 是已开始录制的主命令列表；`rate <= 0` 时零调用。
      */
     @JvmStatic
-    fun scope(ctx: Long, location: String, body: () -> Unit) {
+    fun scope(ctx: Long, location: String, body: (FloatArray) -> Unit) {
         val rate = terrainRateFor(location)
         if (rate <= 0) {
-            body()
+            body(fullRateBand)
             return
         }
         val imageBound = D3D12ShadingRateImage.isReady() && D3D12ShadingRateImage.bind(ctx)
@@ -212,7 +217,7 @@ object D3D12VariableShadingRate {
             scopedImages += 1
         }
         try {
-            body()
+            body(if (issued) msBand(rate) else fullRateBand)
         } finally {
             if (imageBound) {
                 D3D12ShadingRateImage.unbind(ctx)
@@ -263,12 +268,10 @@ object D3D12VariableShadingRate {
      * `b8` 的 `gVrsBand` = (近带外沿, 中带外沿, 远带速率, 启用位)，单位方块、相机相对；外沿每批次现读
      * `[vrs]` 配置，改 TOML 下一帧生效。近带 1X1 / 中带 1X2 / 远带取 [terrainRateCap]。
      */
-    @JvmStatic
-    fun msBand(): FloatArray {
-        val enabled = isEnabled()
+    private fun msBand(rate: Int): FloatArray {
         val near = configFloat(IllusionConfig.VRS_TERRAIN_NEAR_BLOCKS, MS_NEAR_END)
         val far = configFloat(IllusionConfig.VRS_TERRAIN_FAR_BLOCKS, MS_FAR_START)
-        return floatArrayOf(near, far, terrainRateCap().toFloat(), if (enabled) 1.0f else 0.0f)
+        return floatArrayOf(near, far, rate.toFloat(), 1.0f)
     }
 
     /** 配置未加载（早期帧、单测）时退回常量，不让 `get()` 抛异常打断整帧。 */

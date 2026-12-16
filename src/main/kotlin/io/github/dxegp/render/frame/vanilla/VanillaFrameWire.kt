@@ -4,15 +4,13 @@ import io.github.dxegp.d3d12.ffi.MCDR_ABI as MCDR
 import io.github.dxegp.d3d12.ffi.MCDRLayout
 import io.github.dxegp.render.frameprep.MotionCoverage
 import io.github.dxegp.render.frameprep.MotionGuideCoverage
-import java.lang.foreign.Arena
 import java.lang.foreign.MemoryLayout.PathElement.groupElement
 import java.lang.foreign.MemorySegment
 
 internal object VanillaFrameWire {
     private const val SCHEMA_VERSION = 2
 
-    fun begin(ctx: Long, frame: VanillaFrameInputs): Int = Arena.ofConfined().use { arena ->
-        val input = arena.allocate(MCDRLayout.VANILLA_FRAME_INPUT)
+    fun begin(ctx: Long, frame: VanillaFrameInputs): Int = MCDR.withFrameInput(MCDRLayout.VANILLA_FRAME_INPUT) { input ->
         require(frame.identity.schemaVersion == SCHEMA_VERSION)
         input.set(MCDRLayout.I32, Offsets.schemaVersion, SCHEMA_VERSION)
         input.set(MCDRLayout.I32, Offsets.structSize, Offsets.size.toInt())
@@ -45,13 +43,12 @@ internal object VanillaFrameWire {
     fun guiReady(ctx: Long, identity: VanillaFrameIdentity): Int = identityCall(ctx, identity, MCDR::D3D12VanillaGuiReady)
 
     private fun identityCall(ctx: Long, value: VanillaFrameIdentity, call: (Long, MemorySegment) -> Int): Int =
-        Arena.ofConfined().use { arena ->
-            val input = arena.allocate(MCDRLayout.FRAME_IDENTITY)
+        MCDR.withFrameInput(MCDRLayout.FRAME_IDENTITY) { input ->
             identity(input, value)
             call(ctx, input)
         }
 
-    private fun identity(target: MemorySegment, value: VanillaFrameIdentity) {
+    internal fun identity(target: MemorySegment, value: VanillaFrameIdentity) {
         val offsets = FrameWireLayout.Identity
         target.set(MCDRLayout.I64, offsets.worldEpoch, value.worldEpoch)
         target.set(MCDRLayout.I64, offsets.realFrameId, value.realFrameId)
@@ -85,9 +82,7 @@ internal object VanillaFrameWire {
         origin.setAtIndex(MCDRLayout.F64, 2, value.originZ)
         target.set(MCDRLayout.F64, offsets.jitterX, value.jitterX)
         target.set(MCDRLayout.F64, offsets.jitterY, value.jitterY)
-        array(target.asSlice(offsets.projection, offsets.projectionSize), value.projection())
-        array(target.asSlice(offsets.rasterProjection, offsets.rasterProjectionSize), value.rasterProjection())
-        array(target.asSlice(offsets.viewRotation, offsets.viewRotationSize), value.viewRotation())
+        value.writeMatricesTo(target, offsets.projection)
         val lens = value.perspective?.takeIf {
             it.nearPlane.isFinite() && it.farPlane.isFinite() && it.verticalFovRadians.isFinite() &&
                 it.nearPlane > 0.0f && it.farPlane > it.nearPlane &&
@@ -101,10 +96,6 @@ internal object VanillaFrameWire {
         target.set(MCDRLayout.I32, offsets.flags, (if (lens != null) 257 else 0) or (if (value.panoramic) 2 else 0))
         target.set(MCDRLayout.F32, offsets.yaw, value.yaw)
         target.set(MCDRLayout.F32, offsets.pitch, value.pitch)
-    }
-
-    private fun array(target: MemorySegment, values: FloatArray) {
-        values.forEachIndexed { index, value -> target.setAtIndex(MCDRLayout.F32, index.toLong(), value) }
     }
 
     internal fun motionCoverage(value: MotionCoverage): Int = when (value) {

@@ -28,3 +28,17 @@ TerrainPageMeta loadTerrainPageMeta(uint pageIndex) {
     page.visibleSrv = buffers.y;
     return page;
 }
+
+// Each page has at most 65535 * 64 sections. Keep the work item at eight bytes.
+static const uint terrainSectionMask = 0x00ffffffu;
+static const uint terrainInstanceStride = 16u;
+static const uint terrainQuadShift = 24u;
+
+// One dispatch covers at most 16383 rows of 256 groups. The 2 GiB page limit needs at most 65 slices.
+static const uint terrainMeshletsPerCommand = 4194048u;
+static const uint terrainSliceShift = 22u;
+static const uint terrainSliceCountMask = (1u << terrainSliceShift) - 1u;
+
+uint terrainVisibleBase(uint sliceAndCount) {
+    return (sliceAndCount >> terrainSliceShift) * terrainMeshletsPerCommand;
+}

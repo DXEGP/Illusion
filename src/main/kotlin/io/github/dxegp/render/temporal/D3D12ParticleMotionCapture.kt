@@ -1,6 +1,7 @@
 package io.github.dxegp.render.temporal
 
 import net.minecraft.client.particle.SingleQuadParticle
+import net.minecraft.client.renderer.state.level.QuadParticleRenderState.ParticleConsumer
 import io.github.dxegp.render.frame.vanilla.VanillaFrameCoordinator
 import io.github.dxegp.render.frame.vanilla.VanillaFrameInputs
 import java.lang.ref.WeakReference
@@ -54,7 +55,7 @@ object D3D12ParticleMotionCapture {
         val outer = extracting.get()
         val outerParticle = extractingParticle.get()
         extracting.set(null)
-        extractingParticle.set(particle.takeIf { D3D12Velocity.isActive() })
+        extractingParticle.set(particle)
         try {
             action()
             extracting.get()?.let { scope ->
@@ -129,7 +130,14 @@ object D3D12ParticleMotionCapture {
             }
         }
 
-        fun quad(action: () -> Unit) {
+        fun consumer(original: ParticleConsumer): ParticleConsumer {
+            if (rendering?.tracked.isNullOrEmpty()) return original
+            return ParticleConsumer { x, y, z, xRot, yRot, zRot, wRot, scale, u0, u1, v0, v1, color, light ->
+                quad { original.consume(x, y, z, xRot, yRot, zRot, wRot, scale, u0, u1, v0, v1, color, light) }
+            }
+        }
+
+        private inline fun quad(action: () -> Unit) {
             val entries = rendering
             val entry = entries?.tracked?.get(cursor++)
             val scope = entry?.extraction

@@ -1,6 +1,8 @@
 package io.github.dxegp.render.frame.vanilla
 
+import com.mojang.blaze3d.pipeline.RenderTarget
 import com.mojang.blaze3d.systems.RenderSystem
+import com.mojang.renderpearl.api.GpuFormat
 import io.github.dxegp.d3d12.ffi.FrameProgramsException
 import io.github.dxegp.d3d12.ffi.FrameProgramsFailure
 import io.github.dxegp.d3d12.ffi.MCDR_ABI
@@ -75,6 +77,9 @@ object VanillaFrameCoordinator {
         commandOwner = null
         D3D12ViewmodelInputs.invalidate()
     }
+    // Borrowed for this recording only. GameRenderer owns the attachments and clears GUI depth.
+    internal var directRasterTarget: RenderTarget? = null
+        private set
     private var displayFrameStarted = false
     private var resourceReload: ResourceReload? = null
 
@@ -155,7 +160,18 @@ object VanillaFrameCoordinator {
             throw failure
         }
         displayFrameStarted = true
-        D3D12GUISplit.beginFrame(if (state.shouldRenderLevel) Vector4f(0f, 0f, 0f, 0f) else state.guiRenderState.clearColorOverride)
+        val applied = RenderConfiguration.applied()
+        val main = renderer.mainRenderTarget()
+        if (state.shouldRenderLevel && !applied.settings.temporalEnabled &&
+            applied.settings.antiAliasing == D3D12AntiAliasing.OFF && applied.renderScalePercent == 100 &&
+            applied.renderWidth == window.width && applied.renderHeight == window.height &&
+            applied.displayWidth == window.width && applied.displayHeight == window.height &&
+            main.width == window.width && main.height == window.height && main.hasDepth() &&
+            main.colorTexture?.format == GpuFormat.RGBA8_UNORM) {
+            directRasterTarget = main
+        } else {
+            D3D12GUISplit.beginFrame(if (state.shouldRenderLevel) Vector4f(0f, 0f, 0f, 0f) else state.guiRenderState.clearColorOverride)
+        }
     }
 
     private fun abortFailedDisplayBegin(encoder: D3D12CommandEncoderBackend, failure: Throwable) {
@@ -181,16 +197,9 @@ object VanillaFrameCoordinator {
         VanillaFramePhase.GUI_COMPLETED -> false
     }
 
-    internal fun currentWorldTargetHandles(): VanillaWorldTargetHandles? {
-        val frame = phaseMachine.identity ?: return null
-        if (frameColorHandle == 0L || frameDepthHandle == 0L) return null
-        return VanillaWorldTargetHandles(frameColorHandle, frameDepthHandle, frame.resourceVersion)
-    }
-
-    internal fun isCurrentWorldTarget(colorHandle: Long, depthHandle: Long): Boolean {
-        val target = currentWorldTargetHandles() ?: return false
-        return target.colorHandle == colorHandle && target.depthHandle == depthHandle
-    }
+    internal fun isCurrentWorldTarget(colorHandle: Long, depthHandle: Long): Boolean =
+        phaseMachine.identity != null && colorHandle != 0L && depthHandle != 0L &&
+            frameColorHandle == colorHandle && frameDepthHandle == depthHandle
 
     internal fun <T> recordDeclaredPresentationPass(
         pass: Int,
@@ -259,8 +268,15 @@ object VanillaFrameCoordinator {
             receipt.width == width && receipt.height == height) {
             "Recorded projection extent differs from world attachments"
         }
-        val display = D3D12SceneDisplay.ensureTarget().getColorTexture() as? D3D12GpuTexture
-            ?: error("World frame requires a D3D12 scene display attachment")
+        val display = if (directRasterTarget != null) {
+            check(directRasterTarget === target && target.colorTexture === color) {
+                "Raster target changed after display frame start"
+            }
+            color
+        } else {
+            D3D12SceneDisplay.ensureTarget().getColorTexture() as? D3D12GpuTexture
+                ?: error("World frame requires a D3D12 scene display attachment")
+        }
         check(!display.isClosed()) { "World frame display attachment is closed" }
         val displayWidth = display.getWidth(0)
         val displayHeight = display.getHeight(0)
@@ -335,7 +351,7 @@ object VanillaFrameCoordinator {
             check(phaseMachine.begin(identity)) { "Could not begin world frame ${identity.realFrameId}" }
             val inputs = checkNotNull(frameInputs)
             hadWorldFrame = true
-            WorldTransparencyCapture.begin(inputs)
+            if (directRasterTarget == null) WorldTransparencyCapture.begin(inputs)
             if (inputs.settings.reconstructionBackend == MCDR_ABI.SR_BACKEND_DLSS) {
                 DeepLearningSuperSampling.pclFrameBegin()
             }
@@ -402,6 +418,7 @@ object VanillaFrameCoordinator {
 
     @JvmStatic
     fun worldPassCompleted(targets: LevelTargetBundle) {
+        if (directRasterTarget != null) return
         val frame = phaseMachine.identity ?: run {
             D3D12SrMask.invalidateCapture()
             return
@@ -430,13 +447,13 @@ object VanillaFrameCoordinator {
             "World completed out of order: ${phaseMachine.phase}"
         }
         try {
-            WorldTransparencyCapture.seal(inputs)
+            if (directRasterTarget == null) WorldTransparencyCapture.seal(inputs)
             val encoder = checkNotNull(D3D12Device.sharedCommandEncoder())
             D3D12RasterMotion.end(encoder)
             recordNativeFrame { ctx -> VanillaFrameWire.worldReady(ctx, frame) }
             check(phaseMachine.worldReady(frame))
-            ReconstructionFrameInputs.capture(encoder, Minecraft.getInstance())
-            D3D12ShadingRateImage.captureWorldDepth(encoder)
+            if (directRasterTarget == null) ReconstructionFrameInputs.capture(encoder, Minecraft.getInstance())
+            else D3D12ShadingRateImage.captureWorldDepth(encoder)
             commitWorldRender()
             check(phaseMachine.worldPostStarted(frame))
             D3D12SceneDisplay.prepareWorldOutput(inputs)
@@ -575,6 +592,7 @@ object VanillaFrameCoordinator {
     }
 
     private fun clearDisplayRecording() {
+        directRasterTarget = null
         D3D12SrMask.invalidateCapture()
         D3D12GUISplit.discardFrame()
         D3D12SceneDisplay.discardFrame()

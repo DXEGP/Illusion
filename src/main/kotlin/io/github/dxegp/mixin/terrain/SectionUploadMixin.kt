@@ -47,7 +47,13 @@ abstract class SectionUploadTargetMixin : TerrainSectionTarget {
 
     override val terrainDispatcher get() = (`this$0` as TerrainGeometryExtractionSource).terrainGeometryDispatcher
     override fun currentTerrainMesh() = getSectionMesh()
-    override fun publishTerrainMesh(mesh: SectionMesh) = releaseSectionMesh(setSectionMesh(mesh))
+    override fun publishTerrainMesh(mesh: SectionMesh) {
+        val previous = setSectionMesh(mesh)
+        if (previous !== CompiledSectionMesh.UNCOMPILED && previous !== CompiledSectionMesh.EMPTY) {
+            releaseSectionMesh(previous)
+        }
+    }
+
     override fun discardTerrainMesh(mesh: SectionMesh) = releaseSectionMesh(mesh)
 }
 

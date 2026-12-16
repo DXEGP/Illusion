@@ -67,6 +67,12 @@ object D3D12Temporal {
     private var frameIndex: Long = 0L
     internal var renderFrameTimeNanos: Long = Long.MIN_VALUE
         private set
+    @Volatile
+    internal var captureEntityMotion = false
+        private set
+    @Volatile
+    internal var captureParticleMotion = false
+        private set
     private var recordedProjection: RecordedLevelProjection? = null
     private var pendingProjection: PendingLevelProjection? = null
     private var uploadJitterX: Double = 0.0
@@ -85,6 +91,8 @@ object D3D12Temporal {
     @Synchronized
     internal fun beginRenderFrame(timeNanos: Long) {
         renderFrameTimeNanos = timeNanos
+        captureEntityMotion = isActive()
+        captureParticleMotion = captureEntityMotion && D3D12Velocity.isActive()
         recordedProjection = null
         pendingProjection = null
     }
@@ -304,7 +312,7 @@ object D3D12Temporal {
         frameIndex++
         D3D12Velocity.beginFrame()
         D3D12ObjectMotion.beginFrame()
-        D3D12ObjectMotion.harvestVisible()
+        if (captureEntityMotion) D3D12ObjectMotion.harvestVisible()
     }
 
     /**
@@ -451,10 +459,7 @@ object D3D12Temporal {
      * [CAPTURE_UNIFORMS_BY_READBACK] stays false.
      */
     fun captureUniform(name: String, value: GpuBufferSlice) {
-        if (!isActive()) {
-            return
-        }
-        if (CAPTURE_UNIFORMS_BY_READBACK) {
+        if (CAPTURE_UNIFORMS_BY_READBACK && isActive()) {
             captureUniformByReadback(name, value)
         }
     }

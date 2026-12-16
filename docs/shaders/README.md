@@ -96,11 +96,13 @@ VS/PS 和生成的 MS/AS 均由 DXC 产生 SM6.9 DXIL，具体地形执行约束
 
 `VanillaPipelineCompiler` 的 source cache 按真实 source identity、generation、id/stage/defines 保存模块，pipeline cache 保存普通与 flipY 变体。重载 token 校验所属 compiler，新代际撤销旧 pending；缓存与 frontend 各持独立租约，成功发布才更换活动缓存。设备只通过中立 compiler 接口转交 SPI 调用。
 
-启动时，安装原版 fallback cache 前先提交 GUI 与 GUI_TEXTURED 两种方向的编译，有 Tracy 时也提交 TRACY_BLIT。已发布资源上的新管线在原版前端反射开始前提交 normal 与 flipY。其它缓存未命中进入 `illusion-pipeline-compile`。按管线、方向和实际源码的身份合并同一请求。原版 `PipelineCache.get` 或 `setPipeline` 立即需要一个尚未完成的 PSO 时，可以在锁外等待该任务。
+启动时，安装原版 fallback cache 前先提交 GUI 与 GUI_TEXTURED 两种方向的编译，有 Tracy 时也提交 TRACY_BLIT。已发布资源上的新管线在原版前端反射开始前提交 `ORIGINAL`，翻转方向在实际使用时请求。其它缓存未命中进入 `illusion-pipeline-compile`。按管线、方向和实际源码的身份合并同一请求。原版 `PipelineCache.get` 或 `setPipeline` 立即需要一个尚未完成的 PSO 时，可以在锁外等待该任务。
 
-`beginPipelineReload` 在渲染线程收集清单。GUI、字体和标题全景管线的两种方向交给 2 个 worker，Tracy 可用时还编译 `TRACY_BLIT`。原版重载只等待这份前端清单，`finishCompile` 取已准备好的结果，必需管线失败沿用原版报告。`publishPipelineReload` 在渲染线程一次性安装。准备期间绘制继续使用已发布缓存，撤销后关闭已建的管线，后台准备与原版前端都退出后才关闭源码。
+`beginPipelineReload` 在渲染线程收集清单。GUI、字体、标题全景、Mojang 标志和两条图集动画管线的两种方向交给 2 个 worker，Tracy 可用时还编译 `TRACY_BLIT`。原版重载只等待这份前端清单，`finishCompile` 取已准备好的结果，必需管线失败沿用原版报告。`publishPipelineReload` 在渲染线程一次性安装。准备期间绘制继续使用已发布缓存，撤销后关闭已建的管线，后台准备与原版前端都退出后才关闭源码。
 
-新缓存发布后，世界、模组和其它管线逐条在 `illusion-pipeline-prewarm-worker` 上预热。按需编译用独立线程池，同一管线、方向和源码共享在途任务。后台失败写日志，实际绘制仍可按需请求该管线。`warmupProgress()` 返回当前预热已处理和总管线数，两种方向都处理后才计一条。开始新重载、关闭源码或完成预热时清空进度。设备关闭须等编译线程退出后才能销毁 native 设备。
+新缓存发布后，两个 `illusion-pipeline-prewarm-worker` 并行转换 `ORIGINAL` 方向的着色器。渲染线程在 `worldEntryPipelines` 按设备的间接绘制能力和客户端的多重绘制、透明、线框与云选项选取首屏地形、云和粒子管线，同时准备 GUI 合成、世界输出、天空、常用实体和 HUD。世界集合也通过同一对 worker 预先执行原版 `PipelineBuilder`。按管线身份和当前发布源码交出一次 `Pending`，由首次调用方执行 `finishCompile` 取得租约并写入原版缓存。重载换代和源码退休时丢弃未领取的结果，关闭前端设备时在编译器锁外等在途前端任务结束。`warmupProgress()` 仅统计这份集合中的待预热管线。集合处理完成时清空进度。菜单空闲时按批继续准备其他管线，首次请求绘制世界后只完成当前批和余下的首屏管线，后续未命中按需编译。新重载和关闭源码也清空相应进度。
+
+按需编译用独立线程池，同一管线、方向和源码共享在途任务。DXC 和 native PSO 创建由 `nativeCreation` 保护。变体资格检查和运动着色器生成在锁外执行，仅有基础 PSO 时只获取一次创建锁。后台失败写日志，实际绘制仍可按需请求该管线。设备关闭须等编译线程退出后才能销毁 native 设备。
 
 D3D12 在世界加载界面预热期间继续提取区块、安排编译、上传并更新遮挡图，玩家所在区块可照常报告 ready。该帧只绘制 GUI；预热完成后恢复世界绘制。
 

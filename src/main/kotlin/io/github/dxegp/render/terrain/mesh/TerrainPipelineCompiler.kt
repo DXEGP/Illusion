@@ -154,7 +154,8 @@ internal object TerrainPipelineCompiler {
                 uniformRegisters, 512L * 1024 * 1024, reduceDepth, candidateLayout)
             check(program != 0L) { "Terrain Work Graph creation failed: ${MCDR_ABI.D3D12LastError()}" }
             val visibility = source.uniforms?.let { D3D12TerrainVisibilityProgram(it, backfaceCull, useDepthPyramid) }
-            result.attachTerrainVariants(D3D12TerrainProgram(program, batchSlots, bindings, visibility, candidateLayout),
+            result.attachTerrainVariants(D3D12TerrainProgram(info.location.toString(), program, batchSlots, bindings,
+                visibility, candidateLayout),
                 variants, motionVariants)
         } catch (failure: Throwable) {
             for (pipeline in variants.values + motionVariants.values)

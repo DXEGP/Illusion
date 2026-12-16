@@ -10,9 +10,11 @@ internal data class D3D12TerrainVisibilityProgram(
     val uniforms: List<D3D12TerrainVisibilityUniform>,
     val backfaceCull: Boolean,
     val depthPyramid: Boolean,
-)
+) {
+    val bindings = uniforms.map { it.binding }.distinct()
+}
 
-internal class D3D12TerrainProgram(val handle: Long, val pageLimit: Int, val bindings: MCDR_ABI.TerrainGraphBindings,
+internal class D3D12TerrainProgram(val location: String, val handle: Long, val pageLimit: Int, val bindings: MCDR_ABI.TerrainGraphBindings,
     val visibility: D3D12TerrainVisibilityProgram?, val candidateLayout: MCDR_ABI.TerrainCandidateLayout)
 class D3D12CompiledRenderPipeline(
     private val info: RenderPipeline,

@@ -22,12 +22,14 @@ internal class D3D12TerrainVertexBuffer(private val layerLabel: String, private 
     private val uploadEncoder: (StagingBuffer.Uploader) -> CommandEncoder) :
     UberGpuBuffer<SectionMesh>(layerLabel, GpuBuffer.USAGE_VERTEX, pageSize, alignment, staging), TerrainGeometryAllocationOwner {
     private inner class Pages {
-        val pages = D3D12TerrainVertexPages(pageSize.toLong(), alignment, lock)
-        val originals = D3D12TerrainVertexPages(4L * 1024 * 1024, alignment, lock, pages.leases,
-            D3D12TerrainVertexPages.RangeReuse.FRESH_CPU_WRITES, growthPageBytes = 16L * 1024 * 1024,
+        private val initialBytes = minOf(pageSize.toLong(), 4L * 1024 * 1024)
+        private val growthBytes = minOf(pageSize.toLong(), 16L * 1024 * 1024)
+        val pages = D3D12TerrainVertexPages(initialBytes, alignment, lock, growthPageBytes = growthBytes)
+        val originals = D3D12TerrainVertexPages(initialBytes, alignment, lock, pages.leases,
+            D3D12TerrainVertexPages.RangeReuse.FRESH_CPU_WRITES, growthPageBytes = growthBytes,
             indexedExposure = pages.indexedExposure)
-        val compactPages = D3D12TerrainVertexPages(4L * 1024 * 1024, D3D12CompactTerrainVertex.STRIDE, lock,
-            growthPageBytes = 16L * 1024 * 1024,
+        val compactPages = D3D12TerrainVertexPages(initialBytes, D3D12CompactTerrainVertex.STRIDE, lock,
+            growthPageBytes = growthBytes,
             residentLayer = layer.takeIf { (D3D12AdapterInfo.current?.resourceBindingTier ?: 0) >= 3 })
     }
 
@@ -52,6 +54,8 @@ internal class D3D12TerrainVertexBuffer(private val layerLabel: String, private 
         var compact: D3D12TerrainVertexPages.Reservation? = null
     }
 
+    val indexedExposureRevision get() = pages.indexedExposure.revision
+    val residentRevision get() = compactPages.publicationRevision + indexedExposureRevision
     override val terrainGeometryAllocations get() = pages.leases
     override val terrainGeometryBufferUsage get() = GpuBuffer.USAGE_VERTEX
 
@@ -72,7 +76,7 @@ internal class D3D12TerrainVertexBuffer(private val layerLabel: String, private 
         val geometry = (allocationKey as? D3D12SectionGeometryOwner)?.d3d12Geometry?.snapshot(layer)
         val stageMapped = geometry?.compactUpload != null && D3D12Settings.meshTerrain && !layer.translucent() &&
             allocationKey.getSectionDraw(layer)?.hasCustomIndexBuffer() == false && producer == Producer.WORKER &&
-            originals.allocation(allocationKey) == null && pages.allocation(allocationKey) == null &&
+            originals.publishedAllocation(allocationKey) == null && pages.publishedAllocation(allocationKey) == null &&
             allocationKey !in staged && allocationKey !in uploading
         val byteLength = buffer.remaining().toLong()
         if (stageMapped && pendingOriginalBytes > 0 && pendingOriginalBytes + byteLength > pageSize) return@withLock false
@@ -113,6 +117,8 @@ internal class D3D12TerrainVertexBuffer(private val layerLabel: String, private 
         var detached = false
         var moved = false
         var grew = false
+        val indexedWrites = if (entries.isEmpty()) null else ArrayList<TerrainGeometryAllocations.Allocation>(entries.size)
+        val compactWrites = if (entries.isEmpty()) null else ArrayList<TerrainGeometryAllocations.Allocation>(entries.size)
         try {
             for (entry in entries) {
                 entry.indexed = entry.pending.source?.let { pages.reserve(it.size(), ::createOriginalPage) }
@@ -123,6 +129,8 @@ internal class D3D12TerrainVertexBuffer(private val layerLabel: String, private 
                                 D3D12GpuBuffer.USAGE_TERRAIN_RAW_SRV, capacity) as D3D12GpuBuffer
                     }
                 }
+                entry.indexed?.let { checkNotNull(indexedWrites).add(it.allocation) }
+                entry.compact?.let { checkNotNull(compactWrites).add(it.allocation) }
                 grew = grew || entry.indexed?.grew == true || entry.compact?.grew == true
             }
             uploading.putAll(staged)
@@ -134,9 +142,12 @@ internal class D3D12TerrainVertexBuffer(private val layerLabel: String, private 
                 repeat(holds) { lock.unlock() }
                 try {
                     memory.beginTerrainCopies(entries.size)
-                    for (entry in entries) {
-                        entry.indexed?.allocation?.let { memory.retainUploadDestination(it, it::retainRead) }
-                        entry.compact?.allocation?.let { memory.retainUploadDestination(it, it::retainRead) }
+                    // The submitted groups own these frozen lists through cancellation or fence completion.
+                    if (!indexedWrites.isNullOrEmpty()) {
+                        memory.retainUploadDestination(indexedWrites) { pages.leases.retainGroup(indexedWrites) }
+                    }
+                    if (!compactWrites.isNullOrEmpty()) {
+                        memory.retainUploadDestination(compactWrites) { compactPages.leases.retainGroup(compactWrites) }
                     }
                     relocation?.let {
                         val source = it.source.allocation
@@ -149,8 +160,9 @@ internal class D3D12TerrainVertexBuffer(private val layerLabel: String, private 
                             uploader.copyTo(checkNotNull(entry.pending.source), destination.buffer, destination.offset)
                         }
                         entry.compact?.allocation?.let { destination ->
-                            encoder.writeToBuffer(destination.buffer.slice(destination.offset, destination.byteLength),
-                                checkNotNull(entry.compactData).duplicate())
+                            val bytes = checkNotNull(entry.compactData)
+                            check(bytes.remaining().toLong() == destination.byteLength)
+                            check(memory.stageTerrainCopy(destination.buffer.slice(destination.offset, destination.byteLength), bytes))
                         }
                     }
                     if (relocation != null) {
@@ -188,7 +200,7 @@ internal class D3D12TerrainVertexBuffer(private val layerLabel: String, private 
                     entry.indexed = null
                     originals.retire(mesh)
                 }
-                entry.geometry?.compactUpload = null
+                entry.geometry?.finishUpload()
                 pending.uploaded()
             }
             if (relocation != null && !closed && relocation.mesh !in staged &&
@@ -223,7 +235,7 @@ internal class D3D12TerrainVertexBuffer(private val layerLabel: String, private 
 
     // SectionRenderDispatcher also exposes the published slice to callers holding its lock on a worker.
     override fun getAllocation(allocationKey: SectionMesh): TlsfAllocator.Allocation? = lock.withLock {
-        pages.allocation(allocationKey) ?: originals.allocation(allocationKey)
+        pages.publishedAllocation(allocationKey)?.allocation ?: originals.publishedAllocation(allocationKey)?.allocation
     }
 
     override fun getGpuBuffer(allocation: TlsfAllocator.Allocation): GpuBuffer = pages.exposeIndexedBuffer(allocation)
@@ -235,13 +247,13 @@ internal class D3D12TerrainVertexBuffer(private val layerLabel: String, private 
         return compact
     }
 
-    fun captureResident(mesh: SectionMesh, draw: SectionMesh.SectionDraw, sectionNode: Long, fade: Float,
-        extraction: D3D12MeshDrawCapture.ResidentExtraction): Boolean {
-        val geometry = (mesh as? D3D12SectionGeometryOwner)?.d3d12Geometry ?: return false
-        if (geometry.sectionNode != sectionNode || geometry.snapshot(layer)?.indexCount != draw.indexCount()) return false
-        val compact = compactAllocation(mesh) ?: return false
-        val region = compactPages.regionPage(compact) ?: return false
-        return extraction.add(region, compact, fade)
+    fun residentAllocation(mesh: SectionMesh, draw: SectionMesh.SectionDraw, sectionNode: Long): TerrainGeometryAllocations.Allocation? {
+        val geometry = (mesh as? D3D12SectionGeometryOwner)?.d3d12Geometry ?: return null
+        if (geometry.sectionNode != sectionNode) return null
+        val compact = compactAllocation(mesh) ?: return null
+        val resident = compact.residentDraw ?: return null
+        if (resident.geometry.indexCount != draw.indexCount() || resident.geometry !== geometry.snapshot(layer)) return null
+        return compact
     }
 
     override fun removeAllocation(allocationKey: SectionMesh) = lock.withLock {

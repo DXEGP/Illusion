@@ -29,9 +29,12 @@ internal object FrameWireLayout {
         val yaw = layout.byteOffset(groupElement("yaw"))
         val pitch = layout.byteOffset(groupElement("pitch"))
         val originSize = layout.select(groupElement("origin")).byteSize()
-        val projectionSize = layout.select(groupElement("projection")).byteSize()
-        val rasterProjectionSize = layout.select(groupElement("rasterProjection")).byteSize()
-        val viewRotationSize = layout.select(groupElement("viewRotation")).byteSize()
+
+        init {
+            val bytes = VanillaCamera.MATRIX_SIZE * MCDRLayout.F32.byteSize()
+            check(rasterProjection == projection + bytes && viewRotation == rasterProjection + bytes &&
+                nearPlane == viewRotation + bytes) { "Raster camera matrices must be contiguous" }
+        }
     }
 
     object Binding {

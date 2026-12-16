@@ -22,12 +22,6 @@ internal data class VanillaFrameIdentity(
     val height: Int,
 )
 
-internal data class VanillaWorldTargetHandles(
-    val colorHandle: Long,
-    val depthHandle: Long,
-    val resourceVersion: Long,
-)
-
 internal data class VanillaPassInput(
     val identity: VanillaFrameIdentity,
     val passId: Int,

@@ -14,6 +14,7 @@ import com.mojang.renderpearl.api.commands.RenderPass.RenderArea
 import com.mojang.renderpearl.backend.api.RenderPassBackend
 import com.mojang.renderpearl.api.textures.GpuSampler
 import com.mojang.renderpearl.api.textures.GpuTextureView
+import com.mojang.renderpearl.util.TextureViewAndSampler
 import io.github.dxegp.d3d12.ffi.MCDR_ABI
 import io.github.dxegp.d3d12.device.D3D12Device
 import io.github.dxegp.d3d12.resource.D3D12GpuBuffer
@@ -28,7 +29,7 @@ import org.slf4j.Logger
 import org.slf4j.LoggerFactory
 import java.nio.ByteBuffer
 import java.nio.IntBuffer
-import java.util.*
+import it.unimi.dsi.fastutil.objects.Object2ObjectArrayMap
 import java.util.function.Supplier
 import io.github.dxegp.d3d12.command.D3D12RenderPassCommands.DrawKind
 
@@ -61,14 +62,12 @@ class D3D12RenderPassBackend internal constructor(
     private var lastVertexStride = 0
 
     /** stride 只能从管线推导，故先绑顶点缓冲时必须挂起等 [setPipeline] 落实；抛异常会让加载屏整条 draw 被吞掉。 */
-    private val pendingVertexBuffers = LinkedHashMap<Int, GpuBufferSlice>()
+    private var pendingVertexBuffers: LinkedHashMap<Int, GpuBufferSlice>? = null
 
     private var pipeline: D3D12CompiledRenderPipeline? = null
     private var anyDescriptorDirty = false
     private var constantSnapshot: ByteBuffer? = null
-    private val bindingPackets = IdentityHashMap<D3D12CompiledRenderPipeline, D3D12BindingPacket>()
-    private val motionBindingPackets =
-        IdentityHashMap<D3D12CompiledRenderPipeline, D3D12BindingPacket>()
+    private var motionPacket: D3D12BindingPacket? = null
     private var motionBindings: D3D12MotionBindings? = null
     private enum class RasterTopology { PIPELINE, LINE_QUAD }
     private var rasterTopology = RasterTopology.PIPELINE
@@ -78,23 +77,20 @@ class D3D12RenderPassBackend internal constructor(
         policy.setViewport(areaX(), areaY(), areaWidth(), areaHeight())
     }
 
-    private var multiDrawPackedScratch = IntArray(0)
-    private var multiDrawFirstScratch = IntArray(0)
-    private var multiDrawCountScratch = IntArray(0)
-    private var multiDrawBaseScratch = IntArray(0)
-    private var motionOverrideBuffers = LongArray(0)
-    private var motionOverrideOffsets = LongArray(0)
-    private var motionOverrideLengths = LongArray(0)
+    private var multiDrawPackedScratch = EMPTY_INTS
+    private var multiDrawFirstScratch = EMPTY_INTS
+    private var multiDrawCountScratch = EMPTY_INTS
+    private var multiDrawBaseScratch = EMPTY_INTS
+    private var motionOverrideBuffers = EMPTY_LONGS
+    private var motionOverrideOffsets = EMPTY_LONGS
+    private var motionOverrideLengths = EMPTY_LONGS
 
     /** 当前管线的 uniform 名字表（顺序 = CreateInfo.uniforms，非 layouts 展平顺序）。 */
     private var uniformNames: List<String> = emptyList()
     private var currentIndexType: IndexType? = null
     private var currentIndexBuffer: GpuBuffer? = null
-    private val uniforms: MutableMap<String, GpuBufferSlice> = HashMap()
-
-    private val textures: MutableMap<String, TextureViewAndSampler> = HashMap()
-
-    private data class TextureViewAndSampler(val view: D3D12GpuTextureView, val sampler: D3D12GpuSampler)
+    private val uniforms = Object2ObjectArrayMap<String, GpuBufferSlice>()
+    private val textures = Object2ObjectArrayMap<String, TextureViewAndSampler>()
 
     /** 当前管线的 location 字符串（如 minecraft:pipeline/animate_sprite_blit）。 */
     fun pipelineLocation(): String? {
@@ -172,6 +168,7 @@ class D3D12RenderPassBackend internal constructor(
             this.pipeline?.info()?.pushConstantSize() != compiled.info().pushConstantSize()) {
             constantSnapshot = null
         }
+        if (this.pipeline !== compiled) motionPacket = null
         this.pipeline = compiled
         motionBindings = null
 
@@ -188,12 +185,11 @@ class D3D12RenderPassBackend internal constructor(
         val useDepth = this.hasDepth && pipelineHasDepth
         route = policy.selectPipeline(compiled)
         commands.retainPipeline(compiled)
-        commands.pipeline(compiled.handle(), useDepth)
+        bindRasterPipeline(compiled, useDepth)
         policy.setVertexInput(lastVertexBuffer, lastVertexSliceOffset)
-        if (this.pendingVertexBuffers.isNotEmpty()) {
+        pendingVertexBuffers?.let { pending ->
             val formatBindings = compiled.info().vertexFormatBindings
-            val pending = this.pendingVertexBuffers.entries.map { it.key to it.value }
-            this.pendingVertexBuffers.clear()
+            pendingVertexBuffers = null
             for ((slot, value) in pending) {
                 val stride = formatBindings.getOrNull(slot)?.vertexSize ?: 0
                 if (stride == 0) {
@@ -205,6 +201,12 @@ class D3D12RenderPassBackend internal constructor(
                 this.applyVertexBuffer(slot, value, stride)
             }
         }
+    }
+
+    private fun bindRasterPipeline(compiled: D3D12CompiledRenderPipeline, useDepth: Boolean) {
+        if (route == D3D12RasterRoute.TERRAIN_WORK_GRAPH && rasterMotionTarget == 0L)
+            commands.deferTerrainRaster(compiled.handle(), useDepth)
+        else commands.pipeline(compiled.handle(), useDepth)
     }
 
     /** 把回调进来的 uniform 下标记翻回名字（本类内部按名字绑定描述符，与 native `pushDescriptors` 契约一致）。 */
@@ -220,14 +222,9 @@ class D3D12RenderPassBackend internal constructor(
                 val texture = this.textures.remove(name)
                 val uniform = this.uniforms.remove(name)
                 if (texture == null && uniform == null) return
-                updateBindingPackets { packet ->
-                    packet.setUniform(name, null)
-                    packet.setTexture(name, null)
-                }
                 this.anyDescriptorDirty = true
             }
-            is com.mojang.renderpearl.util.TextureViewAndSampler ->
-                this.bindTexture(name, value.view(), value.sampler())
+            is TextureViewAndSampler -> bindTexture(name, value)
             is GpuBufferSlice -> this.setUniformByName(name, value)
             is GpuBuffer -> this.setUniformByName(name, value.slice())
             else -> throw IllegalArgumentException(
@@ -247,22 +244,21 @@ class D3D12RenderPassBackend internal constructor(
         constantSnapshot = snapshot
     }
 
-    private fun bindTexture(name: String, textureView: GpuTextureView?, sampler: GpuSampler?) {
+    private fun bindTexture(name: String, value: TextureViewAndSampler) {
+        val textureView: GpuTextureView? = value.view()
+        val sampler: GpuSampler? = value.sampler()
         if (textureView == null || sampler == null) {
             if (textureView != null || sampler != null) {
                 throw IllegalArgumentException("Both texture and sampler must be null or non-null")
             }
             if (this.textures.remove(name) == null) return
-            updateBindingPackets { it.setTexture(name, null) }
             this.anyDescriptorDirty = true
             return
         }
         val previous = textures[name]
-        if (previous?.view === textureView && previous.sampler === sampler && !textureView.isClosed) return
-        this.textures[name] = TextureViewAndSampler(
-            textureView as D3D12GpuTextureView, sampler as D3D12GpuSampler
-        )
-        updateBindingPackets { it.setTexture(name, textureView) }
+        if (previous?.view() === textureView && previous.sampler() === sampler && !textureView.isClosed) return
+        require(textureView is D3D12GpuTextureView && sampler is D3D12GpuSampler)
+        textures[name] = value
         this.anyDescriptorDirty = true
     }
 
@@ -274,13 +270,7 @@ class D3D12RenderPassBackend internal constructor(
         if (previous != null && previous.buffer() === value.buffer() && previous.offset() == value.offset() &&
             previous.length() == value.length() && !value.buffer().isClosed) return
         this.uniforms[name] = value
-        updateBindingPackets { it.setUniform(name, value) }
         this.anyDescriptorDirty = true
-    }
-
-    private inline fun updateBindingPackets(update: (D3D12BindingPacket) -> Unit) {
-        for (packet in bindingPackets.values) update(packet)
-        for (packet in motionBindingPackets.values) update(packet)
     }
 
     private fun packedMultiDrawParameters(size: Int): IntArray {
@@ -336,7 +326,6 @@ class D3D12RenderPassBackend internal constructor(
         }
     }
 
-    /** 镜像官方 pushDescriptors：把当前 uniform/texture 写入原生瞬时描述符堆并绑定 root table。 */
     private fun pushDescriptors() {
         val packet = prepareDescriptors() ?: return
         commands.descriptors(packet)
@@ -358,24 +347,9 @@ class D3D12RenderPassBackend internal constructor(
             return null
         }
         val motion = motionBindings
-        val packet = if (motion != null) {
-            motionBindingPackets.getOrPut(pipeline) {
-                D3D12BindingPacket(pipeline.motionBindingLayout(D3D12MotionBindings.PARAMETER_NAME, D3D12MotionBindings.HISTORY_NAME)).also { created ->
-                    for ((name, value) in uniforms) created.setUniform(name, value)
-                    for ((name, value) in textures) created.setTexture(name, value.view)
-                }
-            }
-        } else {
-            bindingPackets.getOrPut(pipeline) {
-                D3D12BindingPacket(pipeline.bindingLayout).also { created ->
-                    for ((name, value) in uniforms) created.setUniform(name, value)
-                    for ((name, value) in textures) created.setTexture(name, value.view)
-                }
-            }
-        }
-        if (motion != null) {
-            packet.setUniform(D3D12MotionBindings.PARAMETER_NAME, motion.parameters)
-            packet.setUniform(D3D12MotionBindings.HISTORY_NAME, motion.history)
+        val packet = if (motion == null) commands.bindingPacket(pipeline.bindingLayout) else {
+            motionPacket ?: commands.bindingPacket(pipeline.motionBindingLayout(
+                D3D12MotionBindings.PARAMETER_NAME, D3D12MotionBindings.HISTORY_NAME)).also { motionPacket = it }
         }
         val bindings = packet.entries
         val count = bindings.size
@@ -391,14 +365,21 @@ class D3D12RenderPassBackend internal constructor(
             val entry = bindings[i]
             when (entry.type) {
                 D3D12BindGroupEntry.Type.UNIFORM_BUFFER, D3D12BindGroupEntry.Type.TEXEL_BUFFER -> {
-                    val value = requireUniform(packet, i)
-                    val buffer = value.buffer()
-                    buffers[i] = (buffer as D3D12GpuBuffer).handle()
+                    val name = entry.name
+                    val value = when {
+                        motion == null -> uniforms[name]
+                        name == D3D12MotionBindings.PARAMETER_NAME -> motion.parameters
+                        name == D3D12MotionBindings.HISTORY_NAME -> motion.history
+                        else -> uniforms[name]
+                    } ?: throw IllegalStateException("Uniform '$name' was not set before core")
+                    val buffer = value.buffer() as D3D12GpuBuffer
+                    check(!buffer.isClosed) { "Uniform '$name' buffer is closed" }
+                    buffers[i] = buffer.handle()
                     offsets[i] = value.offset()
                     lengths[i] = value.length()
                 }
                 D3D12BindGroupEntry.Type.SAMPLED_IMAGE -> {
-                    val texture = packet.textureValues[i]
+                    val texture = textures[entry.name]?.view() as? D3D12GpuTextureView
                         ?: throw IllegalStateException("Texture '${entry.name}' was not bound before core")
                     if (texture.isClosed) {
                         throw IllegalStateException("Texture '${entry.name}' is closed")
@@ -460,14 +441,6 @@ class D3D12RenderPassBackend internal constructor(
         }
     }
 
-    private fun requireUniform(packet: D3D12BindingPacket, slot: Int): GpuBufferSlice {
-        val name = packet.entries[slot].name
-        val value = packet.uniformValues[slot] ?: throw IllegalStateException("Uniform '${name}' was not set before core")
-        val buffer = value.buffer()
-        if (buffer.isClosed) throw IllegalStateException("Uniform '${name}' buffer is closed")
-        return value
-    }
-
     override fun enableScissor(x: Int, y: Int, width: Int, height: Int) {
         val scissorY = if (this.flipY) y else this.outputHeight - y - height
         commands.scissor(x, scissorY, width, height)
@@ -487,7 +460,7 @@ class D3D12RenderPassBackend internal constructor(
                 lastVertexStride = 0
                 policy.setVertexInput(null, -1L)
             }
-            pendingVertexBuffers.remove(slot)
+            pendingVertexBuffers?.remove(slot)
             return
         }
 
@@ -509,7 +482,8 @@ class D3D12RenderPassBackend internal constructor(
             }
         }
         if (stride == 0) {
-            this.pendingVertexBuffers[slot] = vertexBuffer
+            val pending = pendingVertexBuffers ?: LinkedHashMap<Int, GpuBufferSlice>().also { pendingVertexBuffers = it }
+            pending[slot] = vertexBuffer
             if (slot == 0) policy.setVertexInput(buffer, vertexBuffer.offset())
             return
         }
@@ -540,6 +514,8 @@ class D3D12RenderPassBackend internal constructor(
     }
 
     companion object {
+        private val EMPTY_INTS = IntArray(0)
+        private val EMPTY_LONGS = LongArray(0)
         private val LOGGER: Logger = LoggerFactory.getLogger("dxrmc")
 
         private const val USAGE_VERTEX = 0x20
@@ -678,7 +654,7 @@ class D3D12RenderPassBackend internal constructor(
         val compiled = checkNotNull(pipeline) { "No terrain pipeline bound" }
         val useDepth = hasDepth && compiled.info().depthStencilState != null
         val motionTarget = if (!flipY && hasDepth) rasterMotionTarget else 0L
-        commands.flush()
+        commands.flushBeforeTerrain()
         val scope = terrainLayerSerial.incrementAndGet()
         var meshPipeline = 0L
         var failure: Throwable? = null
@@ -688,14 +664,9 @@ class D3D12RenderPassBackend internal constructor(
                 record {
                     if (meshPipeline != pipeline) anyDescriptorDirty = true
                     meshPipeline = pipeline
-                    check(MCDR_ABI.D3D12SetPipeline(ctx, pipeline, useDepth)) {
-                        "Terrain pipeline bind failed: ${MCDR_ABI.D3D12LastError()}"
-                    }
+                    commands.pipeline(pipeline, useDepth)
                     pushDescriptors()
-                    commands.flush()
-                    check(prepared.draw(ctx)) {
-                        "Terrain indirect draw failed: ${MCDR_ABI.D3D12LastError()}"
-                    }
+                    prepared.draw(ctx, commands)
                 }
             }
         } catch (drawFailure: Throwable) {
@@ -704,9 +675,7 @@ class D3D12RenderPassBackend internal constructor(
         } finally {
             anyDescriptorDirty = true
             try {
-                check(MCDR_ABI.D3D12SetPipeline(ctx, compiled.handle(), useDepth)) {
-                    "Terrain pipeline restore failed: ${MCDR_ABI.D3D12LastError()}"
-                }
+                bindRasterPipeline(compiled, useDepth)
             } catch (cleanup: Throwable) {
                 if (failure == null) throw cleanup else failure.addSuppressed(cleanup)
             }

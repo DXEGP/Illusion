@@ -85,15 +85,16 @@ struct TerrainRegionRecord {
 struct TerrainRangeRecord {
     uint3 grid : SV_DispatchGrid;
     uint section;
+    uint2 meshlets;
+    float3 sectionBase;
+#ifdef TERRAIN_LAYER_INDIRECT
+    uint vertexBase;
+#endif
 #if defined(TERRAIN_PAGE_TABLE) || defined(TERRAIN_BATCH_SLOTS)
     uint sectionCount;
     uint meshletCapacity;
     uint pageIndex;
 #endif
-};
-struct TerrainMeshletRecord {
-    uint section;
-    uint descriptor;
 };
 
 float3 terrainSectionBase(uint3 block) {
@@ -127,7 +128,6 @@ bool terrainOccluded(float3 lo, float3 hi) {
     uint width = terrainDepth.Load(0);
     if (width == 0u) return false;
     uint2 size = uint2(width, terrainDepth.Load(4));
-    uint pitch = terrainDepth.Load(8);
     float2 uvMin = 1.0, uvMax = 0.0;
     float nearest = 0.0;
     float4x4 transform = mul(TERRAIN_MODEL_VIEW, TERRAIN_PROJECTION);
@@ -143,13 +143,19 @@ bool terrainOccluded(float3 lo, float3 hi) {
     if (any(uvMin < 0) || any(uvMax > 1)) return false;
     uint2 first = uint2(max(floor(uvMin * size) - 1.0, 0.0));
     uint2 last = min(uint2(ceil(uvMax * size) + 1.0), size - 1u);
-    uint offset = 512u;
-    while (any(last - first > 1u)) {
-        offset += pitch * size.y;
-        size = (size + 1u) / 2u;
-        pitch = size.x * 4u;
-        first >>= 1u; last >>= 1u;
+    // At floor(log2(span)) an unaligned interval may still touch three texels.
+    uint2 span = last - first;
+    uint level = firstbithigh(max(1u, max(span.x, span.y)));
+    first >>= level;
+    last >>= level;
+    if (any(last - first > 1u)) {
+        ++level;
+        first >>= 1u;
+        last >>= 1u;
     }
+    uint2 mip = terrainDepth.Load2(16u + level * 8u);
+    uint offset = mip.x;
+    uint pitch = mip.y;
     float farthest = 1.0;
     [unroll] for (uint y = 0; y < 2; ++y) [unroll] for (uint x = 0; x < 2; ++x) {
         uint2 p = uint2(x ? last.x : first.x, y ? last.y : first.y);
@@ -163,20 +169,36 @@ bool terrainOccluded(float3 lo, float3 hi) {
 bool terrainOccluded(float3 lo, float3 hi) { return false; }
 #endif
 
-uint prepareTerrainSection(uint section, ByteAddressBuffer candidates, RWByteAddressBuffer visibleWork,
+#ifndef TERRAIN_LAYER_INDIRECT
+static const uint terrainInstanceStride = 32u;
+#endif
+
+uint prepareTerrainSection(out TerrainRangeRecord range, uint section, ByteAddressBuffer candidates, RWByteAddressBuffer visibleWork,
     uint visibility = 0u, uint candidateStart = 0u, uint visibleStart = 0u) {
+    range = (TerrainRangeRecord)0;
     uint candidate = candidateStart + section * 40u;
     uint4 stream = candidates.Load4(candidate);
     uint4 sectionData = candidates.Load4(candidate + 16u);
 #ifdef TERRAIN_RESIDENT_REGIONS
     sectionData.w = visibility;
 #endif
+    range.section = section;
+    range.meshlets = stream.zw;
+    range.sectionBase = terrainSectionBase(sectionData.xyz);
+#ifdef TERRAIN_LAYER_INDIRECT
+    range.vertexBase = stream.x;
+#else
     visibleWork.Store4(visibleStart + 32u + section * 32u, stream);
     visibleWork.Store4(visibleStart + 48u + section * 32u, sectionData);
+#endif
     if (stream.w != 0u && terrainCullEnabled != 0u && candidates.Load(candidate + 36u) != 0u) {
-        float3 base = terrainSectionBase(sectionData.xyz);
+        float3 base = range.sectionBase;
         if (!terrainFrustum(base, base + 16.0) || terrainOccluded(base, base + 16.0)) return 0u;
     }
+#ifdef TERRAIN_LAYER_INDIRECT
+    if (stream.w != 0u)
+        visibleWork.Store4(visibleStart + 32u + section * terrainInstanceStride, sectionData);
+#endif
     return stream.w;
 }
 
@@ -208,11 +230,11 @@ void SectionEntry(DispatchNodeInputRecord<TerrainEntryRecord> input, uint region
 #ifdef TERRAIN_DIRECT_HEAP
         && fadeHeaderBytes <= membershipBytes
         && entry.sectionCount * 40u + (region + 1u) * 32u <= slices.lengths.x
-        && 32u + entry.sectionCount * 32u + entry.meshletCapacity * 8u <= slices.lengths.w
+        && 32u + entry.sectionCount * terrainInstanceStride + entry.meshletCapacity * 8u <= slices.lengths.w
 #endif
     ) {
 #ifdef TERRAIN_DIRECT_HEAP
-        ByteAddressBuffer membership = ResourceDescriptorHeap[NonUniformResourceIndex(slices.indices.z)];
+        ByteAddressBuffer membership = ResourceDescriptorHeap[slices.indices.z];
 #else
         const uint pageInput = entry.pageIndex * terrainPageInputCount;
         ByteAddressBuffer membership = terrainPageInputs[NonUniformResourceIndex(pageInput + 2u)];
@@ -220,7 +242,7 @@ void SectionEntry(DispatchNodeInputRecord<TerrainEntryRecord> input, uint region
         uint3 members = membership.Load3(membershipStart + region * 12u);
         if (any(members.xy != 0u)) {
 #ifdef TERRAIN_DIRECT_HEAP
-            ByteAddressBuffer candidates = ResourceDescriptorHeap[NonUniformResourceIndex(slices.indices.x)];
+            ByteAddressBuffer candidates = ResourceDescriptorHeap[slices.indices.x];
 #else
             ByteAddressBuffer candidates = terrainPageInputs[NonUniformResourceIndex(pageInput)];
 #endif
@@ -330,6 +352,7 @@ void SectionEntry(DispatchNodeInputRecord<TerrainEntryRecord> input,
     [MaxRecords(64)] [NodeID("MeshletRange")] NodeOutput<TerrainRangeRecord> output) {
     TerrainEntryRecord entry = input.Get();
 #endif
+    TerrainRangeRecord range = (TerrainRangeRecord)0;
     uint count = 0u;
 #ifdef TERRAIN_RESIDENT_REGIONS
     uint mask = lane < 32u ? entry.mask.x : entry.mask.y;
@@ -337,9 +360,9 @@ void SectionEntry(DispatchNodeInputRecord<TerrainEntryRecord> input,
     if (lane < entry.groupCount && (mask & bit) != 0u) {
 #ifdef TERRAIN_DIRECT_HEAP
         TerrainPageMeta slices = loadTerrainPageMeta(entry.pageIndex);
-        ByteAddressBuffer membership = ResourceDescriptorHeap[NonUniformResourceIndex(slices.indices.z)];
-        ByteAddressBuffer candidates = ResourceDescriptorHeap[NonUniformResourceIndex(slices.indices.x)];
-        RWByteAddressBuffer visibleWork = ResourceDescriptorHeap[NonUniformResourceIndex(slices.indices.w)];
+        ByteAddressBuffer membership = ResourceDescriptorHeap[slices.indices.z];
+        ByteAddressBuffer candidates = ResourceDescriptorHeap[slices.indices.x];
+        RWByteAddressBuffer visibleWork = ResourceDescriptorHeap[slices.indices.w];
         const uint candidateStart = slices.offsets.x;
         const uint membershipStart = slices.offsets.z;
         const uint visibleStart = slices.offsets.w;
@@ -354,51 +377,48 @@ void SectionEntry(DispatchNodeInputRecord<TerrainEntryRecord> input,
 #endif
         uint rank = countbits(mask & (bit - 1u)) + (lane < 32u ? 0u : countbits(entry.mask.x));
         uint fade = membership.Load(membershipStart + entry.fadeByteOffset + rank * 4u);
-        count = prepareTerrainSection(section, candidates, visibleWork, fade, candidateStart, visibleStart);
+        count = prepareTerrainSection(range, section, candidates, visibleWork, fade, candidateStart, visibleStart);
     }
 #else
     if (section < entry.sectionCount) {
 #ifdef TERRAIN_PAGE_TABLE
         uint pageIndex = entry.pageIndex;
-        count = prepareTerrainSection(section, terrainPageInputs[NonUniformResourceIndex(pageIndex * terrainPageInputCount)],
+        count = prepareTerrainSection(range, section, terrainPageInputs[NonUniformResourceIndex(pageIndex * terrainPageInputCount)],
             terrainPageVisibility[NonUniformResourceIndex(pageIndex)]);
 #elif TERRAIN_BATCH_SLOTS > 1
         switch (entry.pageIndex) {
-        case 1u: count = prepareTerrainSection(section, terrainCandidates1, terrainVisible1); break;
+        case 1u: count = prepareTerrainSection(range, section, terrainCandidates1, terrainVisible1); break;
 #if TERRAIN_BATCH_SLOTS > 2
-        case 2u: count = prepareTerrainSection(section, terrainCandidates2, terrainVisible2); break;
+        case 2u: count = prepareTerrainSection(range, section, terrainCandidates2, terrainVisible2); break;
 #endif
 #if TERRAIN_BATCH_SLOTS > 3
-        case 3u: count = prepareTerrainSection(section, terrainCandidates3, terrainVisible3); break;
+        case 3u: count = prepareTerrainSection(range, section, terrainCandidates3, terrainVisible3); break;
 #endif
-        default: count = prepareTerrainSection(section, terrainCandidates, terrainVisible); break;
+        default: count = prepareTerrainSection(range, section, terrainCandidates, terrainVisible); break;
         }
 #else
-        count = prepareTerrainSection(section, terrainCandidates, terrainVisible);
+        count = prepareTerrainSection(range, section, terrainCandidates, terrainVisible);
 #endif
     }
 #endif
     ThreadNodeOutputRecords<TerrainRangeRecord> records = output.GetThreadNodeOutputRecords(count != 0u ? 1 : 0);
     if (count != 0u) {
-        records.Get().grid = uint3((count + 63u) / 64u, 1u, 1u);
-        records.Get().section = section;
+        range.grid = uint3((count + 63u) / 64u, 1u, 1u);
 #if defined(TERRAIN_PAGE_TABLE) || defined(TERRAIN_BATCH_SLOTS)
-        records.Get().sectionCount = entry.sectionCount;
-        records.Get().meshletCapacity = entry.meshletCapacity;
-        records.Get().pageIndex = entry.pageIndex;
+        range.sectionCount = entry.sectionCount;
+        range.meshletCapacity = entry.meshletCapacity;
+        range.pageIndex = entry.pageIndex;
 #endif
+        records.Get() = range;
     }
     records.OutputComplete();
 }
 
-bool terrainMeshletVisible(TerrainMeshletRecord meshlet, ByteAddressBuffer candidates, ByteAddressBuffer atlas,
-    uint candidateStart, uint atlasStart) {
-    uint2 bounds = atlas.Load2(atlasStart + meshlet.descriptor * 16u);
+bool terrainMeshletVisible(float3 base, uint2 bounds) {
     uint directions = bounds.y >> 24u;
     bool bounded = (directions & 128u) == 0u;
     bool visible = true;
     if (terrainCullEnabled != 0u && bounded) {
-        float3 base = terrainSectionBase(candidates.Load3(candidateStart + meshlet.section * 40u + 16u));
         float3 minimum = base + float3(bounds.x & 255u, (bounds.x >> 8u) & 255u,
             (bounds.x >> 16u) & 255u) / 15.9375;
         float3 maximum = base + float3(bounds.y & 255u, (bounds.y >> 8u) & 255u,
@@ -417,8 +437,8 @@ bool terrainMeshletVisible(TerrainMeshletRecord meshlet, ByteAddressBuffer candi
     return visible;
 }
 
-void appendTerrainMeshlets(TerrainRangeRecord page, uint dispatchThread, ByteAddressBuffer candidates,
-    ByteAddressBuffer atlas, RWByteAddressBuffer visibleWork, uint candidateStart = 0u, uint atlasStart = 0u,
+void appendTerrainMeshlets(TerrainRangeRecord page, uint dispatchThread,
+    ByteAddressBuffer atlas, RWByteAddressBuffer visibleWork, uint atlasStart = 0u,
     uint visibleStart = 0u, uint atlasCount = 0xFFFFFFFFu) {
     uint section = page.section;
 #if defined(TERRAIN_PAGE_TABLE) || defined(TERRAIN_BATCH_SLOTS)
@@ -428,11 +448,20 @@ void appendTerrainMeshlets(TerrainRangeRecord page, uint dispatchThread, ByteAdd
     uint capacity = terrainCapacity;
     uint sectionCount = terrainSectionCount;
 #endif
-    uint2 range = candidates.Load2(candidateStart + section * 40u + 8u);
-    TerrainMeshletRecord meshlet = {section, range.x + dispatchThread};
+    uint2 range = page.meshlets;
+    uint2 work = uint2(range.x + dispatchThread, section);
     bool visible = false;
-    if (dispatchThread < range.y && range.x < atlasCount && dispatchThread < atlasCount - range.x)
-        visible = terrainMeshletVisible(meshlet, candidates, atlas, candidateStart, atlasStart);
+    if (dispatchThread < range.y && range.x < atlasCount && dispatchThread < atlasCount - range.x) {
+        uint address = atlasStart + work.x * 16u;
+#ifdef TERRAIN_LAYER_INDIRECT
+        uint3 descriptor = atlas.Load3(address);
+        visible = terrainMeshletVisible(page.sectionBase, descriptor.xy) &&
+            descriptor.z <= 0xffffffffu - page.vertexBase && section <= terrainSectionMask;
+        work = uint2(page.vertexBase + descriptor.z, section | (descriptor.x & ~terrainSectionMask));
+#else
+        visible = terrainMeshletVisible(page.sectionBase, atlas.Load2(address));
+#endif
+    }
     uint count = WaveActiveCountBits(visible);
     uint prefix = WavePrefixCountBits(visible);
     uint base = 0u;
@@ -445,8 +474,7 @@ void appendTerrainMeshlets(TerrainRangeRecord page, uint dispatchThread, ByteAdd
     }
     base = WaveReadLaneFirst(base);
     if (visible && base < capacity && prefix < capacity - base)
-        visibleWork.Store2(visibleStart + 32u + sectionCount * 32u + (base + prefix) * 8u,
-            uint2(meshlet.descriptor, section));
+        visibleWork.Store2(visibleStart + 32u + sectionCount * terrainInstanceStride + (base + prefix) * 8u, work);
 }
 
 [Shader("node")]
@@ -457,30 +485,28 @@ void MeshletRange(DispatchNodeInputRecord<TerrainRangeRecord> input, uint dispat
     TerrainRangeRecord page = input.Get();
 #ifdef TERRAIN_DIRECT_HEAP
     TerrainPageMeta slices = loadTerrainPageMeta(page.pageIndex);
-    ByteAddressBuffer candidates = ResourceDescriptorHeap[NonUniformResourceIndex(slices.indices.x)];
-    ByteAddressBuffer atlas = ResourceDescriptorHeap[NonUniformResourceIndex(slices.indices.y)];
-    RWByteAddressBuffer visibleWork = ResourceDescriptorHeap[NonUniformResourceIndex(slices.indices.w)];
-    appendTerrainMeshlets(page, dispatchThread, candidates, atlas, visibleWork, slices.offsets.x, slices.offsets.y,
+    ByteAddressBuffer atlas = ResourceDescriptorHeap[slices.indices.y];
+    RWByteAddressBuffer visibleWork = ResourceDescriptorHeap[slices.indices.w];
+    appendTerrainMeshlets(page, dispatchThread, atlas, visibleWork, slices.offsets.y,
         slices.offsets.w, slices.lengths.y / 16u);
 #elif defined(TERRAIN_PAGE_TABLE)
     uint pageIndex = page.pageIndex;
     uint pageInput = pageIndex * terrainPageInputCount;
-    appendTerrainMeshlets(page, dispatchThread, terrainPageInputs[NonUniformResourceIndex(pageInput)],
-        terrainPageInputs[NonUniformResourceIndex(pageInput + 1u)],
+    appendTerrainMeshlets(page, dispatchThread, terrainPageInputs[NonUniformResourceIndex(pageInput + 1u)],
         terrainPageVisibility[NonUniformResourceIndex(pageIndex)]);
 #elif TERRAIN_BATCH_SLOTS > 1
     // The slot is common to the whole group, including every lane in the visibility prefix sum.
     switch (page.pageIndex) {
-    case 1u: appendTerrainMeshlets(page, dispatchThread, terrainCandidates1, terrainAtlas1, terrainVisible1); break;
+    case 1u: appendTerrainMeshlets(page, dispatchThread, terrainAtlas1, terrainVisible1); break;
 #if TERRAIN_BATCH_SLOTS > 2
-    case 2u: appendTerrainMeshlets(page, dispatchThread, terrainCandidates2, terrainAtlas2, terrainVisible2); break;
+    case 2u: appendTerrainMeshlets(page, dispatchThread, terrainAtlas2, terrainVisible2); break;
 #endif
 #if TERRAIN_BATCH_SLOTS > 3
-    case 3u: appendTerrainMeshlets(page, dispatchThread, terrainCandidates3, terrainAtlas3, terrainVisible3); break;
+    case 3u: appendTerrainMeshlets(page, dispatchThread, terrainAtlas3, terrainVisible3); break;
 #endif
-    default: appendTerrainMeshlets(page, dispatchThread, terrainCandidates, terrainAtlas, terrainVisible); break;
+    default: appendTerrainMeshlets(page, dispatchThread, terrainAtlas, terrainVisible); break;
     }
 #else
-    appendTerrainMeshlets(page, dispatchThread, terrainCandidates, terrainAtlas, terrainVisible);
+    appendTerrainMeshlets(page, dispatchThread, terrainAtlas, terrainVisible);
 #endif
 }

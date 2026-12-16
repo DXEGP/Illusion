@@ -24,7 +24,7 @@ struct SectionDesc {
 };
 #if MESHLET_LAYER_INDIRECT
 @LAYER_METADATA@
-cbuffer TerrainDrawSlice : register(b9) { uint gPageIndex; uint gVisibleBase; };
+cbuffer TerrainDrawSlice : register(b9) { uint gPageIndex; uint gSliceAndCount; };
 #else
 ByteAddressBuffer gSections : register(t15, space0);
 ByteAddressBuffer gMeshlets : register(t16, space0);
@@ -79,8 +79,7 @@ float4 meshReadUNorm8(uint w) {
 uint4 meshReadUInt8(uint w) {
     return uint4(w & 255u, (w >> 8) & 255u, (w >> 16) & 255u, (w >> 24) & 255u);
 }
-float3 compactPosition(ByteAddressBuffer vertices, uint address) {
-    uint2 bits = vertices.Load2(address);
+float3 compactPosition(uint2 bits) {
     uint3 shifts = uint3(0, 10, 20);
     uint3 high = (bits.x >> shifts) & 1023u;
     uint3 low = (bits.y >> shifts) & 1023u;
@@ -91,14 +90,15 @@ float2 compactUV(uint bits) {
     int2 bias = 1 - 2 * int2((packed >> 15) & 1u);
     return float2(int2(packed & 32767u) - bias) / 32768.0;
 }
-#define TERRAIN_INPUT_Position compactPosition(vertices, address)
-#define TERRAIN_INPUT_Color meshReadUNorm8(vertices.Load(address + 8u))
-#define TERRAIN_INPUT_UV0 compactUV(vertices.Load(address + 12u))
+#define TERRAIN_INPUT_Position compactPosition(vertex.xy)
+#define TERRAIN_INPUT_Color meshReadUNorm8(vertex.z)
+#define TERRAIN_INPUT_UV0 compactUV(vertex.w)
 #define TERRAIN_INPUT_UV2 (int2(meshReadUInt8(vertices.Load(address + 16u)).xy) - 8)
 #define TERRAIN_INPUT_ChunkPosition int3(s.chunkX, s.chunkY, s.chunkZ)
 #define TERRAIN_INPUT_ChunkVisibility s.visibility
 
 D3D12VertexInput loadTerrainVertex(ByteAddressBuffer vertices, SectionDesc s, uint address) {
+    uint4 vertex = vertices.Load4(address);
     D3D12VertexInput vin = (D3D12VertexInput)0;
 @DECODE_FIELDS@
     return vin;
@@ -189,7 +189,7 @@ void as_main(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID)
 #if MESHLET_VRS
 struct D3D12MeshPrimitive { uint shadingRate : SV_ShadingRate; };
 #endif
-// 线程组 = 一个 meshlet：前 quadCount*4 线程各解一个顶点，前 quadCount 线程算术写出一个 quad 的两个三角形；不读索引，带 AS 时 meshlet 号来自 payload。
+// 线程组 = 一个 meshlet：前 quadCount*4 线程各解一个顶点，前 primCount 线程各写一个三角形；不读索引，带 AS 时 meshlet 号来自 payload。
 [numthreads(@THREADS@, 1, 1)]
 [outputtopology("triangle")]
 void ms_main(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID,
@@ -202,7 +202,10 @@ void ms_main(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID,
 #endif
              out indices uint3 tris[@MAX_PRIMITIVES@])
 {
-#if MESHLET_VISIBLE_WORK
+#if MESHLET_LAYER_INDIRECT
+    uint localMeshlet = gid.x + gid.y * MESHLET_ROW_WIDTH;
+    uint meshletId = terrainVisibleBase(gSliceAndCount) + localMeshlet;
+#elif MESHLET_VISIBLE_WORK
     uint meshletId = gVisibleBase + gid.x + gid.y * MESHLET_ROW_WIDTH;
 #elif MESHLET_AMPLIFICATION
     uint meshletId = payload.slot[gid.x];
@@ -215,22 +218,23 @@ void ms_main(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID,
 #if MESHLET_LAYER_INDIRECT
     TerrainPageMeta page = loadTerrainPageMeta(gPageIndex);
     ByteAddressBuffer visible = ResourceDescriptorHeap[page.visibleSrv];
-    ByteAddressBuffer atlas = ResourceDescriptorHeap[page.indices.y];
     ByteAddressBuffer vertices = ResourceDescriptorHeap[page.vertexSrv];
     uint vertexBase = page.vertexOffset;
-    if (meshletId < min(visible.Load(page.offsets.w), page.meshletCapacity)) {
+    if (localMeshlet < (gSliceAndCount & terrainSliceCountMask) && meshletId < page.meshletCapacity) {
         uint sectionBase = page.offsets.w + 32u;
-        uint2 work = visible.Load2(sectionBase + page.sectionCount * 32u + meshletId * 8u);
-        if (work.y < page.sectionCount && work.x < page.lengths.y / 16u) {
-            m = loadMeshletDescriptor(atlas, page.offsets.y, work.x, work.y);
-            s = loadSection(visible, sectionBase, m.sectionId);
-            uint vertexCapacity = page.vertexBytes / @STRIDE@u;
-            if (s.vertexBase <= vertexCapacity && m.localVertexOffset <= vertexCapacity - s.vertexBase) {
-                uint available = vertexCapacity - s.vertexBase - m.localVertexOffset;
-                uint candidateQuads = m.packedMin >> 24u;
-                if (candidateQuads <= @QUADS@u && candidateQuads <= available / 4u)
-                    quadCount = candidateQuads;
-            }
+        uint2 work = visible.Load2(sectionBase + page.sectionCount * terrainInstanceStride + meshletId * 8u);
+        uint section = work.y & terrainSectionMask;
+        uint quads = work.y >> terrainQuadShift;
+        uint vertexCapacity = page.vertexBytes / @STRIDE@u;
+        if (section < page.sectionCount && quads <= @QUADS@u && work.x <= vertexCapacity &&
+            quads <= (vertexCapacity - work.x) / 4u) {
+            uint4 instance = visible.Load4(sectionBase + section * terrainInstanceStride);
+            s.vertexBase = work.x;
+            s.chunkX = asint(instance.x);
+            s.chunkY = asint(instance.y);
+            s.chunkZ = asint(instance.z);
+            s.visibility = asfloat(instance.w);
+            quadCount = quads;
         }
     }
 #else
@@ -276,13 +280,12 @@ void ms_main(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID,
     }
 
     // 算术索引：MC 的每个 quad 固定 4 个顶点、绕序 (0,1,2) / (0,2,3)。
-    if (vid < quadCount) {
-        uint baseV = vid * 4u;
-        tris[vid * 2u] = uint3(baseV, baseV + 1u, baseV + 2u);
-        tris[vid * 2u + 1u] = uint3(baseV, baseV + 2u, baseV + 3u);
+    if (vid < primCount) {
+        uint baseV = (vid >> 1u) * 4u;
+        uint second = baseV + 1u + (vid & 1u);
+        tris[vid] = uint3(baseV, second, second + 1u);
 #if MESHLET_VRS
-        prims[vid * 2u].shadingRate = primRate;
-        prims[vid * 2u + 1u].shadingRate = primRate;
+        prims[vid].shadingRate = primRate;
 #endif
     }
 }

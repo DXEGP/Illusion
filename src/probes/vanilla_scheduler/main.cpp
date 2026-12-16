@@ -1,4 +1,5 @@
 #include "vanilla_pass_scheduler.h"
+#include <array>
 #include <cstdio>
 #include <cstdlib>
 
@@ -77,6 +78,26 @@ int main() {
     auto inside = scheduler.prepare(3, &read, 1);
     require(inside.ok && inside.dependencies.size() == 1 &&
         inside.dependencies[0].priorPass == 2, "partial overwrite retained obsolete writer");
+    auto allMips = use(&storage, 0, Access::Read, 0xC0);
+    allMips.initialState = 0x4;
+    allMips.subresourceCount = 4;
+    auto sharedRead = scheduler.prepare(3, &allMips, 1);
+    require(sharedRead.ok && sharedRead.dependencies.size() == 2 &&
+        sharedRead.dependencies[0].priorPass == 1 && sharedRead.dependencies[1].priorPass == 2 &&
+        sharedRead.dependencies[0].readAfterWrite && sharedRead.dependencies[1].readAfterWrite,
+        "contiguous read lost a writer or repeated its dependency");
+    require(sharedRead.barriers.size() == 4, "contiguous read lost per-mip transitions");
+    for (uint32_t mip = 0; mip < 4; ++mip) {
+        const auto& transition = sharedRead.barriers[mip];
+        require(transition.subresource == mip && transition.totalSubresources == 4 &&
+            transition.before == 0x4 && transition.after == 0xC0,
+            "contiguous read transitioned the wrong mip or state");
+    }
+    require(scheduler.commit(sharedRead), "contiguous read failed to commit");
+    auto finalWrite = scheduler.prepare(4, &disjoint, 1);
+    require(finalWrite.ok && finalWrite.dependencies.size() == 2 &&
+        finalWrite.dependencies[1].priorPass == 3 && finalWrite.dependencies[1].writeAfterRead,
+        "contiguous read failed to protect a later mip");
     scheduler.reset();
     require(!scheduler.commit(inside), "pre-reset prepared plan committed");
     require(scheduler.prepare(1, &read, 1).ok, "reset did not recover scheduler");
@@ -94,5 +115,22 @@ int main() {
     scheduler.prepareInto(reusable, 2, &read, 1);
     require(reusable.ok && reusable.error == nullptr && reusable.dependencies.size() == 1 &&
         scheduler.commit(reusable), "reusable plan did not recover after failure");
+    scheduler.reset();
+    std::array<int, 65> identities{};
+    constexpr uint32_t resourceCount = 66;
+    std::array<ResourceUse, resourceCount> resources{};
+    for (size_t i = 0; i < identities.size(); ++i) {
+        resources[i] = use(&identities[i], 1, Access::Read, 0xC0);
+    }
+    resources.back() = use(&identities.front(), 2, Access::Write, 0x4);
+    require(scheduler.prepare(1, resources.data(), resourceCount).ok,
+        "same-pass hash collision or disjoint mip rejected");
+    resources.back().subresource = 1;
+    require(!scheduler.prepare(1, resources.data(), resourceCount).ok,
+        "same-pass overlap missed after hash collisions");
+    resources.back() = resources.front();
+    resources.back().version++;
+    require(!scheduler.prepare(1, resources.data(), resourceCount).ok,
+        "same-pass incarnation change missed after hash collisions");
     std::puts("vanilla scheduler frontier probe passed");
 }

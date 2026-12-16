@@ -92,7 +92,7 @@ naga 前端与最终 DXIL 都已有处理/缓存环节；native DXIL 磁盘缓�
 - 瞬时上传与 mapped 分配由 `D3D12TransientMemory` 的实际 fence 生命周期管理。native 延迟删除使用队列 fence，不能把“CPU close”解释为 GPU 已完成。
 - CBV 使用 root descriptor；texture/texel SRV 使用分段 shader-visible heap。native 已缓存同命令列表的相同 texture SRV 表，不是每次必定重新复制所有描述符。
 - JVM 通过可复用 binding packet 和批量 FFM 编码提交绑定；native 根据实际 SRV/IA/indirect 来源导入输入范围，兼容 read state 合并后在实际 draw 消费点执行。
-- native 在使用点自动转换状态。pass 结束把附件退回 COMMON，列表结束处理其余资源，下一列表清空跟踪状态。这是现有跨列表约定，优化时不能只删除 barrier。
+- native 按子资源在使用点转换状态。原生尺寸 100%、无抗锯齿、重建、帧生成和运动附件时，已声明的世界光栅 pass 保留并核对颜色与深度写状态。其余 pass 结束时把附件退回 COMMON。列表结束合并分裂状态并统一返回 COMMON。
 - SDK 调用的 graphics/descriptor effects 由实际业务声明，native 恢复/失效相应绑定；普通 raster parent 只承担附件范围，input child 保留 enclosing graphics 状态。
 
 ## 5. 当前剩余边界

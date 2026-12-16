@@ -1,6 +1,6 @@
 package io.github.dxegp.mixin.presentation
 
-import com.llamalad7.mixinextras.injector.wrapmethod.WrapMethod
+import com.llamalad7.mixinextras.injector.ModifyReturnValue
 import com.llamalad7.mixinextras.injector.wrapoperation.Operation
 import com.mojang.blaze3d.pipeline.PipelineCache
 import com.mojang.renderpearl.api.pipeline.CompiledRenderPipeline
@@ -20,11 +20,9 @@ import com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation
 abstract class PipelineCachePostSourceMixin {
     @Shadow @Final private lateinit var shaderSource: ShaderSource
 
-    @WrapMethod(method = ["get"])
-    private fun illusionRecordPostSource(pipeline: RenderPipeline,
-        original: Operation<CompiledRenderPipeline?>): CompiledRenderPipeline? {
-        val compiled = original.call(pipeline) ?: return null
-        DisplayPostSources.recordCompiledSource(pipeline, compiled, shaderSource)
+    @ModifyReturnValue(method = ["get"], at = [At("RETURN")], require = 1)
+    private fun illusionRecordPostSource(compiled: CompiledRenderPipeline?, pipeline: RenderPipeline): CompiledRenderPipeline? {
+        if (compiled != null) DisplayPostSources.recordCompiledSource(pipeline, compiled, shaderSource)
         return compiled
     }
 

@@ -76,7 +76,7 @@ object MCDR_ABI {
         get() = IllusionLogger.debugEnabled()
     private const val LIB_NAME = "MCDR.dll"
     /** Owns the loaded library and every upcall stub; lives for the process. */
-    private val ARENA: Arena = Arena.ofShared()
+    private val ARENA: Arena = Arena.global()
     private val LINKER: Linker = Linker.nativeLinker()
     private var LIB: SymbolLookup? = null
     private var LOAD_FAILURE: Throwable? = null
@@ -368,7 +368,8 @@ object MCDR_ABI {
     @JvmField internal val MH_prepareterrainworkgraphlayer = linkRequired("mcdr_dx12PrepareTerrainWorkGraphLayer",
         MCDRLayout.PREPARE_TERRAIN_WORK_GRAPH_BATCHES)
     @JvmField internal val MH_terrainocclusionepoch = linkRequired("mcdr_dx12TerrainOcclusionEpoch", MCDRLayout.TERRAIN_OCCLUSION_EPOCH)
-    @JvmField internal val MH_prepareTerrainLayer = linkRequired("mcdr_dx12PrepareTerrainWorkGraphLayerV2", MCDRLayout.PREPARE_TERRAIN_LAYER)
+    @JvmField internal val MH_reuseTerrainLayer = linkRequired("mcdr_dx12TryReuseTerrainLayerV1", MCDRLayout.REUSE_TERRAIN_LAYER)
+    @JvmField internal val MH_prepareTerrainLayer = linkRequired("mcdr_dx12PrepareTerrainWorkGraphLayerV3", MCDRLayout.PREPARE_TERRAIN_LAYER_V3)
     @JvmField internal val MH_drawterrainworkgraph = linkRequired("mcdr_dx12DrawTerrainWorkGraph", fd(MCDRLayout.I32,
         MCDRLayout.PTR, MCDRLayout.PTR, MCDRLayout.PTR, MCDRLayout.I64))
     @JvmField internal val MH_destroyterrainbatch = linkRequired("mcdr_dx12DestroyTerrainBatch", fdv(MCDRLayout.PTR))
@@ -599,9 +600,6 @@ object MCDR_ABI {
     @JvmField internal val MH_ensuregraphicsstate = linkRequiredDowncall("mcdr_dx12EnsureGraphicsState") {
         fd(MCDRLayout.I32, MCDRLayout.PTR)
     }
-    @JvmField internal val MH_drawTerrainLayer = linkRequiredDowncall("mcdr_dx12DrawTerrainWorkGraphLayer") {
-        MCDRLayout.DRAW_TERRAIN_LAYER
-    }
     @JvmField internal val MH_drawterrainworkgraphv2 = linkRequiredDowncall("mcdr_dx12DrawTerrainWorkGraphV2") {
         fd(MCDRLayout.I32,
             MCDRLayout.PTR, MCDRLayout.PTR, MCDRLayout.PTR, MCDRLayout.I64, MCDRLayout.I64)
@@ -827,9 +825,12 @@ object MCDR_ABI {
         val addr = LIB!!.find(name).orElseThrow {
             IllegalStateException("MCDR export not found: ${name}")
         }
-        return if (name == "mcdr_dx12ReplayRenderPassV1")
-            LINKER.downcallHandle(addr, desc, Linker.Option.critical(true))
-        else LINKER.downcallHandle(addr, desc)
+        return when (name) {
+            "mcdr_dx12ReplayRenderPassV1" -> LINKER.downcallHandle(addr, desc, Linker.Option.critical(true))
+            "mcdr_dx12GetFenceValue", "mcdr_dx12IsListOpen" ->
+                LINKER.downcallHandle(addr, desc, Linker.Option.critical(false))
+            else -> LINKER.downcallHandle(addr, desc)
+        }
     }
     private inline fun linkRequiredDowncall(name: String, descriptor: () -> FunctionDescriptor): MethodHandle? {
         if (LOAD_FAILURE != null) return null
@@ -896,7 +897,7 @@ object MCDR_ABI {
      * This constant, the Kotlin mirrors and the native `layoutTable()` must agree — [verifyABI]
      * aborts before device creation otherwise.
      */
-    const val MCDR_ABI_VERSION: Int = 38
+    const val MCDR_ABI_VERSION: Int = 40
     /** `MCDR_FG_BACKEND_*`, value for value with `mcdr_abi.h`. */
     const val FG_BACKEND_NONE: Int = 0
     const val FG_BACKEND_DLSSG: Int = 1
@@ -2194,10 +2195,12 @@ object MCDR_ABI {
         }
     }
     /** Current value of this context's fence; a new fence targets this value + 1. */
-    fun D3D12GetFenceValue(ctx: Long): Long {
+    fun D3D12GetFenceValue(ctx: Long): Long = D3D12GetFenceValue(CommandContextHandle(ctx))
+
+    internal fun D3D12GetFenceValue(ctx: CommandContextHandle): Long {
         requireLoaded()
         try {
-            return MH_getfencevalue!!.invokeExact(ptr(ctx)) as Long
+            return MH_getfencevalue!!.invokeExact(ctx.pointer) as Long
         } catch (t: Throwable) {
             throw unexpected(t)
         }
@@ -2211,10 +2214,12 @@ object MCDR_ABI {
             throw unexpected(t)
         }
     }
-    fun D3D12IsListOpen(ctx: Long): Boolean {
+    fun D3D12IsListOpen(ctx: Long): Boolean = D3D12IsListOpen(CommandContextHandle(ctx))
+
+    internal fun D3D12IsListOpen(ctx: CommandContextHandle): Boolean {
         requireLoaded()
         try {
-            return ok(MH_islistopen!!.invokeExact(ptr(ctx)) as Int)
+            return ok(MH_islistopen!!.invokeExact(ctx.pointer) as Int)
         } catch (t: Throwable) {
             throw unexpected(t)
         }
@@ -2393,6 +2398,59 @@ object MCDR_ABI {
             throw unexpected(t)
         }
     }
+    // Only the encoder writes these arrays. BeginRenderPass consumes all four before returning.
+    internal class RenderPassColors {
+        companion object {
+            const val MAX_TARGETS = 8
+        }
+
+        private val viewBytes = MAX_TARGETS * MCDRLayout.PTR.byteSize()
+        private val intBytes = MAX_TARGETS * MCDRLayout.I32.byteSize()
+        private val storage = Arena.ofAuto().allocate(viewBytes + 2 * intBytes + 4 * MAX_TARGETS * MCDRLayout.F32.byteSize(),
+            MCDRLayout.PTR.byteAlignment())
+        val views = storage.asSlice(0L, viewBytes)
+        val mips = storage.asSlice(viewBytes, intBytes)
+        val flags = storage.asSlice(viewBytes + intBytes, intBytes)
+        val colors = storage.asSlice(viewBytes + 2 * intBytes)
+
+        fun bind(index: Int, texture: Long, mip: Int) {
+            val slot = index.toLong()
+            if (MCDRLayout.PTR.byteSize() == Long.SIZE_BYTES.toLong()) views.setAtIndex(MCDRLayout.I64, slot, texture)
+            else views.setAtIndex(MCDRLayout.PTR, slot, ptr(texture))
+            mips.setAtIndex(MCDRLayout.I32, slot, mip)
+            flags.setAtIndex(MCDRLayout.I32, slot, 0)
+        }
+
+        fun clear(index: Int, r: Float, g: Float, b: Float, a: Float) {
+            flags.setAtIndex(MCDRLayout.I32, index.toLong(), 1)
+            val first = index * 4L
+            colors.setAtIndex(MCDRLayout.F32, first, r)
+            colors.setAtIndex(MCDRLayout.F32, first + 1L, g)
+            colors.setAtIndex(MCDRLayout.F32, first + 2L, b)
+            colors.setAtIndex(MCDRLayout.F32, first + 3L, a)
+        }
+    }
+
+    internal fun D3D12BeginRenderPass(ctx: CommandContextHandle, targets: RenderPassColors, count: Int,
+        depthTexture: Long, depthMip: Int, depthClearFlag: Byte, depthClearValue: Double,
+        x: Int, y: Int, w: Int, h: Int) {
+        requireLoaded()
+        require(count in 0..RenderPassColors.MAX_TARGETS)
+        beginRenderPass(ctx, targets.views, count, targets.mips, targets.flags, targets.colors,
+            depthTexture, depthMip, depthClearFlag, depthClearValue, x, y, w, h)
+    }
+
+    private fun beginRenderPass(ctx: CommandContextHandle, views: MemorySegment, count: Int, mips: MemorySegment,
+        flags: MemorySegment, colors: MemorySegment, depthTexture: Long, depthMip: Int, depthClearFlag: Byte,
+        depthClearValue: Double, x: Int, y: Int, w: Int, h: Int) {
+        try {
+            MH_beginrenderpass!!.invokeExact(ctx.pointer, views, count, mips, flags, colors,
+                ptr(depthTexture), depthMip, depthClearFlag.toInt(), depthClearValue, x, y, w, h)
+        } catch (failure: Throwable) {
+            throw unexpected(failure)
+        }
+    }
+
     /**
      * RTV/DSV + transitions + OMSetRenderTargets + viewport/scissor (+ optional clears).
      * colorMips selects the real RTV mip (atlas uploads bind mipViews[level]); a zero-length colour
@@ -2432,13 +2490,8 @@ object MCDR_ABI {
                 colors = scratchArray(3, clearColorCount, MCDRLayout.F32, temporary)
                 MemorySegment.copy(clearColors, 0, colors, MCDRLayout.F32, 0, clearColorCount)
             }
-            try {
-                MH_beginrenderpass!!.invokeExact(ptr(ctx), views, colorCount, mips, flags, colors,
-                    ptr(depthTexture), depthMip, depthClearFlag.toInt(), depthClearValue, x, y, w, h)
-                Unit
-            } catch (t: Throwable) {
-                throw unexpected(t)
-            }
+            beginRenderPass(CommandContextHandle(ctx), views, colorCount, mips, flags, colors,
+                depthTexture, depthMip, depthClearFlag, depthClearValue, x, y, w, h)
         }
     }
     fun D3D12EndRenderPass(ctx: Long) {
@@ -2455,13 +2508,15 @@ object MCDR_ABI {
     }
 
     @JvmInline
-    internal value class CommandContextHandle(val address: Long)
+    internal value class CommandContextHandle private constructor(val pointer: MemorySegment) {
+        constructor(address: Long) : this(ptr(address))
+    }
 
     internal fun D3D12ReplayRenderPassV1(ctx: CommandContextHandle, commands: MemorySegment, bytes: Int,
         replay: RenderPassReplay, declaredPass: Long = 0L) {
         requireLoaded()
         val result = try {
-            MH_replayrenderpassv1!!.invokeExact(ptr(ctx.address), commands, bytes, replay.value, ptr(declaredPass)) as Int
+            MH_replayrenderpassv1!!.invokeExact(ctx.pointer, commands, bytes, replay.value, ptr(declaredPass)) as Int
         } catch (failure: Throwable) {
             throw unexpected(failure)
         }
@@ -2712,7 +2767,7 @@ object MCDR_ABI {
                 }
                 val bindingMode = when (bindings) {
                     TerrainGraphBindings.RootBuffers -> 0
-                    TerrainGraphBindings.IndirectLayer -> 3
+                    TerrainGraphBindings.IndirectLayer -> 4
                     TerrainGraphBindings.PageTable -> if (candidateLayout == TerrainCandidateLayout.ResidentRegions) 2 else 1
                 }
                 return addr(checkNotNull(createRegions).invokeExact(nodeCode, nodes.size, initCode,
@@ -2729,6 +2784,13 @@ object MCDR_ABI {
                 reduction, reductionBytes) as MemorySegment)
         }
     }
+
+    // Native consumes frame records synchronously. Absent bindings, history and reserved fields must be zero.
+    internal inline fun withFrameInput(layout: MemoryLayout, crossinline encode: (MemorySegment) -> Int): Int =
+        withScratch(layout.byteSize(), layout.byteAlignment()) { temporary ->
+            val input = scratch(0, layout.byteSize(), temporary, layout.byteAlignment())
+            encode(input.fill(0))
+        }
 
     fun D3D12VanillaBeginFrame(ctx: Long, input: MemorySegment): Int =
         vanillaFrameCall(MH_vanillabegin, ctx, input)
@@ -3035,6 +3097,14 @@ object MCDR_ABI {
         MH_destroyterrainworkgraph!!.invokeExact(ptr(program))
     }
 
+    private fun MemorySegment.writeHandles(buffers: LongArray, count: Int) {
+        if (MCDRLayout.PTR.byteSize() == Long.SIZE_BYTES.toLong()) {
+            MemorySegment.copy(buffers, 0, this, MCDRLayout.I64, 0L, count)
+        } else {
+            for (index in 0 until count) setAtIndex(MCDRLayout.PTR, index.toLong(), ptr(buffers[index]))
+        }
+    }
+
     fun D3D12PrepareTerrainWorkGraph(ctx: Long, program: Long, buffers: LongArray,
                                      offsets: LongArray, lengths: LongArray,
                                      sectionCount: Int, meshletCapacity: Int,
@@ -3051,8 +3121,8 @@ object MCDR_ABI {
             val sizes = scratchArray(2, count, MCDRLayout.I64, temporary)
             for (index in 0 until count) {
                 require(buffers[index] != 0L && offsets[index] >= 0L && lengths[index] > 0L)
-                handles.set(MCDRLayout.PTR, index * MCDRLayout.PTR.byteSize(), ptr(buffers[index]))
             }
+            handles.writeHandles(buffers, count)
             MemorySegment.copy(offsets, 0, starts, MCDRLayout.I64, 0L, count)
             MemorySegment.copy(lengths, 0, sizes, MCDRLayout.I64, 0L, count)
             addr(MH_prepareterrainworkgraph!!.invokeExact(ptr(ctx), ptr(program), handles,
@@ -3066,69 +3136,105 @@ object MCDR_ABI {
         return ok(MH_drawterrainworkgraph!!.invokeExact(ptr(ctx), ptr(batch), ptr(vertexBuffer), vertexOffset) as Int)
     }
 
-    internal fun D3D12PrepareTerrainWorkGraphBatches(bindings: TerrainGraphBindings, ctx: Long, program: Long, buffers: LongArray,
-        offsets: LongArray, lengths: LongArray, bindingCount: Int, sectionCounts: IntArray,
-        meshletCapacities: IntArray, layerScope: Long, batchCount: Int, batches: LongArray): Boolean {
+    // Native reads these columns synchronously. The recording owns the resources behind the handles.
+    internal class TerrainBufferRanges(arena: Arena, capacity: Long) {
+        val handles = arena.allocate(MCDRLayout.PTR, capacity)
+        val offsets = arena.allocate(MCDRLayout.I64, capacity)
+        val lengths = arena.allocate(MCDRLayout.I64, capacity)
+        var size = 0
+            private set
+
+        fun clear() { size = 0 }
+
+        fun append(handle: Long, offset: Long, length: Long) {
+            require(handle != 0L && offset >= 0L && length > 0L && offset <= Long.MAX_VALUE - length)
+            val slot = size.toLong()
+            if (MCDRLayout.PTR.byteSize() == Long.SIZE_BYTES.toLong()) handles.setAtIndex(MCDRLayout.I64, slot, handle)
+            else handles.setAtIndex(MCDRLayout.PTR, slot, ptr(handle))
+            offsets.setAtIndex(MCDRLayout.I64, slot, offset)
+            lengths.setAtIndex(MCDRLayout.I64, slot, length)
+            size++
+        }
+
+        fun repeatPrefix(count: Int) {
+            require(count in 1..size)
+            val handleBytes = MCDRLayout.PTR.byteSize()
+            val rangeBytes = MCDRLayout.I64.byteSize()
+            MemorySegment.copy(handles, 0L, handles, size * handleBytes, count * handleBytes)
+            MemorySegment.copy(offsets, 0L, offsets, size * rangeBytes, count * rangeBytes)
+            MemorySegment.copy(lengths, 0L, lengths, size * rangeBytes, count * rangeBytes)
+            size += count
+        }
+    }
+
+    internal class TerrainLayerBindings(val pageCapacity: Int, val bindingCapacity: Int) {
+        init {
+            require(pageCapacity in 1..65535 && bindingCapacity in 3..32)
+        }
+
+        private val arena = Arena.ofAuto()
+        val buffers = TerrainBufferRanges(arena, pageCapacity.toLong() * bindingCapacity)
+        val vertices = TerrainBufferRanges(arena, pageCapacity.toLong())
+        val sections = arena.allocate(MCDRLayout.I32, pageCapacity.toLong())
+        val meshlets = arena.allocate(MCDRLayout.I32, pageCapacity.toLong())
+        val output = arena.allocate(MCDRLayout.PTR, pageCapacity.toLong())
+        var pages = 0
+            private set
+
+        fun clear() {
+            buffers.clear()
+            vertices.clear()
+            pages = 0
+        }
+
+        fun addPage(sectionCount: Int, meshletCount: Int) {
+            require(sectionCount > 0 && meshletCount > 0)
+            sections.setAtIndex(MCDRLayout.I32, pages.toLong(), sectionCount)
+            meshlets.setAtIndex(MCDRLayout.I32, pages.toLong(), meshletCount)
+            pages++
+        }
+
+        fun batch(index: Int): Long = addr(output.getAtIndex(MCDRLayout.PTR, index.toLong()))
+    }
+
+    internal fun D3D12PrepareTerrainWorkGraphBatches(bindings: TerrainGraphBindings, ctx: Long, program: Long,
+        inputs: TerrainLayerBindings, bindingCount: Int, layerScope: Long): Boolean {
         requireLoaded()
-        val indirect = bindings == TerrainGraphBindings.IndirectLayer
-        val prepare = when (bindings) {
-            TerrainGraphBindings.RootBuffers -> MH_prepareterrainworkgraphbatches
-            TerrainGraphBindings.PageTable -> MH_prepareterrainworkgraphlayer
-            TerrainGraphBindings.IndirectLayer -> MH_prepareTerrainLayer
+        val pages = inputs.pages
+        val buffers = inputs.buffers
+        require(pages in 1..inputs.pageCapacity && bindingCount in 3..inputs.bindingCapacity)
+        if (bindings == TerrainGraphBindings.IndirectLayer) {
+            val vertices = inputs.vertices
+            require(vertices.size == pages && bindingCount >= 4 && buffers.size == bindingCount + (pages - 1) * 3)
+            val layer = MH_prepareTerrainLayer!!.invokeExact(ptr(ctx), ptr(program), buffers.handles, buffers.offsets,
+                buffers.lengths, buffers.size, inputs.sections, inputs.meshlets, pages, layerScope,
+                vertices.handles, vertices.offsets, vertices.lengths) as MemorySegment
+            inputs.output.set(MCDRLayout.PTR, 0L, layer)
+            return addr(layer) != 0L
         }
-        require(batchCount in 1..65535 && bindingCount in 3..32 &&
-            batchCount <= sectionCounts.size && batchCount <= meshletCapacities.size)
-        require(batches.size >= if (indirect) 1 else batchCount)
-        val bindingElements = batchCount * bindingCount
-        val count = bindingElements + if (indirect) batchCount else 0
-        require(count <= buffers.size && count <= offsets.size && count <= lengths.size)
-        val countBytes = checkedArrayBytes(batchCount, MCDRLayout.I32)
-        val batchBytes = checkedArrayBytes(batchCount, MCDRLayout.PTR)
-        val maximumBytes = maxOf(checkedArrayBytes(count, MCDRLayout.PTR),
-            checkedArrayBytes(count, MCDRLayout.I64), batchBytes + 2 * countBytes)
-        return withScratch(maximumBytes, maxOf(MCDRLayout.PTR.byteAlignment(), MCDRLayout.I64.byteAlignment())) { temporary ->
-            val handles = scratchArray(0, count, MCDRLayout.PTR, temporary)
-            val starts = scratchArray(1, count, MCDRLayout.I64, temporary)
-            val sizes = scratchArray(2, count, MCDRLayout.I64, temporary)
-            val batchData = SCRATCH.get().allocate(3, batchBytes + 2 * countBytes, MCDRLayout.PTR.byteAlignment(), temporary)
-            val output = batchData.asSlice(0L, batchBytes)
-            val sections = batchData.asSlice(batchBytes, countBytes)
-            val capacities = batchData.asSlice(batchBytes + countBytes, countBytes)
-            for (index in 0 until count) {
-                require(buffers[index] != 0L && offsets[index] >= 0L && lengths[index] > 0L)
-                handles.setAtIndex(MCDRLayout.PTR, index.toLong(), ptr(buffers[index]))
-            }
-            MemorySegment.copy(offsets, 0, starts, MCDRLayout.I64, 0L, count)
-            MemorySegment.copy(lengths, 0, sizes, MCDRLayout.I64, 0L, count)
-            MemorySegment.copy(sectionCounts, 0, sections, MCDRLayout.I32, 0L, batchCount)
-            MemorySegment.copy(meshletCapacities, 0, capacities, MCDRLayout.I32, 0L, batchCount)
-            if (indirect) {
-                val vertices = handles.asSlice(checkedArrayBytes(bindingElements, MCDRLayout.PTR))
-                val byteOffset = checkedArrayBytes(bindingElements, MCDRLayout.I64)
-                val layer = checkNotNull(prepare).invokeExact(ptr(ctx), ptr(program), handles, starts, sizes,
-                    bindingCount, sections, capacities, batchCount, layerScope, vertices,
-                    starts.asSlice(byteOffset), sizes.asSlice(byteOffset)) as MemorySegment
-                batches[0] = addr(layer)
-                return@withScratch batches[0] != 0L
-            }
-            val result = checkNotNull(prepare).invokeExact(ptr(ctx), ptr(program), handles,
-                starts, sizes, bindingCount, sections, capacities, batchCount, layerScope, output) as Int
-            if (!ok(result)) return@withScratch false
-            for (index in 0 until batchCount) {
-                batches[index] = addr(output.getAtIndex(MCDRLayout.PTR, index.toLong()))
-            }
-            true
-        }
+        require(buffers.size == pages * bindingCount)
+        val prepare = if (bindings == TerrainGraphBindings.RootBuffers) MH_prepareterrainworkgraphbatches
+            else MH_prepareterrainworkgraphlayer
+        return ok(checkNotNull(prepare).invokeExact(ptr(ctx), ptr(program), buffers.handles, buffers.offsets,
+            buffers.lengths, bindingCount, inputs.sections, inputs.meshlets, pages, layerScope, inputs.output) as Int)
+    }
+
+    internal fun D3D12TryReuseTerrainLayer(ctx: Long, program: Long, producerScope: Long,
+        globals: Long, globalsOffset: Long, globalsBytes: Long, inputs: TerrainLayerBindings): Long {
+        requireLoaded()
+        require(producerScope != 0L && globals != 0L && globalsOffset >= 0L && globalsBytes >= 32L)
+        val vertices = inputs.vertices
+        require(vertices.size > 0)
+        val result = MH_reuseTerrainLayer!!.invokeExact(ptr(ctx), ptr(program), producerScope, ptr(globals),
+            globalsOffset, globalsBytes, vertices.handles, vertices.offsets, vertices.lengths, vertices.size,
+            inputs.output) as Int
+        check(ok(result)) { "Terrain visibility reuse failed: ${D3D12LastError()}" }
+        return inputs.batch(0)
     }
 
     internal fun D3D12TerrainOcclusionEpoch(ctx: Long): Long {
         requireLoaded()
         return MH_terrainocclusionepoch!!.invokeExact(ptr(ctx)) as Long
-    }
-
-    internal fun D3D12DrawTerrainLayer(ctx: Long, batch: Long): Boolean {
-        requireLoaded()
-        return ok(checkNotNull(MH_drawTerrainLayer).invokeExact(ptr(ctx), ptr(batch)) as Int)
     }
 
     internal fun D3D12DrawTerrainWorkGraphV2(ctx: Long, batch: Long, vertexBuffer: Long,
@@ -3180,8 +3286,8 @@ object MCDR_ABI {
             val sizes = scratchArray(2, count, MCDRLayout.I64, temporary, FfmEmptyAllocation.NULL)
             for (index in buffers.indices) {
                 require(offsets[index] >= 0 && lengths[index] > 0)
-                handles.set(MCDRLayout.PTR, index * MCDRLayout.PTR.byteSize(), ptr(buffers[index]))
             }
+            if (count != 0) handles.writeHandles(buffers, count)
             MemorySegment.copy(offsets, 0, starts, MCDRLayout.I64, 0L, count)
             MemorySegment.copy(lengths, 0, sizes, MCDRLayout.I64, 0L, count)
             ok(MH_dispatchworkgraph!!.invokeExact(ptr(ctx), ptr(program), records,

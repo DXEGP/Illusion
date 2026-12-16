@@ -11,9 +11,12 @@ import java.lang.foreign.Arena
 import java.lang.foreign.MemorySegment
 import java.lang.foreign.ValueLayout.JAVA_LONG
 import java.util.IdentityHashMap
+import java.util.concurrent.atomic.AtomicLong
 import jdk.jfr.Event
 import jdk.jfr.EventType
 import jdk.jfr.Name
+
+private const val STAGING_PAGE_BYTES = 512L * 1024L
 
 @Name("io.github.dxegp.TerrainCopyBatch")
 internal class TerrainCopyBatchEvent : Event() {
@@ -43,25 +46,35 @@ class D3D12TransientMemory(private val ctx: Long, private val ensureListOpen: Ru
             return uploadRecording ?: D3D12UploadRecording(ctx).also { uploadRecording = it }
         }
     private val mapped = uploadArena(4096L)
-    private val staging = uploadArena(512L * 1024L)
+    private val staging = uploadArena(STAGING_PAGE_BYTES)
+    // Large vertex uploads can fill the general pool while the GPU still reads all three mask pages.
+    private val terrainInputs = uploadArena(STAGING_PAGE_BYTES, 3 * STAGING_PAGE_BYTES)
 
-    private var completeThrough = 0L
+    private val completeThrough = AtomicLong()
     private var incompleteFrom = Long.MAX_VALUE
     internal var terrainCopiesActive = false
         private set
-    private var copyArena: Arena? = null
     private var copyRecords = MemorySegment.NULL
     private var copyTargets = arrayOfNulls<D3D12GpuBuffer>(0)
     private var copyCount = 0
     private var copyBytes = 0L
     private var copySectionLayers = 0
 
+    // Ring buffers and staging ranges share a completion floor only within this command context.
+    internal fun awaitFence(fence: Long, timeoutNs: Long): Boolean {
+        if (fence <= completeThrough.get()) return true
+        if (!MCDR_ABI.D3D12WaitForFence(ctx, fence, timeoutNs)) return false
+        completeThrough.accumulateAndGet(fence, ::maxOf)
+        return true
+    }
+
+    // A failed poll also rules out every later fence for this sweep. Explicit waits always poll the device.
     private fun isComplete(fence: Long): Boolean {
-        if (fence <= completeThrough) return true
-        if (terrainCopiesActive && fence >= incompleteFrom) return false
-        val complete = MCDR_ABI.D3D12WaitForFence(ctx, fence, 0L)
-        if (complete) completeThrough = fence else if (terrainCopiesActive) incompleteFrom = fence
-        return complete
+        if (fence <= completeThrough.get()) return true
+        if (fence >= incompleteFrom) return false
+        if (awaitFence(fence, 0L)) return true
+        incompleteFrom = fence
+        return false
     }
 
     internal fun beginTerrainCopies(sectionLayers: Int = 0) {
@@ -76,42 +89,44 @@ class D3D12TransientMemory(private val ctx: Long, private val ensureListOpen: Ru
         if (!terrainCopiesActive) return false
         val bytes = data.remaining().toLong()
         require(bytes in 1L..destination.length())
-        val allocation = staging.allocate(bytes, 4L, GpuBuffer.USAGE_MAP_WRITE or GpuBuffer.USAGE_COPY_SRC)
-        allocation.resource.writeUnpublishedVertices(allocation.offset, data)
-        recordBufferCopy(allocation.resource.slice(allocation.offset, bytes), destination, bytes)
+        staging.allocate(bytes, 4L, GpuBuffer.USAGE_MAP_WRITE or GpuBuffer.USAGE_COPY_SRC) { resource, offset ->
+            resource.writeUnpublishedVertices(offset, data)
+            appendTerrainCopy(resource.handle(), offset, destination, bytes)
+        }
         return true
     }
 
-    internal fun recordBufferCopy(source: GpuBufferSlice, destination: GpuBufferSlice, bytes: Long) {
+    internal fun recordBufferCopy(source: GpuBufferSlice, destination: GpuBufferSlice, bytes: Long,
+        payload: ByteBuffer? = null) {
         require(bytes in 0L..source.length() && bytes <= destination.length())
-        val target = destination.buffer() as D3D12GpuBuffer
         val sourceHandle = (source.buffer() as D3D12GpuBuffer).handle()
-        if (!terrainCopiesActive) {
-            check(MCDR_ABI.D3D12CopyBufferChecked(ctx, sourceHandle, source.offset(), target.handle(),
-                destination.offset(), bytes)) { "Buffer copy recording failed: ${MCDR_ABI.D3D12LastError()}" }
-            target.recordWrite()
+        if (terrainCopiesActive) {
+            appendTerrainCopy(sourceHandle, source.offset(), destination, bytes)
             return
         }
+        val target = destination.buffer() as D3D12GpuBuffer
+        check(MCDR_ABI.D3D12CopyBufferChecked(ctx, sourceHandle, source.offset(), target.handle(),
+            destination.offset(), bytes)) { "Buffer copy recording failed: ${MCDR_ABI.D3D12LastError()}" }
+        if (payload != null && bytes in 1L..D3D12GpuBuffer.MAX_UNIFORM_COPY && destination.offset() == 0L &&
+            bytes == target.size() && target.usage() and GpuBuffer.USAGE_UNIFORM != 0) {
+            target.recordUniformUpload(currentUploadRecording, payload)
+        } else target.recordWrite()
+    }
+
+    private fun appendTerrainCopy(sourceHandle: Long, sourceOffset: Long, destination: GpuBufferSlice, bytes: Long) {
+        val target = destination.buffer() as D3D12GpuBuffer
         if (copyCount == copyTargets.size) {
             val capacity = maxOf(64, Math.multiplyExact(copyCount, 2))
             val targets = copyTargets.copyOf(capacity)
-            val arena = Arena.ofShared()
-            val records = try {
-                arena.allocate(MCDRLayout.BUFFER_COPY_REGION, capacity.toLong()).also {
-                    if (copyCount > 0) MemorySegment.copy(copyRecords, 0L, it, 0L, copyRecords.byteSize())
-                }
-            } catch (failure: Throwable) {
-                arena.close()
-                throw failure
-            }
-            copyArena?.close()
-            copyArena = arena
+            // Native consumes the regions synchronously. Closing a shared arena here waits for a JVM thread handshake.
+            val records = Arena.ofAuto().allocate(MCDRLayout.BUFFER_COPY_REGION, capacity.toLong())
+            if (copyCount > 0) MemorySegment.copy(copyRecords, 0L, records, 0L, copyRecords.byteSize())
             copyRecords = records
             copyTargets = targets
         }
         val offset = copyCount * MCDRLayout.BUFFER_COPY_REGION.byteSize()
         copyRecords.set(JAVA_LONG, offset, sourceHandle)
-        copyRecords.set(JAVA_LONG, offset + 8L, source.offset())
+        copyRecords.set(JAVA_LONG, offset + 8L, sourceOffset)
         copyRecords.set(JAVA_LONG, offset + 16L, target.handle())
         copyRecords.set(JAVA_LONG, offset + 24L, destination.offset())
         copyRecords.set(JAVA_LONG, offset + 32L, bytes)
@@ -144,12 +159,17 @@ class D3D12TransientMemory(private val ctx: Long, private val ensureListOpen: Ru
         terrainCopiesActive = false
     }
 
-    private fun uploadArena(pageSize: Long) = SubmissionUploadArena(
-        pageSize, 8L * 1024L * 1024L, 12L * 1024L * 1024L,
+    private fun uploadArena(pageSize: Long, poolBytes: Long = 12L * 1024L * 1024L) = SubmissionUploadArena(
+        pageSize, 8L * 1024L * 1024L, poolBytes,
         { usage, capacity -> D3D12GpuBuffer(usage, capacity) },
         { buffer: D3D12GpuBuffer -> buffer.close() }, ::isComplete)
 
     private fun beginAllocation() {
+        if (!terrainCopiesActive) incompleteFrom = Long.MAX_VALUE
+        beginStagingWrite()
+    }
+
+    private fun beginStagingWrite() {
         check(!closed) { "D3D12TransientMemory is closed" }
         ensureListOpen.run()
         buffers.collect()
@@ -167,10 +187,11 @@ class D3D12TransientMemory(private val ctx: Long, private val ensureListOpen: Ru
     override fun allocateStaging(size: Long, alignment: Long,
         usage: @GpuBuffer.Usage Int, minimumAllocation: Long, elementSize: Long): GpuBufferSlice.MappedView {
         beginAllocation()
-        val allocation = staging.allocate(size, SubmissionUploadArena.commonAlignment(alignment, 512L),
-            GpuBuffer.USAGE_MAP_WRITE or GpuBuffer.USAGE_COPY_SRC, minimumAllocation)
-        if (size > 0L) uploadAllocations.retain(allocation.resource.registerUploadAllocation(allocation.offset, size))
-        return allocation.resource.map(allocation.offset, size, false, true)
+        return staging.allocate(size, SubmissionUploadArena.commonAlignment(alignment, 512L),
+            GpuBuffer.USAGE_MAP_WRITE or GpuBuffer.USAGE_COPY_SRC, minimumAllocation) { resource, offset ->
+            if (size > 0L) uploadAllocations.retain(resource.registerUploadAllocation(offset, size))
+            resource.map(offset, size, false, true)
+        }
     }
 
     override fun allocateGpu(size: Long, alignment: Long,
@@ -185,50 +206,76 @@ class D3D12TransientMemory(private val ctx: Long, private val ensureListOpen: Ru
     override fun allocateGpuMapped(size: Long, alignment: Long,
         usage: @GpuBuffer.Usage Int, minimumAllocation: Long, elementSize: Long): GpuBufferSlice.MappedView {
         beginAllocation()
-        val allocation = mapped.allocate(size, SubmissionUploadArena.commonAlignment(alignment, 256L),
-            usage or GpuBuffer.USAGE_MAP_WRITE or GpuBuffer.USAGE_COPY_SRC, minimumAllocation)
-        if (size > 0L) uploadAllocations.retain(allocation.resource.registerUploadAllocation(allocation.offset, size))
-        return allocation.resource.map(allocation.offset, size, false, true)
+        return mapped.allocate(size, SubmissionUploadArena.commonAlignment(alignment, 256L),
+            usage or GpuBuffer.USAGE_MAP_WRITE or GpuBuffer.USAGE_COPY_SRC, minimumAllocation) { resource, offset ->
+            if (size > 0L) uploadAllocations.retain(resource.registerUploadAllocation(offset, size))
+            resource.map(offset, size, false, true)
+        }
     }
 
     override fun uploadStaging(data: MutableList<ByteBuffer>, alignment: Long,
         usage: @GpuBuffer.Usage Int, minimumAllocation: Long, elementSize: Long): GpuBufferSlice {
         val total = totalBytes(data)
         require(total > 0L) { "Cannot upload zero bytes" }
-        return writeIntoStagingBlock(total, alignment, minimumAllocation, 0) { destination ->
+        return writeIntoStagingBlock(total, alignment, minimumAllocation) { destination ->
             for (buffer in data) destination.put(buffer.duplicate())
             total
-        }.getOrThrow().first
+        }.getOrThrow()
     }
 
-    @Suppress("NOTHING_TO_INLINE")
-    internal inline fun writeIntoStagingBlock(total: Long, alignment: Long, extraUsage: Int = 0,
-        crossinline write: (ByteBuffer) -> Long): Result<Pair<GpuBufferSlice, Long>> =
-        writeIntoStagingBlock(total, alignment, 0L, extraUsage, write)
-
-    @Suppress("NOTHING_TO_INLINE")
-    private inline fun writeIntoStagingBlock(total: Long, alignment: Long, minimumAllocation: Long, extraUsage: Int,
-        crossinline write: (ByteBuffer) -> Long): Result<Pair<GpuBufferSlice, Long>> {
+    internal fun beginTerrainInputs(): D3D12UploadRecording {
         beginAllocation()
+        return currentUploadRecording
+    }
+
+    // The arena retains the entire page until this recording's fence. The raw SRV usage isolates these
+    // slices from public staging writes and upload ranges that support cross-recording reads.
+    internal inline fun writeTerrainInput(recording: D3D12UploadRecording, bytes: Long,
+        crossinline write: (ByteBuffer) -> Unit): GpuBufferSlice {
+        require(bytes > 0L && bytes % 4L == 0L)
+        check(!closed && uploadRecording === recording && recording.isRecording)
+        val usage = GpuBuffer.USAGE_MAP_WRITE or GpuBuffer.USAGE_COPY_SRC or D3D12GpuBuffer.USAGE_TERRAIN_RAW_SRV
         var attempt = 0
         while (true) {
-            val allocation = staging.allocate(total, SubmissionUploadArena.commonAlignment(alignment, 512L),
-                GpuBuffer.USAGE_MAP_WRITE or GpuBuffer.USAGE_COPY_SRC or extraUsage, minimumAllocation)
-            if (total > 0L) uploadAllocations.retain(allocation.resource.registerUploadAllocation(allocation.offset, total))
-            val view = try {
-                allocation.resource.map(allocation.offset, total, false, true)
-            } catch (failure: Throwable) {
-                staging.discard(allocation.resource)
-                IllusionLogger.warnFormat("transientMemory: staging page mapping failed at %d+%d: %s%n",
-                    allocation.offset, total, failure.toString())
-                if (attempt++ >= 1) return Result.failure(failure)
-                continue
+            terrainInputs.allocate(bytes, 512L, usage) { resource, offset ->
+                val destination = try {
+                    resource.mapTerrainInput(offset, bytes)
+                } catch (failure: D3D12GpuBuffer.UploadMappingFailure) {
+                    terrainInputs.discard(resource)
+                    if (attempt++ != 0) throw failure
+                    IllusionLogger.warnMessage("Terrain upload: retrying a failed page mapping")
+                    continue
+                }
+                write(destination)
+                check(destination.position().toLong() == bytes) { "Incomplete terrain input" }
+                return resource.slice(offset, bytes)
             }
-            return runCatching {
-                view.use {
-                    val written = write(it.data())
-                    require(written in 0L..total) { "Staging writer exceeded its allocation" }
-                    allocation.resource.slice(allocation.offset, written) to written
+        }
+    }
+
+    internal inline fun writeIntoStagingBlock(total: Long, alignment: Long, minimumAllocation: Long = 0L,
+        crossinline write: (ByteBuffer) -> Long): Result<GpuBufferSlice> {
+        beginStagingWrite()
+        var attempt = 0
+        while (true) {
+            staging.allocate(total, SubmissionUploadArena.commonAlignment(alignment, 512L),
+                GpuBuffer.USAGE_MAP_WRITE or GpuBuffer.USAGE_COPY_SRC, minimumAllocation) { resource, offset ->
+                if (total > 0L) uploadAllocations.retain(resource.registerUploadAllocation(offset, total))
+                val view = try {
+                    resource.map(offset, total, false, true)
+                } catch (failure: Throwable) {
+                    staging.discard(resource)
+                    IllusionLogger.warnFormat("transientMemory: staging page mapping failed at %d+%d: %s%n",
+                        offset, total, failure.toString())
+                    if (attempt++ >= 1) return Result.failure(failure)
+                    continue
+                }
+                return runCatching {
+                    view.use {
+                        val written = write(it.data())
+                        require(written in 0L..total) { "Staging writer exceeded its allocation" }
+                        resource.slice(offset, written)
+                    }
                 }
             }
         }
@@ -255,7 +302,7 @@ class D3D12TransientMemory(private val ctx: Long, private val ensureListOpen: Ru
             writeIntoStagingBlock(length, alignment) { destination ->
                 destination.put(buffer.duplicate())
                 length
-            }.getOrThrow().first
+            }.getOrThrow()
         }
     }
 
@@ -269,12 +316,14 @@ class D3D12TransientMemory(private val ctx: Long, private val ensureListOpen: Ru
     fun rotate(submittedFence: Long) {
         check(!closed) { "D3D12TransientMemory is closed" }
         check(!terrainCopiesActive)
+        incompleteFrom = Long.MAX_VALUE
         uploadRecording?.seal()
         uploadRecording = null
         uploadReads.seal(submittedFence)
         uploadAllocations.seal(submittedFence)
         mapped.seal(submittedFence)
         staging.seal(submittedFence)
+        terrainInputs.seal(submittedFence)
         buffers.seal(submittedFence)
         originalDrawReads.seal(submittedFence)
         originalDrawOwners.clear()
@@ -329,10 +378,12 @@ class D3D12TransientMemory(private val ctx: Long, private val ensureListOpen: Ru
         uploadAllocations.drainAfterCompletion()
         mapped.closeAfterCompletion()
         staging.closeAfterCompletion()
+        terrainInputs.closeAfterCompletion()
         buffers.drainAfterCompletion()
         originalDrawReads.drainAfterCompletion()
         originalDrawOwners.clear()
-        copyArena?.close()
+        copyRecords = MemorySegment.NULL
+        copyTargets = arrayOfNulls(0)
         closed = true
     }
 

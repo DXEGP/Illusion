@@ -20,6 +20,8 @@ internal class D3D12TerrainVertexPages(private val pageBytes: Long, private val 
 
     class IndexedExposure(private val lock: ReentrantLock) {
         private val residents = Reference2IntOpenHashMap<SectionMesh>()
+        var revision = 0L
+            private set
 
         operator fun contains(mesh: SectionMesh): Boolean {
             check(lock.isHeldByCurrentThread) { "Terrain page reads must hold dispatcher copyLock" }
@@ -28,14 +30,17 @@ internal class D3D12TerrainVertexPages(private val pageBytes: Long, private val 
 
         fun add(mesh: SectionMesh) {
             check(lock.isHeldByCurrentThread)
-            residents.addTo(mesh, 1)
+            if (residents.addTo(mesh, 1) == 0) revision++
         }
 
         fun remove(mesh: SectionMesh) {
             check(lock.isHeldByCurrentThread)
             val previous = residents.getInt(mesh)
             check(previous > 0)
-            if (previous == 1) residents.removeInt(mesh) else residents.put(mesh, previous - 1)
+            if (previous == 1) {
+                residents.removeInt(mesh)
+                revision++
+            } else residents.put(mesh, previous - 1)
         }
     }
 
@@ -48,9 +53,12 @@ internal class D3D12TerrainVertexPages(private val pageBytes: Long, private val 
     }
 
     private val pages = ArrayList<Page>()
+    private var writePage: Page? = null
     private val published = IdentityHashMap<SectionMesh, TerrainGeometryAllocations.Allocation>()
     private var closed = false
     private var relocationCursor = Int.MAX_VALUE
+    var publicationRevision = 0L
+        private set
 
     class Reservation(val allocation: TerrainGeometryAllocations.Allocation, val grew: Boolean)
 
@@ -60,12 +68,20 @@ internal class D3D12TerrainVertexPages(private val pageBytes: Long, private val 
     fun reserve(byteLength: Long, createPage: (Long) -> D3D12GpuBuffer): Reservation {
         check(lock.isHeldByCurrentThread && !closed)
         require(byteLength > 0L)
-        leases.drainReturnedRanges()
-        val existing = pages.firstNotNullOfOrNull { page ->
-            if (reuse == RangeReuse.FRESH_CPU_WRITES && page.indexedBufferExposed) null
-            else page.allocator.allocate(byteLength, alignment)
+        // Keep a burst of small writes on one page so it invalidates fewer candidate tables.
+        val current = writePage
+        if (current != null && (reuse == RangeReuse.AFTER_LEASES || !current.indexedBufferExposed)) {
+            val range = current.allocator.allocate(byteLength, alignment)
+            if (range != null) return Reservation(reserveRange(range, byteLength), false)
         }
-        if (existing != null) return Reservation(reserveRange(existing, byteLength), false)
+        leases.drainReturnedRanges()
+        for (index in pages.indices) {
+            val page = pages[index]
+            if (reuse == RangeReuse.FRESH_CPU_WRITES && page.indexedBufferExposed) continue
+            val range = page.allocator.allocate(byteLength, alignment) ?: continue
+            writePage = page
+            return Reservation(reserveRange(range, byteLength), false)
+        }
 
         val paddedLength = Math.addExact(byteLength, alignment.toLong())
         val preferredSize = if (pages.isEmpty()) pageBytes else growthPageBytes
@@ -78,6 +94,7 @@ internal class D3D12TerrainVertexPages(private val pageBytes: Long, private val 
             throw failure
         }
         pages += page
+        writePage = page
         return Reservation(fact, true)
     }
 
@@ -103,6 +120,7 @@ internal class D3D12TerrainVertexPages(private val pageBytes: Long, private val 
         page.residents[fact] = mesh
         if (page.indexedBufferExposed) indexedExposure.add(mesh)
         page.liveBytes += fact.byteLength
+        publicationRevision++
         published.put(mesh, fact)?.let(::retireResident)
     }
 
@@ -134,6 +152,7 @@ internal class D3D12TerrainVertexPages(private val pageBytes: Long, private val 
         val page = allocation.allocation.heap as Page
         page.liveBytes -= allocation.byteLength
         val mesh = checkNotNull(page.residents.remove(allocation))
+        publicationRevision++
         page.regions?.retire(allocation)
         if (page.indexedBufferExposed) indexedExposure.remove(mesh)
         leases.retireAllocation(allocation.allocation)
@@ -144,11 +163,6 @@ internal class D3D12TerrainVertexPages(private val pageBytes: Long, private val 
     fun publishedAllocation(mesh: SectionMesh): TerrainGeometryAllocations.Allocation? {
         check(lock.isHeldByCurrentThread) { "Terrain page reads must hold dispatcher copyLock" }
         return published[mesh]
-    }
-
-    fun regionPage(allocation: TerrainGeometryAllocations.Allocation): D3D12TerrainRegionPage? {
-        check(lock.isHeldByCurrentThread) { "Terrain page reads must hold dispatcher copyLock" }
-        return (allocation.allocation.heap as Page).regions
     }
 
     fun exposeIndexedBuffer(allocation: TlsfAllocator.Allocation): GpuBuffer = lock.withLock {
@@ -184,6 +198,7 @@ internal class D3D12TerrainVertexPages(private val pageBytes: Long, private val 
                 continue
             }
             if (!page.allocator.isCompletelyFree) continue
+            if (writePage === page) writePage = null
             if (!leases.closeHeap(page.buffer)) page.buffer.close()
             page.regions?.close()
             iterator.remove()
@@ -205,6 +220,7 @@ internal class D3D12TerrainVertexPages(private val pageBytes: Long, private val 
             if (!leases.closeHeap(page.buffer)) page.buffer.close()
             page.regions?.close()
         }
+        writePage = null
         pages.clear()
     }
 }

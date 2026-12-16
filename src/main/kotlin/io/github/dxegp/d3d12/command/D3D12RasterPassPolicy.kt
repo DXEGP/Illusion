@@ -45,7 +45,7 @@ internal interface D3D12TerrainBatch {
 }
 
 internal interface D3D12PreparedRasterDispatch : AutoCloseable {
-    fun draw(context: Long): Boolean
+    fun draw(context: Long, commands: D3D12RenderPassCommands)
 }
 
 internal interface D3D12RasterPassPolicy {

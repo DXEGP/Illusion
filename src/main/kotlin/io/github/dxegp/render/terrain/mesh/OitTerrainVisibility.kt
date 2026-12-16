@@ -28,7 +28,7 @@ internal class OitTerrainVisibility : AutoCloseable {
         val depth: Long,
         val cull: Boolean,
         val vrsBand: FloatArray,
-        val uniforms: Map<String, Uniform>,
+        val uniforms: Array<Uniform>,
         val pages: List<D3D12TerrainWorkGraph.Prepared>,
         var nextStage: Stage,
     )
@@ -37,13 +37,14 @@ internal class OitTerrainVisibility : AutoCloseable {
 
     fun record(layer: D3D12TerrainLayer, transient: D3D12TransientMemory, vrsBand: FloatArray,
         prepare: () -> List<D3D12TerrainWorkGraph.Prepared>, draw: (List<D3D12TerrainWorkGraph.Prepared>) -> Unit) {
-        val stage = when (layer.pipeline.info().location.toString()) {
+        val graph = layer.pipeline.terrainGraph
+        val stage = when (graph?.location) {
             "minecraft:pipeline/oit_depth_bounds_terrain_multidraw" -> Stage.DepthBounds
             "minecraft:pipeline/oit_transmittance_terrain_multidraw" -> Stage.Transmittance
             "minecraft:pipeline/oit_accumulate_terrain_multidraw" -> Stage.Accumulate
             else -> null
         }
-        val program = layer.pipeline.terrainGraph?.visibility
+        val program = graph?.visibility
         if (stage == null || program == null) {
             val pages = prepare()
             try { draw(pages) } finally { pages.forEach { it.close() } }
@@ -56,8 +57,9 @@ internal class OitTerrainVisibility : AutoCloseable {
         if (previous != null && previous.nextStage == stage && previous.recording === recording &&
             previous.layer.batches === layer.batches && previous.program == program && previous.depth == depth &&
             depth != 0L && previous.cull == cull && previous.vrsBand.contentEquals(vrsBand) &&
-            previous.uniforms.all { [name, input] ->
-                val slice = layer.uniforms[name]
+            previous.uniforms.indices.all { index ->
+                val input = previous.uniforms[index]
+                val slice = layer.uniforms[program.bindings[index]]
                 slice != null && slice.buffer() === input.buffer && slice.offset() == input.slice.offset() &&
                     slice.length() == input.slice.length() && !input.buffer.isClosed &&
                     input.buffer.recordedWriteRevision == input.writes && input.upload?.isCurrent(recording.context) != false
@@ -79,15 +81,13 @@ internal class OitTerrainVisibility : AutoCloseable {
         try {
             draw(pages)
             if (stage == Stage.Accumulate || depth == 0L) return
-            val uniforms = LinkedHashMap<String, Uniform>()
-            for (input in program.uniforms) {
-                if (input.binding in uniforms) continue
-                val slice = layer.uniforms[input.binding] ?: return
+            val uniforms = Array(program.bindings.size) { index ->
+                val slice = layer.uniforms[program.bindings[index]] ?: return
                 val buffer = slice.buffer() as? D3D12GpuBuffer ?: return
                 val upload = if (buffer.usage() and GpuBuffer.USAGE_MAP_WRITE != 0) {
                     transient.retainPreparedUploadRead(slice) as? D3D12UploadRead.Available ?: return
                 } else null
-                uniforms[input.binding] = Uniform(slice, buffer, buffer.recordedWriteRevision, upload)
+                Uniform(slice, buffer, buffer.recordedWriteRevision, upload)
             }
             val next = if (stage == Stage.DepthBounds) Stage.Transmittance else Stage.Accumulate
             visibility = Visibility(layer, program, recording, depth, cull, vrsBand, uniforms, pages, next)

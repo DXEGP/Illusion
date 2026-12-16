@@ -18,6 +18,8 @@ import io.github.dxegp.diagnostics.D3D12Fatal
 import io.github.dxegp.diagnostics.D3D12ExitWatchdog
 import io.github.dxegp.d3d12.device.D3D12Device
 import io.github.dxegp.d3d12.device.D3D12SubmissionMode
+import io.github.dxegp.d3d12.resource.TerrainCopyBatchEvent
+import java.lang.invoke.MethodHandles
 import org.lwjgl.sdl.SDLError
 import org.lwjgl.sdl.SDLVideo
 import org.slf4j.Logger
@@ -74,14 +76,35 @@ class D3D12Backend : GpuBackend {
             try {
                 D3D12Settings.pushToNative()
                 D3D12TerrainWorkGraph.requireSupport()
+                // Event registration can stop the first terrain upload for a JVM thread handshake.
+                MethodHandles.lookup().ensureInitialized(TerrainCopyBatchEvent::class.java)
                 val terrainPackage = D3D12TerrainWorkGraph::class.java.packageName
-                for (name in arrayOf("D3D12TerrainVertexBuffer", "D3D12TerrainVertexPages", "TerrainGeometryAllocations",
+                for (name in arrayOf("D3D12TerrainVertexBuffer", "D3D12TerrainVertexBuffer\$StagedVertexUpload",
+                    "D3D12TerrainVertexBuffer\$VertexUpload", "D3D12TerrainVertexPages", "D3D12TerrainVertexPages\$Page",
+                    "D3D12TerrainVertexPages\$Reservation", "TerrainGeometryAllocations", "TerrainGeometryAllocations\$Heap",
                     "TerrainGeometryAllocations\$Allocation", "TerrainGeometryAllocations\$ReadLease",
-                    "TerrainGeometryAllocations\$ReadGroupLease", "TerrainSectionUploads", "TerrainSectionUploads\$Upload",
-                    "D3D12MeshDrawCapture\$ResidentBatch", "D3D12TerrainRegionPage", "D3D12TerrainWorkGraph\$Prepared")) {
+                    "TerrainGeometryAllocations\$ReadGroupLease", "TerrainSectionUploads", "TerrainSectionUploads\$Upload", "TerrainUploadStorage",
+                    "D3D12MeshDrawCapture\$ResidentBatch", "D3D12TerrainRegionPage", "D3D12TerrainWorkGraph\$Prepared",
+                    "D3D12MeshDrawCapture\$ResidentExtraction", "D3D12MeshDrawCapture\$ResidentRows",
+                    "D3D12MeshDrawCapture\$RegionRead",
+                    "D3D12MeshletResidency", "D3D12TerrainVisibility", "D3D12TerrainVisibility\$SectionCandidates",
+                    "D3D12SectionTaskQueue", "D3D12SectionCopy", "D3D12SectionTraversal", "D3D12SectionVisibility", "D3D12ModelParts")) {
                     Class.forName("$terrainPackage.$name", false, javaClass.classLoader)
                 }
-                Class.forName("io.github.dxegp.d3d12.resource.TerrainCopyBatchEvent", false, javaClass.classLoader)
+                // Transform world render classes before login without running their static initializers.
+                val renderer = "net.minecraft.client.renderer"
+                val section = "$renderer.chunk.SectionRenderDispatcher\$RenderSection"
+                for (name in arrayOf(
+                    "com.mojang.blaze3d.vertex.StagingBuffer\$Uploader",
+                    "$renderer.chunk.SectionCompiler", "$renderer.chunk.SectionCompiler\$Results",
+                    "$renderer.chunk.SectionCopy", "$renderer.chunk.RenderSectionRegion", "$renderer.chunk.VisGraph",
+                    "$renderer.block.ModelBlockRenderer", "$renderer.block.dispatch.SingleVariant",
+                    "$renderer.block.dispatch.WeightedVariants",
+                    "$renderer.chunk.SectionRenderDispatcher", section, "$section\$SectionTask",
+                    "$section\$CompileTask", "$section\$ResortTransparencyTask", "$renderer.chunk.CompiledSectionMesh",
+                    "$renderer.Octree", "$renderer.SubmitNodeCollection", "$renderer.SkyRenderer",
+                    "$renderer.state.level.QuadParticleRenderState", "$renderer.feature.ModelFeatureRenderer\$Submit",
+                )) Class.forName(name, false, javaClass.classLoader)
                 D3D12VariableShadingRate.applyDeviceRate()
                 NvidiaReflex.applyDeviceMode()
                 D3D12ExitWatchdog.start(Thread.currentThread())

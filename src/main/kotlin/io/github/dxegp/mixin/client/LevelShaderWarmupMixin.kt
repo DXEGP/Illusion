@@ -12,5 +12,5 @@ abstract class LevelShaderWarmupMixin {
     @ModifyExpressionValue(method = ["tick"], at = [At(value = "INVOKE",
         target = "Lnet/minecraft/client/multiplayer/LevelLoadTracker;isLevelReady()Z")])
     private fun D3D12ReadyToClose(ready: Boolean): Boolean =
-        ready && (!isD3D12BackendActive() || !VanillaPipelineCompiler.isWarmingPipelines())
+        ready && (!isD3D12BackendActive() || !VanillaPipelineCompiler.requestWorldPipelines())
 }

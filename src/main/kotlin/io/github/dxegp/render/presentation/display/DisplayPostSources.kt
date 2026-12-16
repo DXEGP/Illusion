@@ -11,6 +11,7 @@ import io.github.dxegp.mixin.presentation.PostPassDisplayAccessor
 import net.minecraft.client.renderer.PostChain
 import net.minecraft.client.renderer.PostPass
 import net.minecraft.client.renderer.ShaderManager
+import net.minecraft.resources.Identifier
 import java.lang.ref.WeakReference
 import java.security.MessageDigest
 import java.util.HexFormat
@@ -19,22 +20,25 @@ import java.util.WeakHashMap
 internal object DisplayPostSources {
     private const val SCREEN_QUAD = "8f77b113e7d3c2cb7146629efaadcbd16ba7242495a72d1e67c6ae10630e47e7"
     private val fragmentSources = mapOf(
-        "minecraft:post/invert" to "57b8eda36bfff9f21c1cc32e3f7eb2e1791569130e4802e98105a97586f063ba",
-        "minecraft:post/blit" to "cb5c9902ba6aa8410a2ce25eebd563bbf402f5f685c2fea0d8e0313e640b4bfa",
+        Identifier.withDefaultNamespace("post/invert") to "57b8eda36bfff9f21c1cc32e3f7eb2e1791569130e4802e98105a97586f063ba",
+        Identifier.withDefaultNamespace("post/blit") to "cb5c9902ba6aa8410a2ce25eebd563bbf402f5f685c2fea0d8e0313e640b4bfa",
     )
     private class CompiledSource(val compiled: WeakReference<CompiledRenderPipeline>, val exactColor: Boolean)
     private val compiledSources = WeakHashMap<RenderPipeline, CompiledSource>()
 
-    @Synchronized
     fun recordCompiledSource(pipeline: RenderPipeline, compiled: CompiledRenderPipeline, source: ShaderSource) {
         val fragmentId = pipeline.shaders[ShaderType.FRAGMENT] ?: return
-        val expected = fragmentSources[fragmentId.toString()] ?: return
-        if (compiledSources[pipeline]?.compiled?.get() === compiled) return
-        val vertexId = pipeline.shaders[ShaderType.VERTEX]
-        val exactColor = source is ShaderManager.Configs && vertexId?.toString() == "minecraft:core/screenquad" &&
+        val expected = fragmentSources[fragmentId] ?: return
+        synchronized(this) {
+            if (compiledSources[pipeline]?.compiled?.get() === compiled) return
+            val vertexId = pipeline.shaders[ShaderType.VERTEX]
+            val exactColor = source is ShaderManager.Configs && vertexId?.toString() == "minecraft:core/screenquad" &&
                 pipeline.shaderDefines.flags().isEmpty() && pipeline.shaderDefines.values().isEmpty() &&
-                pipeline.primitiveTopology == PrimitiveTopology.TRIANGLES && fingerprint(source.getShader(vertexId, ShaderType.VERTEX)) == SCREEN_QUAD && fingerprint(source.getShader(fragmentId, ShaderType.FRAGMENT)) == expected
-        compiledSources[pipeline] = CompiledSource(WeakReference(compiled), exactColor)
+                pipeline.primitiveTopology == PrimitiveTopology.TRIANGLES &&
+                fingerprint(source.getShader(vertexId, ShaderType.VERTEX)) == SCREEN_QUAD &&
+                fingerprint(source.getShader(fragmentId, ShaderType.FRAGMENT)) == expected
+            compiledSources[pipeline] = CompiledSource(WeakReference(compiled), exactColor)
+        }
     }
 
     fun describe(chain: PostChain): DisplayPostInputs {

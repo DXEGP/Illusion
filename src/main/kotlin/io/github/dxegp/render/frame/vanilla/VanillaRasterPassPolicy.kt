@@ -80,11 +80,11 @@ internal class VanillaRasterPassPolicy(
 
     override fun recordTerrain(layer: D3D12TerrainLayer,
         record: (Long, D3D12PreparedRasterDispatch) -> Unit) {
-        D3D12VariableShadingRate.scope(context, layer.pipeline.info().location.toString()) {
+        val compiled = layer.pipeline
+        val graph = checkNotNull(compiled.terrainGraph) { "Missing terrain Work Graph program" }
+        D3D12VariableShadingRate.scope(context, graph.location) { vrsBand ->
             check(D3D12Settings.meshTerrain) { "Selected terrain Work Graph rendering is disabled" }
-            val compiled = layer.pipeline
-            val batchSlots = checkNotNull(compiled.terrainGraph) { "Missing terrain Work Graph program" }.pageLimit
-            val vrsBand = D3D12VariableShadingRate.msBand()
+            val batchSlots = graph.pageLimit
             oitTerrain.record(layer, transientMemory, vrsBand, prepare = {
                 if (layer.batches.size <= batchSlots) return@record D3D12TerrainWorkGraph.prepareBatches(
                     layer, layer.batches, context, transientMemory, residency, vrsBand)

@@ -1,5 +1,8 @@
 package io.github.dxegp.render.frame.vanilla
 
+import java.lang.foreign.MemorySegment
+import java.lang.foreign.ValueLayout
+
 internal data class VanillaPerspective(
     val nearPlane: Float,
     val farPlane: Float,
@@ -20,21 +23,29 @@ internal class VanillaCamera(
     rasterProjection: FloatArray,
     viewRotation: FloatArray,
 ) {
-    private val projectionValues = projection.copyOf()
-    private val rasterProjectionValues = rasterProjection.copyOf()
-    private val viewRotationValues = viewRotation.copyOf()
+    private val matrices = FloatArray(3 * MATRIX_SIZE)
 
     init {
         require(originX.isFinite() && originY.isFinite() && originZ.isFinite())
         require(yaw.isFinite() && pitch.isFinite() && jitterX.isFinite() && jitterY.isFinite())
-        require(projectionValues.size == 16 && projectionValues.all(Float::isFinite))
-        require(rasterProjectionValues.size == 16 && rasterProjectionValues.all(Float::isFinite))
-        require(viewRotationValues.size == 16 && viewRotationValues.all(Float::isFinite))
+        require(projection.size == MATRIX_SIZE && rasterProjection.size == MATRIX_SIZE && viewRotation.size == MATRIX_SIZE)
+        projection.copyInto(matrices)
+        rasterProjection.copyInto(matrices, MATRIX_SIZE)
+        viewRotation.copyInto(matrices, 2 * MATRIX_SIZE)
+        require(matrices.all(Float::isFinite))
     }
 
-    fun projection(): FloatArray = projectionValues.copyOf()
-    fun rasterProjection(): FloatArray = rasterProjectionValues.copyOf()
-    fun viewRotation(): FloatArray = viewRotationValues.copyOf()
+    fun projection() = matrices.copyOfRange(0, MATRIX_SIZE)
+    fun rasterProjection() = matrices.copyOfRange(MATRIX_SIZE, 2 * MATRIX_SIZE)
+    fun viewRotation() = matrices.copyOfRange(2 * MATRIX_SIZE, matrices.size)
+
+    fun writeMatricesTo(target: MemorySegment, offset: Long) {
+        MemorySegment.copy(matrices, 0, target, ValueLayout.JAVA_FLOAT, offset, matrices.size)
+    }
+
+    companion object {
+        const val MATRIX_SIZE = 16
+    }
 }
 
 internal data class VanillaFrameSettings(

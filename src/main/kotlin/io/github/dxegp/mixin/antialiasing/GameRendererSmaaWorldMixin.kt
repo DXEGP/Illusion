@@ -33,8 +33,8 @@ abstract class GameRendererSmaaWorldMixin {
         target = "Lnet/minecraft/client/gui/Gui;extractRenderState(Lnet/minecraft/client/DeltaTracker;ZZ)V")])
     private fun D3D12ExtractLoadingGui(gui: Gui, delta: DeltaTracker, drawWorld: Boolean,
         resourcesLoaded: Boolean, original: Operation<Void?>) {
-        d3d12LoadingTerrain = drawWorld && gui.screen() is LevelLoadingScreen && isD3D12BackendActive() &&
-            VanillaPipelineCompiler.isWarmingPipelines()
+        d3d12LoadingTerrain = drawWorld && isD3D12BackendActive() &&
+            VanillaPipelineCompiler.requestWorldPipelines() && gui.screen() is LevelLoadingScreen
         if (d3d12LoadingTerrain) gameRenderState.shouldRenderLevel = false
         original.call(gui, delta, drawWorld && !d3d12LoadingTerrain, resourcesLoaded)
     }

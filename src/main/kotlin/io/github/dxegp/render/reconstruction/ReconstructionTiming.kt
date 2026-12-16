@@ -77,8 +77,8 @@ internal class ReconstructionTiming(private val backendLabel: () -> String) : Au
         }
     }
 
-    fun writeGpuBack(encoder: D3D12CommandEncoderBackend, tracked: Boolean) {
-        if (!tracked || owner !== encoder) {
+    fun writeGpuBack(encoder: D3D12CommandEncoderBackend) {
+        if (owner !== encoder) {
             return
         }
         try {

@@ -1,5 +1,6 @@
 package io.github.dxegp.mixin.terrain
 
+import com.llamalad7.mixinextras.injector.v2.WrapWithCondition
 import com.llamalad7.mixinextras.injector.wrapmethod.WrapMethod
 import com.llamalad7.mixinextras.injector.wrapoperation.Operation
 import com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation
@@ -8,13 +9,17 @@ import com.mojang.blaze3d.systems.RenderSystem
 import com.mojang.blaze3d.vertex.StagingBuffer
 import com.mojang.blaze3d.vertex.UberGpuBuffer
 import com.mojang.renderpearl.api.buffers.GpuBuffer
+import io.github.dxegp.render.terrain.mesh.D3D12SectionTaskQueue
 import io.github.dxegp.render.terrain.mesh.D3D12TerrainVertexBuffer
 import io.github.dxegp.render.terrain.mesh.TerrainGeometryAllocations
 import io.github.dxegp.d3d12.device.isD3D12BackendActive
 import io.github.dxegp.render.terrain.mesh.TerrainGeometryExtractionSource
+import net.minecraft.TracingExecutor
+import net.minecraft.client.renderer.RenderBuffers
 import net.minecraft.client.renderer.chunk.ChunkSectionLayer
 import net.minecraft.client.renderer.chunk.SectionMesh
 import net.minecraft.client.renderer.chunk.SectionRenderDispatcher
+import net.minecraft.client.renderer.chunk.SectionTaskDynamicQueue
 import org.spongepowered.asm.mixin.Final
 import org.spongepowered.asm.mixin.Mixin
 import org.spongepowered.asm.mixin.Shadow
@@ -24,12 +29,33 @@ import java.util.concurrent.locks.Condition
 import java.util.concurrent.locks.ReentrantLock
 import kotlin.concurrent.withLock
 
+private const val EXECUTE_TASK = "Lnet/minecraft/TracingExecutor;execute(Ljava/lang/Runnable;)V"
+
 @Mixin(SectionRenderDispatcher::class)
 abstract class SectionGeometryAllocationMixin : TerrainGeometryExtractionSource {
     @Shadow @Final private lateinit var copyLock: ReentrantLock
+    @Shadow @Final private lateinit var queue: SectionTaskDynamicQueue
     @Unique private var illusionGeometryDispatcher: TerrainGeometryAllocations.Dispatcher? = null
     @Unique private var d3d12UploadFinished: Condition? = null
     @Unique private var d3d12Uploading = false
+
+    @WrapOperation(method = ["<init>"], at = [At(value = "NEW",
+        target = "net/minecraft/client/renderer/chunk/SectionTaskDynamicQueue")], require = 1, allow = 1)
+    private fun D3D12CreateTaskQueue(original: Operation<SectionTaskDynamicQueue>,
+        @Local(argsOnly = true) renderBuffers: RenderBuffers): SectionTaskDynamicQueue {
+        if (!isD3D12BackendActive()) return original.call()
+        return D3D12SectionTaskQueue(renderBuffers.sectionBufferPool())
+    }
+
+    @WrapOperation(method = ["schedule"], at = [At(value = "INVOKE", target = EXECUTE_TASK)], require = 1, allow = 1)
+    private fun D3D12ScheduleSection(executor: TracingExecutor, task: Runnable, original: Operation<Void?>) {
+        val terrain = queue as? D3D12SectionTaskQueue
+        if (terrain?.limitsWorkers == true) terrain.schedule(executor, task) else original.call(executor, task)
+    }
+
+    @WrapWithCondition(method = ["runTask"], at = [At(value = "INVOKE", target = EXECUTE_TASK)], require = 1, allow = 1)
+    private fun D3D12ContinueSection(executor: TracingExecutor, task: Runnable): Boolean =
+        (queue as? D3D12SectionTaskQueue)?.limitsWorkers != true
 
     @WrapMethod(method = ["uploadTerrainBuffersToGpu"])
     private fun D3D12UploadTerrain(original: Operation<Void?>) {
@@ -63,6 +89,7 @@ abstract class SectionGeometryAllocationMixin : TerrainGeometryExtractionSource 
             val dispatcher = checkNotNull(illusionGeometryDispatcher)
             awaitTerrainRecording()
             if (dispatcher.uploads.isClosed) return
+            (queue as? D3D12SectionTaskQueue)?.stopAccepting()
             dispatcher.close()
             original.call()
         }

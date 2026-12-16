@@ -9,6 +9,21 @@ cbuffer Level : register(b0) {
     uint levelCount;
 };
 
+// The copy footprint reserves the first 512 bytes. Only the first reduction writes the mip directory.
+void writeTerrainDepthHeader() {
+    pyramid.Store4(0u, uint4(imageSize, imagePitch, 0u));
+    uint2 size = imageSize;
+    uint pitch = imagePitch;
+    uint offset = 512u;
+    for (uint level = 0u; ; ++level) {
+        pyramid.Store2(16u + level * 8u, uint2(offset, pitch));
+        if (all(size == 1u)) break;
+        offset += pitch * size.y;
+        size = (size + 1u) / 2u;
+        pitch = size.x * 4u;
+    }
+}
+
 float loadFarthestTerrainDepth(uint2 p) {
     float farthest = 1.0;
     [unroll] for (uint y = 0; y < 2; ++y) [unroll] for (uint x = 0; x < 2; ++x) {
@@ -24,7 +39,7 @@ void ReduceTerrainDepth(uint3 id : SV_DispatchThreadID) {
     uint2 size = (sourceSize + 1u) / 2u;
     if (any(id.xy >= size)) return;
     if (all(id.xy == 0u) && sourceOffset == 512u)
-        pyramid.Store4(0, uint4(imageSize, imagePitch, 0));
+        writeTerrainDepthHeader();
     pyramid.Store(destOffset + (id.y * size.x + id.x) * 4u, asuint(loadFarthestTerrainDepth(id.xy * 2u)));
 }
 
@@ -39,7 +54,7 @@ void ReduceTerrainDepthMips(uint3 id : SV_DispatchThreadID, uint3 lane : SV_Grou
     uint2 size = (sourceSize + 1u) / 2u;
     uint offset = destOffset;
     if (all(id.xy == 0u) && sourceOffset == 512u)
-        pyramid.Store4(0, uint4(imageSize, imagePitch, 0));
+        writeTerrainDepthHeader();
     float farthest = loadFarthestTerrainDepth(id.xy * 2u);
     tileDepth[index] = farthest;
     if (all(id.xy < size))

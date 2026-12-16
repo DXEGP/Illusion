@@ -1,5 +1,7 @@
 package io.github.dxegp.d3d12.shader
 
+import com.mojang.renderpearl.api.device.GpuDevice
+import com.mojang.renderpearl.api.pipeline.CompiledRenderPipeline
 import com.mojang.renderpearl.api.pipeline.RenderPipeline
 import com.mojang.renderpearl.api.pipeline.ShaderSource
 import com.mojang.renderpearl.backend.api.BackendRenderPipeline
@@ -10,6 +12,7 @@ import java.util.concurrent.CompletableFuture
 interface D3D12PipelineReload
 
 interface FrontendReloadInstall {
+    val device: GpuDevice
     fun install()
     fun restore()
     fun closeRetired()
@@ -41,7 +44,8 @@ interface D3D12PipelineCompiler : AutoCloseable {
         frontend: FrontendReloadInstall,
     )
     fun prewarmPipelines(source: ShaderSource, inventory: List<RenderPipeline>)
-    fun prewarmFrontendPipeline(source: ShaderSource, pipeline: RenderPipeline)
+    fun requestFrontendPipeline(source: ShaderSource, pipeline: RenderPipeline): CompletableFuture<CompiledRenderPipeline.Pending>?
+    fun stopFrontendWarmup()
     fun retainShaderSource(source: ShaderSource): AutoCloseable
     fun closeShaderSource(source: ShaderSource)
     fun getOrCompilePipeline(

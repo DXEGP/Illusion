@@ -2,6 +2,7 @@ package io.github.dxegp.render.compilation
 
 import com.mojang.jtracy.TracyClient
 import com.mojang.renderpearl.api.GpuFormat
+import com.mojang.renderpearl.api.device.GpuDevice
 import com.mojang.renderpearl.api.pipeline.ColorTargetState
 import com.mojang.renderpearl.api.pipeline.CompiledRenderPipeline
 import com.mojang.renderpearl.api.pipeline.DepthStencilState
@@ -34,9 +35,13 @@ import io.github.dxegp.d3d12.shader.D3D12ShaderCompiler
 import io.github.dxegp.d3d12.shader.FrontendReloadInstall
 import io.github.dxegp.d3d12.shader.injectShaderDefines
 import io.github.dxegp.render.frameprep.FramePrepPrograms
+import io.github.dxegp.render.presentation.D3D12GUISplit
 import io.github.dxegp.render.presentation.D3D12SceneDisplay
+import net.minecraft.client.CloudStatus
+import net.minecraft.client.Minecraft
 import net.minecraft.client.renderer.RenderPipelines
 import net.minecraft.client.renderer.ShaderDefines
+import net.minecraft.client.renderer.oit.OitStage
 import net.minecraft.resources.Identifier
 import org.lwjgl.system.MemoryUtil
 import org.lwjgl.util.shaderc.ShadercIncludeResult
@@ -73,6 +78,9 @@ internal class VanillaPipelineCompiler(
     @Volatile private var closed = false
     private var reloadRequest = 0L
     private var warmup: PipelineWarmup? = null
+    private val preparedFrontends = IdentityHashMap<RenderPipeline, CompletableFuture<CompiledRenderPipeline.Pending>>()
+    private val frontendJobs = mutableSetOf<CompletableFuture<CompiledRenderPipeline.Pending>>()
+    private var frontendStopped = false
     private val reloadSources = WeakHashMap<ShaderSource, ReloadSource>()
     private val preparationExecutor: ExecutorService = Executors.newSingleThreadExecutor { runnable ->
         Thread(runnable, "illusion-pipeline-prewarm").apply {
@@ -81,10 +89,7 @@ internal class VanillaPipelineCompiler(
         }
     }
 
-    /**
-     * 真正的编译线程。DXC、PSO 创建与 `illusion_shader.dll` 转换都按可重入实现，
-     * 因此按 [PREWARM_WORKERS] 并行；协调线程只负责派发与汇总。
-     */
+    /** GLSL 转换并行执行，DXC 和 PSO 创建通过 [nativeCreation] 串行调用。 */
     private val preparationWorkers: ExecutorService = Executors.newFixedThreadPool(PREWARM_WORKERS) { runnable ->
         Thread(runnable, "illusion-pipeline-prewarm-worker").apply {
             isDaemon = true
@@ -136,7 +141,8 @@ internal class VanillaPipelineCompiler(
 
     private class ReloadSource(val generation: Long, var published: Boolean = false, var closed: Boolean = false)
 
-    private class PipelineWarmup(val source: ShaderSource, val generation: Long, val pipelines: List<RenderPipeline>) {
+    private class PipelineWarmup(val source: ShaderSource, val generation: Long, val worldPipelineCount: Int) {
+        @Volatile var worldRequested = false
         @Volatile var completed = 0
     }
 
@@ -167,6 +173,7 @@ internal class VanillaPipelineCompiler(
         check(!closed) { "Pipeline compiler is closed" }
         warmup?.let(::clearWarmup)
         pipelineReload?.let(::abortPipelineReload)
+        preparedFrontends.clear()
         val generation = this.getOrCreateCompiler().invalidate()
         pipelinePrewarm.invalidate()
         pendingPipelines.values.forEach { it.completeExceptionally(CompilationRevokedException()) }
@@ -191,6 +198,7 @@ internal class VanillaPipelineCompiler(
         val startup = Collections.newSetFromMap(IdentityHashMap<RenderPipeline, Boolean>())
         inventory.filterTo(startup, ::isStartupPipeline)
         inventory.addAll(D3D12SceneDisplay.pipelines)
+        inventory.add(D3D12GUISplit.compositePipeline)
         inventory.addAll(D3D12PipelineBridge.inventory())
         inventory.addAll(pipelineCache.keys.map { it.pipeline })
         val reload = PipelineReload(this, generation, pipelinePrewarm.generation, source, request.request,
@@ -434,24 +442,49 @@ internal class VanillaPipelineCompiler(
                 LOGGER.error("Could not close retired shader reload resource", cleanup)
             }
         }
-        startWarmup(reload)
+        startWarmup(reload, frontend.device)
     }
 
-    private fun startWarmup(reload: PipelineReload) {
-        if (reload.backgroundPipelines.isEmpty()) return
-        val work = PipelineWarmup(reload.source, reload.generation, reload.backgroundPipelines)
+    private fun startWarmup(reload: PipelineReload, device: GpuDevice) {
+        if (frontendStopped || reload.backgroundPipelines.isEmpty()) return
+        val remaining = Collections.newSetFromMap(IdentityHashMap<RenderPipeline, Boolean>())
+        remaining.addAll(reload.backgroundPipelines)
+        val minecraft = Minecraft.getInstance()
+        val world = worldEntryPipelines(minecraft, device).filter(remaining::remove)
+        val inventory = world + remaining.sortedBy { it.location.toString() }
+        val work = PipelineWarmup(reload.source, reload.generation, world.size)
+        work.worldRequested = minecraft.level != null
         warmup = work
-        displayedWarmup.set(work)
+        activeWarmup.set(work)
         try {
             preparationExecutor.execute {
                 try {
-                    for (pipeline in work.pipelines) {
-                        for (orientation in D3D12PipelineOrientation.entries) {
-                            val ready = synchronized(this) {
-                                if (warmup !== work) return@execute
-                                schedulePipeline(PipelineKey(pipeline, orientation, work.source), work.generation,
-                                    preparationWorkers)
+                    // Both workers can convert shaders while native PSO creation stays serialized.
+                    for (batch in inventory.chunked(PREWARM_WORKERS)) {
+                        val scheduled = synchronized(this) {
+                            if (warmup !== work || (work.worldRequested && work.completed == world.size)) return@execute
+                            val requests = batch.map { pipeline ->
+                                val key = PipelineKey(pipeline, D3D12PipelineOrientation.ORIGINAL, work.source)
+                                pipeline to schedulePipeline(key, work.generation, preparationWorkers)
                             }
+                            for (pipeline in batch) {
+                                if (pipeline !in world || pipeline in pipelineSources) continue
+                                val job = device.compilePipeline(pipeline, work.source, preparationWorkers)
+                                preparedFrontends[pipeline] = job
+                                frontendJobs.add(job)
+                                job.whenComplete { _, failure ->
+                                    synchronized(this) {
+                                        frontendJobs.remove(job)
+                                        if (failure != null) preparedFrontends.remove(pipeline, job)
+                                    }
+                                    if (failure != null && failure.cause !is CompilationRevokedException) {
+                                        IllusionLogger.debugMessage("Frontend warmup failed (${pipeline.location})")
+                                    }
+                                }
+                            }
+                            requests
+                        }
+                        for ([pipeline, ready] in scheduled) {
                             try {
                                 awaitPipeline(ready)
                             } catch (_: CompilationRevokedException) {
@@ -459,11 +492,14 @@ internal class VanillaPipelineCompiler(
                             } catch (interrupted: InterruptedException) {
                                 throw interrupted
                             } catch (failure: Exception) {
+                                synchronized(this) {
+                                    if (warmup === work) preparedFrontends.remove(pipeline)
+                                }
                                 IllusionLogger.warnMessage("Pipeline warmup failed (${pipeline.location})")
                                 IllusionLogger.debugMessage(failure.toString())
                             }
+                            if (work.completed < work.worldPipelineCount) work.completed++
                         }
-                        work.completed++
                     }
                 } finally {
                     synchronized(this) { clearWarmup(work) }
@@ -477,7 +513,7 @@ internal class VanillaPipelineCompiler(
 
     private fun clearWarmup(work: PipelineWarmup) {
         if (warmup === work) warmup = null
-        displayedWarmup.compareAndSet(work, null)
+        activeWarmup.compareAndSet(work, null)
     }
 
     override fun getOrCompilePipeline(pipeline: RenderPipeline,
@@ -500,12 +536,25 @@ internal class VanillaPipelineCompiler(
     }
 
     @Synchronized
-    override fun prewarmFrontendPipeline(source: ShaderSource, pipeline: RenderPipeline) {
-        if (closed || source !== publishedShaderSource) return
-        val generation = getOrCreateCompiler().generation
-        for (orientation in D3D12PipelineOrientation.entries) {
-            schedulePipeline(PipelineKey(pipeline, orientation, source), generation)
+    override fun requestFrontendPipeline(source: ShaderSource,
+        pipeline: RenderPipeline): CompletableFuture<CompiledRenderPipeline.Pending>? {
+        if (closed || frontendStopped || source !== publishedShaderSource) return null
+        // Only finishCompile acquires a frontend lease. Each prepared Pending can be consumed once.
+        preparedFrontends.remove(pipeline)?.let { return it }
+        val key = PipelineKey(pipeline, D3D12PipelineOrientation.ORIGINAL, source)
+        schedulePipeline(key, getOrCreateCompiler().generation)
+        return null
+    }
+
+    override fun stopFrontendWarmup() {
+        val pending = synchronized(this) {
+            frontendStopped = true
+            warmup?.let(::clearWarmup)
+            preparedFrontends.clear()
+            CompletableFuture.allOf(*frontendJobs.toTypedArray())
         }
+        // FrontendGpuDevice closes the shared GLSL compiler before its backend. Jobs report failures individually.
+        pending.handle { _, _ -> Unit }.join()
     }
 
     private fun schedulePipeline(key: PipelineKey, generation: Long,
@@ -588,7 +637,10 @@ internal class VanillaPipelineCompiler(
         if (retiredShaderSources.put(source, Unit) != null) return
         warmup?.takeIf { it.source === source }?.let(::clearWarmup)
         val released = ArrayList<D3D12CompiledRenderPipeline>()
-        if (publishedShaderSource === source) publishedShaderSource = null
+        if (publishedShaderSource === source) {
+            publishedShaderSource = null
+            preparedFrontends.clear()
+        }
         pipelineSources.entries.removeIf { it.value === source }
         pipelineCache.entries.removeIf { entry ->
             if (entry.key.source !== source) false else released.add(entry.value)
@@ -796,16 +848,17 @@ internal class VanillaPipelineCompiler(
                     vertexShader.source, fragmentShader.source, compiler.globalDefines),
             )
             try {
-                nativeCreation.withLock {
+                val variants = pipelineVariants.prepare(D3D12PipelineCompilation(
+                    result, compiled, vertexShader.source,
+                    if (flipY) D3D12PipelineOrientation.FLIPPED_Y else D3D12PipelineOrientation.ORIGINAL,
+                    desc,
+                    { buildNativeDesc(compiled, pipeline, flipY) },
+                    celestialMotionExact = !flipY && CameraReprojectionSources.supportsCelestial(pipeline,
+                        vertexShader.source, fragmentShader.source, compiler.globalDefines),
+                ))
+                if (variants != null) nativeCreation.withLock {
                     if (closed || compiler.generation != expectedGeneration) throw CompilationRevokedException()
-                    pipelineVariants.compile(D3D12PipelineCompilation(
-                        result, compiled, vertexShader.source,
-                        if (flipY) D3D12PipelineOrientation.FLIPPED_Y else D3D12PipelineOrientation.ORIGINAL,
-                        desc,
-                        { buildNativeDesc(compiled, pipeline, flipY) },
-                        celestialMotionExact = !flipY && CameraReprojectionSources.supportsCelestial(pipeline,
-                            vertexShader.source, fragmentShader.source, compiler.globalDefines),
-                    ))
+                    variants()
                 }
                 if (closed || compiler.generation != expectedGeneration) throw CompilationRevokedException()
             } catch (failure: Throwable) {
@@ -1044,15 +1097,62 @@ internal class VanillaPipelineCompiler(
         private const val MAX_INTERMEDIARY_SHADERS = 512
         private const val MAX_INTERMEDIARY_SOURCE_BYTES = 32L * 1024 * 1024
         private val LOGGER: Logger = LoggerFactory.getLogger("dxrmc")
-        private val displayedWarmup = AtomicReference<PipelineWarmup>()
+        private val activeWarmup = AtomicReference<PipelineWarmup>()
 
-        fun isWarmingPipelines(): Boolean = displayedWarmup.get() != null
+        // Capture the same settings as LevelExtractor and LevelRenderer on the render thread.
+        private fun worldEntryPipelines(minecraft: Minecraft, device: GpuDevice): List<RenderPipeline> = buildList {
+            val info = device.deviceInfo
+            val multiDraw = minecraft.multiDrawIndirect && info.limits().maxDrawIndirectDrawCount() > 0 &&
+                info.features().nonZeroFirstInstance() && !info.hintsAndWorkarounds().multiDrawIndirectHasKnownIssues()
+            val clouds = minecraft.options.cloudStatus
+            add(D3D12GUISplit.compositePipeline)
+            addAll(D3D12SceneDisplay.pipelines)
+            add(RenderPipelines.LIGHTMAP)
+            add(if (multiDraw) RenderPipelines.SOLID_TERRAIN_MULTIDRAW else RenderPipelines.SOLID_TERRAIN)
+            add(if (multiDraw) RenderPipelines.CUTOUT_TERRAIN_MULTIDRAW else RenderPipelines.CUTOUT_TERRAIN)
+            if (minecraft.options.improvedTransparency().get() && !minecraft.wireframe) {
+                val terrain = if (multiDraw) RenderPipelines.OIT_TERRAIN_MULTIDRAW else RenderPipelines.OIT_TERRAIN
+                addAll(OitStage.entries.map(terrain::getPipeline))
+                addAll(listOf(RenderPipelines.BLIT_DEPTH_BOUNDS, RenderPipelines.OIT_DEPTH_BOUNDS_CULL,
+                    RenderPipelines.BLIT_DEPTH_DURING_DEPTH_BOUNDS, RenderPipelines.OIT_COMPOSITE))
+                if (clouds != CloudStatus.OFF) {
+                    val cloud = if (clouds == CloudStatus.FAST) RenderPipelines.OIT_FLAT_CLOUDS else RenderPipelines.OIT_CLOUDS
+                    addAll(OitStage.entries.map(cloud::getPipeline))
+                }
+                addAll(OitStage.entries.map(RenderPipelines.OIT_ENTITY_SHADOW::getPipeline))
+                addAll(OitStage.entries.map(RenderPipelines.OIT_PARTICLE::getPipeline))
+            } else {
+                add(if (multiDraw) RenderPipelines.TRANSLUCENT_TERRAIN_MULTIDRAW else RenderPipelines.TRANSLUCENT_TERRAIN)
+                if (clouds != CloudStatus.OFF) add(if (clouds == CloudStatus.FAST) RenderPipelines.FLAT_CLOUDS else RenderPipelines.CLOUDS)
+                add(RenderPipelines.ENTITY_SHADOW)
+                add(RenderPipelines.TRANSLUCENT_PARTICLE)
+            }
+            addAll(listOf(
+                RenderPipelines.SKY, RenderPipelines.END_SKY, RenderPipelines.CELESTIAL, RenderPipelines.STARS,
+                RenderPipelines.SUNRISE_SUNSET, RenderPipelines.BLIT_DEPTH, RenderPipelines.INTEGRATE_DEPTH,
+                RenderPipelines.ENTITY_SOLID, RenderPipelines.ENTITY_CUTOUT, RenderPipelines.ENTITY_CUTOUT_CULL,
+                RenderPipelines.OPAQUE_PARTICLE, RenderPipelines.SOLID_BLOCK, RenderPipelines.CUTOUT_BLOCK,
+                RenderPipelines.ITEM_CUTOUT, RenderPipelines.CROSSHAIR, RenderPipelines.VIGNETTE,
+                RenderPipelines.LINES, RenderPipelines.SECONDARY_BLOCK_OUTLINE,
+            ))
+        }
 
-        fun warmupProgress(): Pair<Int, Int>? = displayedWarmup.get()?.let { it.completed to it.pipelines.size }
+        fun requestWorldPipelines(): Boolean {
+            val work = activeWarmup.get() ?: return false
+            work.worldRequested = true
+            return work.completed < work.worldPipelineCount
+        }
+
+        fun warmupProgress(): Pair<Int, Int>? = activeWarmup.get()?.let {
+            val done = it.completed
+            if (done < it.worldPipelineCount) done to it.worldPipelineCount else null
+        }
 
         fun isStartupPipeline(pipeline: RenderPipeline): Boolean = when (pipeline) {
             RenderPipelines.GUI, RenderPipelines.GUI_TEXTURED, RenderPipelines.GUI_TEXTURED_PREMULTIPLIED_ALPHA,
-            RenderPipelines.GUI_TEXT, RenderPipelines.GUI_TEXT_GRAYSCALE, RenderPipelines.PANORAMA -> true
+            RenderPipelines.GUI_TEXT, RenderPipelines.GUI_TEXT_GRAYSCALE, RenderPipelines.PANORAMA,
+            RenderPipelines.MOJANG_LOGO, RenderPipelines.ANIMATE_SPRITE_BLIT,
+            RenderPipelines.ANIMATE_SPRITE_INTERPOLATE -> true
             RenderPipelines.TRACY_BLIT -> TracyClient.isAvailable()
             else -> false
         }
