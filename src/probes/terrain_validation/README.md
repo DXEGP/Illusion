@@ -26,7 +26,7 @@ Windows DXGI ETW 可采集 CPU 侧 Present 间隔。关闭 FG，按客户端 PID
 
 1. 选同一存档、资源包、路线和编辑序列。高速飞行加载新区块观察上传压力；沿区块边界连续编辑观察局部重建与搬迁；多层玻璃和水面观察 OIT。冷启动、热缓存、资源重载分开记录。建议交替采集至少三轮，保留每轮样本数，固定暖机及截取区间。
 2. 固定实际设备、驱动、后端、世界与显示尺寸、SR、OIT、帧节奏及采集开销。测地形开销时关 FG；专测 FG 时从原始轨迹识别对应的真实渲染帧。改变 OIT 算法的端到端结果单独标识。JFR 用于 JVM 分配、编译与锁等待；内置 D3D12RenderProf 每 300 帧报告均值，用来找 CPU 热段，不能从均值还原尾延迟。
-3. Windows 实机可在开发配置 `config/dxr_mc-client.toml` 的 debug 表启用 `pixTimingCapture`，按绑定键（默认 F9）采固定路线，保留 `run/pix/` 下的原始 capture。在 PIX 时间线上按同一帧边界导出逐帧毫秒。CPU 相邻真实帧起点间隔、GPU 整帧执行时长各存一组；GPU 子阶段单列。帧关联或阶段边界不明确时标为缺测。保留导出列名、工具版本和选择窗口；compare.py 接受带表头的 UTF-8 CSV，每行一个真实渲染帧。
+3. Windows 用 WPR 同录 CPU 和 GPU ETW，配合 JFR 栈和 WinDbg 加载同一构建的 DLL、PDB。按进程和场景时间对齐线程切换、Ready、Present、GC 和 JVM 调用，分别记录事件丢失和缺测。不要启动附加 PIX 或 Nsight。原生光栅对照关闭 AA、超分、帧生成、时域和 Reflex，保留 `inactivityFpsLimit:"never"`，明确记录手动上限及垂直同步。GPU 阶段计时单独开启 `debug.profiling` 和 DEBUG 日志，不混入对照。compare.py 接受带表头的 UTF-8 CSV，每行一个真实渲染帧。
 4. 在同一采样窗口另外记录上传／搬迁字节、显存峰值、可见与候选 meshlet 数和各 GPU 阶段时长。真实计数器随相应渲染工作包实现；缺失时记录缺测。使用同版本多轮抖动评估差异，判断页大小和 region 大小的收益。
 
 ## 比较两个版本
@@ -44,7 +44,7 @@ Windows DXGI ETW 可采集 CPU 侧 Present 间隔。关闭 FG，按客户端 PID
     "backend": "d3d12", "resolution": "2560x1440", "render_scale": "1.0",
     "resource_pack": "pack hash", "oit": "implementation/version",
     "sr": "off", "fg": "off", "frame_pacing": "vsync off, uncapped",
-    "capture_source": "PIX timing/version", "metric": "real_frame_interval_ms"
+    "capture_source": "WPR GPU / DxgKrnl 184", "metric": "real_frame_interval_ms"
   },
   "runs": {"01": "route-01.csv", "02": "route-02.csv", "03": "route-03.csv"}
 }

@@ -4,6 +4,7 @@ import com.llamalad7.mixinextras.injector.wrapoperation.Operation
 import com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation
 import com.llamalad7.mixinextras.sugar.Local
 import com.mojang.blaze3d.systems.RenderSystem
+import io.github.dxegp.d3d12.device.isD3D12BackendActive
 import io.github.dxegp.render.terrain.mesh.TerrainGeometryExtractionSource
 import io.github.dxegp.render.terrain.mesh.TerrainSectionTarget
 import net.minecraft.client.renderer.chunk.ChunkSectionLayer
@@ -32,6 +33,11 @@ abstract class SectionUploadTargetMixin : TerrainSectionTarget {
     @Shadow protected abstract fun setSectionMesh(mesh: SectionMesh): SectionMesh
 
     @Shadow private var uploadedTime: Long = 0L
+
+    @Inject(method = ["resortTransparency"], at = [At("HEAD")], cancellable = true, require = 1, allow = 1)
+    private fun D3D12SkipTerrainResort(callback: CallbackInfo) {
+        if (isD3D12BackendActive()) callback.cancel()
+    }
 
     @Inject(method = ["reset"], at = [At(value = "INVOKE", target = "Ljava/util/concurrent/locks/ReentrantLock;lock()V")],
         cancellable = true, require = 1, allow = 1)

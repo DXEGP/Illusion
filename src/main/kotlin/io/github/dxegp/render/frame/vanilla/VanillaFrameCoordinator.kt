@@ -30,6 +30,7 @@ import io.github.dxegp.render.temporal.D3D12Temporal
 import io.github.dxegp.render.temporal.RecordedLevelProjection
 import io.github.dxegp.render.frameprep.FrameInputCoordinates
 import io.github.dxegp.d3d12.device.D3D12Device
+import io.github.dxegp.diagnostics.D3D12RenderProf
 import io.github.dxegp.d3d12.command.D3D12CommandEncoderBackend
 import io.github.dxegp.d3d12.resource.D3D12GpuTexture
 import net.minecraft.client.Minecraft
@@ -352,7 +353,9 @@ object VanillaFrameCoordinator {
             val inputs = checkNotNull(frameInputs)
             hadWorldFrame = true
             if (directRasterTarget == null) WorldTransparencyCapture.begin(inputs)
-            if (inputs.settings.reconstructionBackend == MCDR_ABI.SR_BACKEND_DLSS) {
+            if (inputs.settings.reconstructionBackend == MCDR_ABI.SR_BACKEND_DLSS ||
+                (inputs.settings.frameGenerationBackend == MCDR_ABI.FG_BACKEND_DLSSG &&
+                    inputs.settings.frameGenerationMode != 0)) {
                 DeepLearningSuperSampling.pclFrameBegin()
             }
             recordNativeFrame { ctx -> VanillaFrameWire.begin(ctx, inputs) }
@@ -410,6 +413,7 @@ object VanillaFrameCoordinator {
                 color.getWidth(0) == frame.width && color.getHeight(0) == frame.height) {
                 "World attachments changed after camera freeze"
             }
+            D3D12RenderProf.markGpu(D3D12RenderProf.GpuPoint.WORLD)
         } catch (failure: Throwable) {
             abortActiveFrame(failure)
             throw failure
@@ -608,7 +612,10 @@ object VanillaFrameCoordinator {
     }
 
     private fun settlePreviousDisplayFrame(encoder: D3D12CommandEncoderBackend): DisplayPresentOutcome? {
-        return when (val settled = encoder.settleDisplayPresentation(2_000L)) {
+        val settings = pendingPresentedFrame?.frame?.settings
+        val timeoutMs = if (settings?.frameGenerationBackend == MCDR_ABI.FG_BACKEND_DLSSG &&
+            settings.frameGenerationMode != 0) 15_000L else 2_000L
+        return when (val settled = encoder.settleDisplayPresentation(timeoutMs)) {
             DisplayFrameSettlement.Empty -> {
                 check(pendingPresentedFrame == null) { "Display candidate has no native presentation result" }
                 null

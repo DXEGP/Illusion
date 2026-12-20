@@ -313,8 +313,7 @@ object RenderConfiguration {
     }
 
     private fun normalize(value: Settings): Settings {
-        val dlssGeneration = value.frameGenerationBackend == MCDR_ABI.FG_BACKEND_DLSSG && value.frameGenerationMode != 0
-        val backend = if (value.antiAliasing == D3D12AntiAliasing.DLAA || dlssGeneration) SrBackend.DLSS else value.srBackend
+        val backend = if (value.antiAliasing == D3D12AntiAliasing.DLAA) SrBackend.DLSS else value.srBackend
         val aa = when {
             value.antiAliasing == D3D12AntiAliasing.DLAA -> value.antiAliasing
             backend == SrBackend.DLSS || (backend != SrBackend.NONE && value.antiAliasing == D3D12AntiAliasing.TAA) ->

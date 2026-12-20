@@ -130,6 +130,12 @@ abstract class LevelRendererMeshCaptureMixin {
         original: Operation<Array<GpuBufferSlice>>): Array<GpuBufferSlice> =
         if ((d3d12Extraction != null || d3d12Resident != null) && groups.isEmpty()) emptyArray() else original.call(data, groups)
 
+    @Inject(method = ["scheduleTranslucentSectionResort"], at = [At("HEAD")], cancellable = true,
+        require = 1, allow = 1)
+    private fun D3D12SkipTerrainResortScan(callback: CallbackInfo) {
+        if (isD3D12BackendActive()) callback.cancel()
+    }
+
     @Inject(method = ["resetLevelRenderData"], at = [At("HEAD")])
     private fun D3D12ClearMeshCapture(callback: CallbackInfo) {
         d3d12PreviousBatches = emptyMap()

@@ -3,6 +3,8 @@ package io.github.dxegp.diagnostics
 import com.sun.management.ThreadMXBean
 import io.github.dxegp.config.D3D12Settings
 import io.github.dxegp.d3d12.device.isD3D12BackendActive
+import io.github.dxegp.d3d12.device.D3D12Device
+import io.github.dxegp.d3d12.ffi.MCDR_ABI
 import io.github.dxegp.d3d12.shader.D3D12StackSampler
 import java.lang.management.ManagementFactory
 import java.util.Locale
@@ -180,10 +182,30 @@ object D3D12RenderProf {
         }
     }
 
+    enum class GpuPoint { DISPLAY, WORLD, OPAQUE, BOUNDS, TRANSMITTANCE, ACCUMULATE, COMPOSITE }
+
+    private var gpuSampling = false
+    private var gpuFrames = 0
+    private val gpuTotals = LongArray(GpuPoint.entries.size)
+    private val gpuSamples = IntArray(GpuPoint.entries.size)
+
+    fun markGpu(point: GpuPoint) {
+        if (!gpuSampling) return
+        D3D12Device.sharedCommandEncoder()?.recordCommands { MCDR_ABI.D3D12MarkGpuTiming(it, point.ordinal) }
+    }
+
     /** 帧首：累计相邻帧起始的时间差（即真实 frameInterval）。 */
     @JvmStatic
     fun frameStart() {
         beginAllocationSample()
+        val sampleGpu = D3D12Settings.profiling && IllusionLogger.debugEnabled() && isD3D12BackendActive()
+        if (gpuSampling != sampleGpu) {
+            gpuSampling = sampleGpu
+            gpuFrames = 0
+            MCDR_ABI.D3D12SetGpuTimingEnabled(gpuSampling)
+            gpuSamples.fill(0)
+            gpuTotals.fill(0)
+        }
         if (!ENABLED) {
             return
         }
@@ -202,6 +224,25 @@ object D3D12RenderProf {
     @JvmStatic
     fun frameEnd() {
         endAllocationSample()
+        if (gpuSampling) {
+            val report = ++gpuFrames % INTERVAL == 0
+            for (point in GpuPoint.entries) {
+                if (point == GpuPoint.WORLD) continue
+                val slot = point.ordinal
+                val elapsed = MCDR_ABI.D3D12ReadGpuTimingNs(slot)
+                if (elapsed > 0L) {
+                    gpuTotals[slot] += elapsed
+                    gpuSamples[slot]++
+                }
+                if (report && gpuSamples[slot] > 0) {
+                    val samples = gpuSamples[slot]
+                    val micros = gpuTotals[slot] / (samples * 1000L)
+                    IllusionLogger.debugMessage("GPU ${point.name}: ${micros} us (n=$samples)")
+                    gpuTotals[slot] = 0L
+                    gpuSamples[slot] = 0
+                }
+            }
+        }
         if (!ENABLED) {
             return
         }

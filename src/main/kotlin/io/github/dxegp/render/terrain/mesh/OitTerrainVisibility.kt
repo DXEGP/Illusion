@@ -10,10 +10,9 @@ import io.github.dxegp.d3d12.resource.D3D12GpuBuffer
 import io.github.dxegp.d3d12.resource.D3D12TransientMemory
 import io.github.dxegp.d3d12.resource.D3D12UploadRead
 import io.github.dxegp.d3d12.resource.D3D12UploadRecording
+import net.minecraft.client.renderer.oit.OitStage
 
 internal class OitTerrainVisibility : AutoCloseable {
-    private enum class Stage { DepthBounds, Transmittance, Accumulate }
-
     private class Uniform(
         val slice: GpuBufferSlice,
         val buffer: D3D12GpuBuffer,
@@ -30,21 +29,15 @@ internal class OitTerrainVisibility : AutoCloseable {
         val vrsBand: FloatArray,
         val uniforms: Array<Uniform>,
         val pages: List<D3D12TerrainWorkGraph.Prepared>,
-        var nextStage: Stage,
+        var nextStage: OitStage,
     )
 
     private var visibility: Visibility? = null
 
     fun record(layer: D3D12TerrainLayer, transient: D3D12TransientMemory, vrsBand: FloatArray,
         prepare: () -> List<D3D12TerrainWorkGraph.Prepared>, draw: (List<D3D12TerrainWorkGraph.Prepared>) -> Unit) {
-        val graph = layer.pipeline.terrainGraph
-        val stage = when (graph?.location) {
-            "minecraft:pipeline/oit_depth_bounds_terrain_multidraw" -> Stage.DepthBounds
-            "minecraft:pipeline/oit_transmittance_terrain_multidraw" -> Stage.Transmittance
-            "minecraft:pipeline/oit_accumulate_terrain_multidraw" -> Stage.Accumulate
-            else -> null
-        }
-        val program = graph?.visibility
+        val stage = D3D12TerrainWorkGraph.transparencyStage(layer.pipeline.info())
+        val program = layer.pipeline.terrainGraph?.visibility
         if (stage == null || program == null) {
             val pages = prepare()
             try { draw(pages) } finally { pages.forEach { it.close() } }
@@ -66,12 +59,12 @@ internal class OitTerrainVisibility : AutoCloseable {
             }) {
             try {
                 draw(previous.pages)
-                previous.nextStage = Stage.Accumulate
+                previous.nextStage = OitStage.ACCUMULATE
             } catch (failure: Throwable) {
                 close()
                 throw failure
             } finally {
-                if (stage == Stage.Accumulate) close()
+                if (stage == OitStage.ACCUMULATE) close()
             }
             return
         }
@@ -80,7 +73,7 @@ internal class OitTerrainVisibility : AutoCloseable {
         val pages = prepare()
         try {
             draw(pages)
-            if (stage == Stage.Accumulate || depth == 0L) return
+            if (stage == OitStage.ACCUMULATE || depth == 0L) return
             val uniforms = Array(program.bindings.size) { index ->
                 val slice = layer.uniforms[program.bindings[index]] ?: return
                 val buffer = slice.buffer() as? D3D12GpuBuffer ?: return
@@ -89,7 +82,7 @@ internal class OitTerrainVisibility : AutoCloseable {
                 } else null
                 Uniform(slice, buffer, buffer.recordedWriteRevision, upload)
             }
-            val next = if (stage == Stage.DepthBounds) Stage.Transmittance else Stage.Accumulate
+            val next = if (stage == OitStage.DEPTH_BOUNDS) OitStage.TRANSMITTANCE else OitStage.ACCUMULATE
             visibility = Visibility(layer, program, recording, depth, cull, vrsBand, uniforms, pages, next)
         } finally {
             if (visibility == null) pages.forEach { it.close() }

@@ -371,7 +371,7 @@ object IllusionConfig {
                 "GPU to catch up once (the old context is destroyed)."
             )
             .translation("dxr_mc.configuration.sr.backend")
-            .defineEnum("backend", SrBackend.DLSS)
+            .defineEnum("backend", SrBackend.NONE)
 
         SR_SHARPNESS = BUILDER
             .comment(

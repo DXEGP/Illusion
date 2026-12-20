@@ -32,7 +32,8 @@ internal object DisplayFrameSubmission {
         val current = canonicalCamera(frame.current, frame)
         val previous = frame.previous?.let { canonicalCamera(it, frame) }
         val transparency = WorldTransparencyCapture.current(frame)
-        val rasterMotionComplete = D3D12RasterMotionCapture.worldMotionComplete()
+        val rasterMotionComplete = D3D12RasterMotionCapture.worldMotionComplete() &&
+            (!transparency.validateOitPixels || D3D12Velocity.currentOitCoverageRecorded())
         val particleMotionComplete = D3D12ParticleMotionCapture.opaqueMotionComplete(frame)
         val worldGuides = DisplayWorldGuides(transparency, when {
             !rasterMotionComplete -> DisplayWorldGuideAvailability.RASTER_MOTION_UNAVAILABLE

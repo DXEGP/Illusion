@@ -9,6 +9,7 @@ import java.lang.foreign.Arena
 import java.lang.foreign.MemorySegment
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.nio.IntBuffer
 import java.util.IdentityHashMap
 
 internal class D3D12RenderPassCommands(private val context: MCDR_ABI.CommandContextHandle) : AutoCloseable {
@@ -32,6 +33,8 @@ internal class D3D12RenderPassCommands(private val context: MCDR_ABI.CommandCont
 
     private var storage = MemorySegment.NULL
     private var buffer = ByteBuffer.allocate(0)
+    private var words = buffer.asIntBuffer()
+    private var batchScratch: IntBuffer? = null
     private var size = 0
     private var failure: Throwable? = null
     private var terrainRasterHandle = 0L
@@ -106,7 +109,7 @@ internal class D3D12RenderPassCommands(private val context: MCDR_ABI.CommandCont
         append(Opcode.DESCRIPTORS, bytes) {
             for (index in packet.entries.indices) {
                 putPair(packet.types[index], packet.texelFormats[index])
-                putLong(packet.buffers[index]).putLong(packet.views[index])
+                putLong(packet.buffers[index]).putLong(packet.views[index]).putLong(packet.samplers[index])
                 putLong(packet.offsets[index]).putLong(packet.lengths[index])
             }
         }
@@ -141,15 +144,30 @@ internal class D3D12RenderPassCommands(private val context: MCDR_ABI.CommandCont
 
     enum class DrawKind(val value: Int, val elements: Int) {
         DIRECT(0, 2),
-        INDEXED(1, 3),
+        INDEXED(1, 3);
+
+        fun checkParameters(source: IntBuffer, count: Int): Int {
+            val required = Math.multiplyExact(count, elements)
+            if (source.remaining() < required) throw java.nio.BufferUnderflowException()
+            return required
+        }
     }
 
-    fun multiDraw(kind: DrawKind, parameters: IntArray, count: Int, instances: Int, firstInstance: Int) {
+    fun batchParameters(elements: Int): IntBuffer {
+        val existing = batchScratch
+        if (existing != null && existing.capacity() >= elements) return existing.clear().limit(elements)
+        return IntBuffer.allocate(elements).also { batchScratch = it }
+    }
+
+    fun multiDraw(kind: DrawKind, parameters: IntBuffer, count: Int, instances: Int, firstInstance: Int) {
         val elements = Math.multiplyExact(count, kind.elements)
         val bytes = Math.multiplyExact(Math.addExact(elements, 3), Int.SIZE_BYTES)
         append(Opcode.MULTI_DRAW, bytes) {
             putPair(instances, firstInstance).putInt(kind.value)
-            for (index in 0 until elements) putInt(parameters[index])
+            val start = parameters.position()
+            words.put(position() / Int.SIZE_BYTES, parameters, start, elements)
+            parameters.position(start + elements)
+            position(position() + elements * Int.SIZE_BYTES)
         }
     }
 
@@ -198,8 +216,10 @@ internal class D3D12RenderPassCommands(private val context: MCDR_ABI.CommandCont
     override fun close() {
         discard()
         packets.clear()
+        batchScratch = null
         storage = MemorySegment.NULL
         buffer = ByteBuffer.allocate(0)
+        words = buffer.asIntBuffer()
     }
 
     private inline fun append(opcode: Opcode, payloadBytes: Int, write: ByteBuffer.() -> Unit) {
@@ -223,5 +243,6 @@ internal class D3D12RenderPassCommands(private val context: MCDR_ABI.CommandCont
         val nextBuffer = nextStorage.asByteBuffer().order(ByteOrder.LITTLE_ENDIAN)
         storage = nextStorage
         buffer = nextBuffer
+        words = nextBuffer.asIntBuffer()
     }
 }

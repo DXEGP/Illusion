@@ -25,4 +25,7 @@ output.DXRMRasterMotion = float4(isfinite(depth) ? depth : 1.0, 0.0, @INVALID_DE
 if (replaces && isfinite(depth)) {
     output.DXRMRasterMotion = float4(depth, 0.0, @CAMERA_SURFACE@, 1.0);
 }
+#elif @CONSERVATIVE_TRANSPARENT@
+// OIT writes the closest contributing depth, including partial coverage.
+if (!DXRMRasterFiniteColor || !isfinite(depth)) output.DXRMRasterMotion.z = @SURFACE_INVALID@;
 #endif

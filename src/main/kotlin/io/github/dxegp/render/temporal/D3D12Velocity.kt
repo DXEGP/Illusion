@@ -8,6 +8,7 @@ import io.github.dxegp.render.frame.vanilla.VanillaFrameCoordinator
 import io.github.dxegp.render.frame.vanilla.VanillaFrameInputResources
 import io.github.dxegp.render.frame.vanilla.VanillaFrameInputs
 import io.github.dxegp.render.reconstruction.ReconstructionFrameInputs
+import io.github.dxegp.render.presentation.display.WorldTransparencyCapture
 
 import com.mojang.renderpearl.api.GpuFormat
 import com.mojang.renderpearl.api.buffers.GpuBuffer
@@ -46,6 +47,8 @@ internal class OpaqueMotionInputs(
 
 object D3D12Velocity {
     private enum class MotionPhase { OPAQUE, FINAL }
+
+    private enum class RasterGuideMode(val shaderValue: Float) { ABSENT(0f), MOTION(1f), VALIDATE_OIT(2f) }
 
     private class MotionSources(
         val frame: VanillaFrameInputs,
@@ -137,6 +140,7 @@ object D3D12Velocity {
 
     /** Last recorded frame. DLSS records early, so the later call from `blitFromTexture` must short-circuit. */
     private var recordedFrame: Long = FRAME_NONE
+    private var recordedRasterGuideMode = RasterGuideMode.ABSENT
 
     private var disabledReason: String? = null
 
@@ -180,6 +184,10 @@ object D3D12Velocity {
     fun currentCoverageHandle(): Long = if (isActive() &&
         recordedFrame == VanillaFrameCoordinator.currentFrame()?.identity?.realFrameId)
         currentCoverage?.handle() ?: 0L else 0L
+
+    @Synchronized
+    internal fun currentOitCoverageRecorded(): Boolean =
+        recordedRasterGuideMode == RasterGuideMode.VALIDATE_OIT && currentCoverageHandle() != 0L
 
     internal fun motionCoverage(): MotionCoverage = when {
         D3D12RasterMotion.view() != null -> MotionCoverage.CAMERA_WITH_RASTER_ENTITY_MODELS
@@ -380,10 +388,17 @@ object D3D12Velocity {
         val prevJitter = doubleArrayOf(previousCamera.jitterX, previousCamera.jitterY)
         val camDelta = floatArrayOf((camera.originX - previousCamera.originX).toFloat(),
             (camera.originY - previousCamera.originY).toFloat(), (camera.originZ - previousCamera.originZ).toFloat())
+        val rasterGuideMode = when {
+            sources.raster == null -> RasterGuideMode.ABSENT
+            sources.phase == MotionPhase.FINAL && frame.settings.frameGenerationMode != 0 &&
+                frame.settings.frameGenerationBackend != 0 && WorldTransparencyCapture.current(frame).validateOitPixels ->
+                RasterGuideMode.VALIDATE_OIT
+            else -> RasterGuideMode.MOTION
+        }
         if (!writeParameters(uniformBuffer, prevViewProj, invCurr, w, h, rows,
                 jitter[0].toFloat(), jitter[1].toFloat(),
                 prevJitter[0].toFloat(), prevJitter[1].toFloat(),
-                camDelta[0], camDelta[1], camDelta[2], sources.raster)) {
+                camDelta[0], camDelta[1], camDelta[2], rasterGuideMode)) {
             return false
         }
 
@@ -440,7 +455,10 @@ object D3D12Velocity {
         }
         if (!recorded) return false
         when (sources.phase) {
-            MotionPhase.FINAL -> recordedFrame = frame.identity.realFrameId
+            MotionPhase.FINAL -> {
+                recordedRasterGuideMode = rasterGuideMode
+                recordedFrame = frame.identity.realFrameId
+            }
             MotionPhase.OPAQUE -> opaqueSources = sources
         }
         return true
@@ -569,13 +587,13 @@ object D3D12Velocity {
     /**
      * Writes the parameter block: 0..15 `PrevViewProj`, 16..31 `InvCurrViewProj`, 32 `ScreenSize`,
      * 34 `ObjectParams` (x = rows + 1, y = motion cap in pixels), 36 `JitterPixels`, 38 `PrevJitterPixels`,
-     * 40..42 `CameraDelta`; 172 B used, padded to 256. Map directly — `writeToBuffer` detours through
+     * 40..42 `CameraDelta`, 43 raster guide mode. Map directly because `writeToBuffer` detours through
      * [D3D12Temporal.interceptWrite].
      */
     private fun writeParameters(buffer: GpuBufferSlice, prevViewProj: FloatArray,
         invCurrViewProj: FloatArray, w: Int, h: Int, rows: Int,
         jitterX: Float, jitterY: Float, prevJitterX: Float, prevJitterY: Float,
-        camDeltaX: Float, camDeltaY: Float, camDeltaZ: Float, raster: D3D12GpuTextureView?): Boolean {
+        camDeltaX: Float, camDeltaY: Float, camDeltaZ: Float, rasterGuideMode: RasterGuideMode): Boolean {
         return try {
             buffer.map(false, true).use { view ->
                 val fb: FloatBuffer = view.data().order(ByteOrder.LITTLE_ENDIAN).asFloatBuffer()
@@ -592,7 +610,7 @@ object D3D12Velocity {
                 fb.put(camDeltaX)
                 fb.put(camDeltaY)
                 fb.put(camDeltaZ)
-                fb.put(if (raster != null) 1f else 0f)
+                fb.put(rasterGuideMode.shaderValue)
                 while (fb.position() < 64) {
                     fb.put(0.0f)
                 }
@@ -725,5 +743,7 @@ object D3D12Velocity {
     private val PIXEL_HLSL: String = D3D12ShaderSourceFiles.template(
         "temporal/velocity.ps.hlsl", "CELESTIAL_VALID" to D3D12RasterMotionTuple.CELESTIAL_VALID,
         "CAMERA_SURFACE" to D3D12RasterMotionTuple.CAMERA_SURFACE,
+        "OIT_SURFACE" to D3D12RasterMotionTuple.OIT_SURFACE,
+        "VALIDATE_OIT" to RasterGuideMode.VALIDATE_OIT.shaderValue,
     )
 }

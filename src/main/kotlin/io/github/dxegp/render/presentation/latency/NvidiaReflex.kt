@@ -2,7 +2,6 @@ package io.github.dxegp.render.presentation.latency
 
 import com.mojang.serialization.Codec
 import io.github.dxegp.Illusion
-import io.github.dxegp.render.presentation.framegen.FrameGeneration
 import io.github.dxegp.d3d12.ffi.MCDR_ABI
 import io.github.dxegp.d3d12.device.isD3D12BackendActive
 import java.io.File
@@ -49,7 +48,6 @@ object NvidiaReflex {
     @JvmStatic
     fun option(): OptionInstance<Int> = OPTION
 
-    /** 当前模式（0=off 1=on 2=boost），[save] 以它为准。 */
     @JvmStatic
     fun mode(): Int = currentMode
 
@@ -59,12 +57,13 @@ object NvidiaReflex {
 
     private var currentMode: Int = DEFAULT_MODE
 
-    private var modeBeforeFrameGeneration: Int = 0
-    private var forcedByFrameGeneration: Boolean = false
+    var requiredByFrameGeneration = false
+        private set
+    private var preferredMode = DEFAULT_MODE
 
     private fun push(mode: Int) {
-        val effective = if (mode == 0 && FrameGeneration.isEnabled()) 1 else mode
-        currentMode = effective
+        if (!requiredByFrameGeneration || mode != 1 || preferredMode != 0) preferredMode = mode
+        currentMode = if (mode == 0 && requiredByFrameGeneration) 1 else mode
         if (isD3D12BackendActive()) applyDeviceMode()
     }
 
@@ -73,24 +72,19 @@ object NvidiaReflex {
     /** 帧生成强制开启入口：必须同时写选项与 native —— 只写选项在 `Options.load` 期间不触发回调。 */
     @JvmStatic
     fun forceOn() {
-        if (currentMode != 0) {
-            return
-        }
-        modeBeforeFrameGeneration = currentMode
-        forcedByFrameGeneration = true
-        OPTION.set(1)
+        requiredByFrameGeneration = true
+        if (currentMode != 0) return
         push(1)
+        OPTION.set(currentMode)
     }
 
     /** 帧生成关掉时还原被强制前的选择，只还原强制过的那次。 */
     @JvmStatic
     fun releaseFrameGenerationForce() {
-        if (!forcedByFrameGeneration) {
-            return
-        }
-        forcedByFrameGeneration = false
-        OPTION.set(modeBeforeFrameGeneration)
-        push(modeBeforeFrameGeneration)
+        if (!requiredByFrameGeneration) return
+        requiredByFrameGeneration = false
+        push(preferredMode)
+        OPTION.set(currentMode)
     }
 
     @JvmStatic
@@ -104,6 +98,7 @@ object NvidiaReflex {
                 val byName = MODE_NAMES.indexOf(raw).takeIf { it >= 0 }
                 val value = byName ?: raw.toIntOrNull()?.takeIf { it in MODE_NAMES.indices }
                 if (value != null) {
+                    preferredMode = value
                     OPTION.set(value)
                 }
                 break
@@ -127,7 +122,7 @@ object NvidiaReflex {
             val eol = System.lineSeparator()
             val kept = file.readLines(StandardCharsets.UTF_8)
                 .filterNot { line -> line.startsWith("$OPTIONS_KEY:") }
-            val text = (kept + "${OPTIONS_KEY}:${MODE_NAMES[currentMode]}").joinToString(eol) + eol
+            val text = (kept + "${OPTIONS_KEY}:${MODE_NAMES[preferredMode]}").joinToString(eol) + eol
             file.writeText(text, StandardCharsets.UTF_8)
         } catch (t: Throwable) {
             Illusion.LOGGER.warn("could not write $OPTIONS_KEY to $file", t)

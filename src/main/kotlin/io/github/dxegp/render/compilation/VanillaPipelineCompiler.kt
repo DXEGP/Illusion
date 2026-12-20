@@ -37,6 +37,7 @@ import io.github.dxegp.d3d12.shader.injectShaderDefines
 import io.github.dxegp.render.frameprep.FramePrepPrograms
 import io.github.dxegp.render.presentation.D3D12GUISplit
 import io.github.dxegp.render.presentation.D3D12SceneDisplay
+import io.github.dxegp.render.transparency.D3D12OitShaders
 import net.minecraft.client.CloudStatus
 import net.minecraft.client.Minecraft
 import net.minecraft.client.renderer.RenderPipelines
@@ -916,7 +917,8 @@ internal class VanillaPipelineCompiler(
     private fun compileShader(key: ShaderCompilationKey,
         shaderSource: ShaderSource?): D3D12IntermediaryShaderModule {
         val allowFallback = publishedShaderSource == null && pipelineReload == null
-        val source = (if (shaderSource != null) {
+        val oit = key.type == ShaderType.FRAGMENT && "OIT" in key.defines.flags()
+        val source = (if (oit) D3D12OitShaders.fragment(key.id) else null) ?: (if (shaderSource != null) {
             shaderSource.getShader(key.id, key.type)
         } else {
             D3D12FallbackShaderSource.get(key.id, key.type)
@@ -927,11 +929,10 @@ internal class VanillaPipelineCompiler(
             return D3D12IntermediaryShaderModule.INVALID
         }
         val sourceWithDefines = injectShaderDefines(source, key.defines)
-        val includeResolver: ((Identifier) -> String?)? = if (shaderSource != null) {
-            { id -> readShaderInclude(shaderSource, id) ?: if (allowFallback)
-                D3D12FallbackShaderSource.getInclude(id) else null }
-        } else {
-            D3D12FallbackShaderSource::getInclude
+        val includeResolver: (Identifier) -> String? = { id ->
+            (if (oit) D3D12OitShaders.include(id) else null) ?:
+                shaderSource?.let { readShaderInclude(it, id) } ?:
+                if (shaderSource == null || allowFallback) D3D12FallbackShaderSource.getInclude(id) else null
         }
         try {
             return this.getOrCreateCompiler().createIntermediary(
@@ -1110,22 +1111,19 @@ internal class VanillaPipelineCompiler(
             add(RenderPipelines.LIGHTMAP)
             add(if (multiDraw) RenderPipelines.SOLID_TERRAIN_MULTIDRAW else RenderPipelines.SOLID_TERRAIN)
             add(if (multiDraw) RenderPipelines.CUTOUT_TERRAIN_MULTIDRAW else RenderPipelines.CUTOUT_TERRAIN)
-            if (minecraft.options.improvedTransparency().get() && !minecraft.wireframe) {
-                val terrain = if (multiDraw) RenderPipelines.OIT_TERRAIN_MULTIDRAW else RenderPipelines.OIT_TERRAIN
-                addAll(OitStage.entries.map(terrain::getPipeline))
-                addAll(listOf(RenderPipelines.BLIT_DEPTH_BOUNDS, RenderPipelines.OIT_DEPTH_BOUNDS_CULL,
-                    RenderPipelines.BLIT_DEPTH_DURING_DEPTH_BOUNDS, RenderPipelines.OIT_COMPOSITE))
-                if (clouds != CloudStatus.OFF) {
-                    val cloud = if (clouds == CloudStatus.FAST) RenderPipelines.OIT_FLAT_CLOUDS else RenderPipelines.OIT_CLOUDS
-                    addAll(OitStage.entries.map(cloud::getPipeline))
-                }
-                addAll(OitStage.entries.map(RenderPipelines.OIT_ENTITY_SHADOW::getPipeline))
-                addAll(OitStage.entries.map(RenderPipelines.OIT_PARTICLE::getPipeline))
-            } else {
-                add(if (multiDraw) RenderPipelines.TRANSLUCENT_TERRAIN_MULTIDRAW else RenderPipelines.TRANSLUCENT_TERRAIN)
-                if (clouds != CloudStatus.OFF) add(if (clouds == CloudStatus.FAST) RenderPipelines.FLAT_CLOUDS else RenderPipelines.CLOUDS)
-                add(RenderPipelines.ENTITY_SHADOW)
-                add(RenderPipelines.TRANSLUCENT_PARTICLE)
+            val terrain = if (multiDraw) RenderPipelines.OIT_TERRAIN_MULTIDRAW else RenderPipelines.OIT_TERRAIN
+            addAll(OitStage.entries.map(terrain::getPipeline))
+            addAll(listOf(RenderPipelines.BLIT_DEPTH_BOUNDS, RenderPipelines.OIT_DEPTH_BOUNDS_CULL,
+                RenderPipelines.BLIT_DEPTH_DURING_DEPTH_BOUNDS, RenderPipelines.OIT_COMPOSITE, RenderPipelines.OIT_WATER_MASK))
+            if (clouds != CloudStatus.OFF) {
+                val cloud = if (clouds == CloudStatus.FAST) RenderPipelines.OIT_FLAT_CLOUDS else RenderPipelines.OIT_CLOUDS
+                addAll(OitStage.entries.map(cloud::getPipeline))
+            }
+            for (material in listOf(RenderPipelines.OIT_ENTITY, RenderPipelines.OIT_ENTITY_CULL,
+                RenderPipelines.OIT_ENTITY_EMISSIVE, RenderPipelines.OIT_ENTITY_SHADOW, RenderPipelines.OIT_EYES,
+                RenderPipelines.OIT_ITEM, RenderPipelines.OIT_TRANSLUCENT_BLOCK, RenderPipelines.OIT_PARTICLE,
+                RenderPipelines.OIT_WEATHER, RenderPipelines.OIT_WORLD_BORDER, RenderPipelines.OIT_CRUMBLING)) {
+                addAll(OitStage.entries.map(material::getPipeline))
             }
             addAll(listOf(
                 RenderPipelines.SKY, RenderPipelines.END_SKY, RenderPipelines.CELESTIAL, RenderPipelines.STARS,

@@ -17,8 +17,11 @@ import io.github.dxegp.d3d12.resource.D3D12UploadRecording
 import io.github.dxegp.d3d12.shader.D3D12CompiledShader
 import io.github.dxegp.d3d12.shader.NagaVertexAdapter
 import io.github.dxegp.d3d12.shader.D3D12ShaderSourceFiles
+import net.minecraft.client.renderer.oit.OitStage
 
 object D3D12TerrainWorkGraph {
+    private const val OIT_DEFINE = "OIT"
+
     internal class Source(val hlsl: String, val uniforms: List<D3D12TerrainVisibilityUniform>?)
 
     private val cameraMembers = listOf("CameraBlockPos", "CameraOffset", "ModelViewMat", "ProjMat")
@@ -102,9 +105,23 @@ object D3D12TerrainWorkGraph {
         check(missing.isEmpty()) { "Terrain requirements unavailable: ${missing.joinToString()}" }
     }
 
+    internal fun transparencyStage(pipeline: RenderPipeline): OitStage? {
+        val flags = pipeline.shaderDefines.flags()
+        if (OIT_DEFINE !in flags) return null
+        return when {
+            "OIT_DEPTH_BOUNDS" in flags -> OitStage.DEPTH_BOUNDS
+            "OIT_TRANSMITTANCE" in flags -> OitStage.TRANSMITTANCE
+            "OIT_ACCUMULATE" in flags -> OitStage.ACCUMULATE
+            else -> null
+        }
+    }
+
+    internal fun isOrderIndependentTransparency(pipeline: RenderPipeline): Boolean =
+        OIT_DEFINE in pipeline.shaderDefines.flags()
+
     fun requiresOrderedDraw(pipeline: RenderPipeline): Boolean {
         val location = pipeline.location.toString()
-        return !location.contains("oit_") && (location.contains("translucent") ||
+        return !isOrderIndependentTransparency(pipeline) && (location.contains("translucent") ||
             pipeline.colorTargetStates.any { it?.blendFunction()?.isPresent == true })
     }
 
@@ -163,9 +180,10 @@ object D3D12TerrainWorkGraph {
         check(batches.size <= graph.pageLimit)
         val location = compiled.info().location.toString()
         val geometryLayer = when {
+            transparencyStage(compiled.info()) != null -> "TRANSLUCENT"
             location.contains("solid_terrain") -> "SOLID"
             location.contains("cutout_terrain") -> "CUTOUT"
-            location.contains("translucent") || location.contains("oit_") -> "TRANSLUCENT"
+            location.contains("translucent") -> "TRANSLUCENT"
             else -> error("No terrain layer for $location")
         }
         val cull = D3D12Settings.meshTerrainCull

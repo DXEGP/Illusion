@@ -214,7 +214,7 @@ JVM 的 requested/applied 表达配置请求与成功发布；native 的运行�
 
 只有能力表声明 `needsReflex` 的后端强制 Reflex。RenderConfiguration 成功发布该配置后调用 `forceOn()`；关闭或切换到不要求 Reflex 的配置后调用 `releaseFrameGenerationForce()`，恢复用户偏好。准备未成功时不提前改变 Reflex 生效状态。
 
-为什么不能只写 `OPTION.set(1)`：`Options.load()` 期间 `OptionInstance.set` 不触发回调，写了选项但 native 没收到，于是「界面显示开、实际没开」。所以强制路径必须同时写选项与 native 两处。同样的理由，`save()` 写的是 `currentMode` 而不是 `OPTION.get()`：原版在某些时机会把选项重置回默认值，信选项就会把用户的选择弄丢。
+`Options.load()` 期间选项回调可能不执行，切换时同时更新界面和设备。`currentMode` 表示生效模式，`save()` 只保存用户选择的 `preferredMode`。用户选了 off 时，DLSS-G 运行期间显示 on，关闭 DLSS-G 后恢复 off。主动选择 boost 会保存该选择。
 
 ### 3.3 限帧
 
@@ -298,7 +298,7 @@ JVM 的 requested/applied 表达配置请求与成功发布；native 的运行�
 11. **设备移除后跳过所有帧生成钩子**，且只警告一次。
 12. **Reflex 关闭时仍每帧调用 sleep 与 PCL 标记**（mode = `eOff`）。
 13. **强制 Reflex 必须同时写选项与 native**：只写选项在 `Options.load()` 期间不生效。
-14. **Reflex 与 SR 前提由配置和能力表决定**：DLSS-G 要求 DLSS 与 Reflex；其他后端按各自 needsReflex/latencyProvider 处理。
+14. DLSS-G 必须启用 Streamline Reflex，可在原生分辨率单独使用。只启用帧生成时也要在帧首取得令牌，提交相机、深度、运动、无界面颜色和 UI，并用同一令牌标识 Present。正常结束且没有超分消费者时只清理超分历史。
 15. **进程内只有一个 Reflex 上下文、一个 XeLL 上下文**（XeLL 是进程级单例）。
 16. **帧生成读取 native 已复制的冻结帧与晚期 DisplayFrameInputs**；PreparedFrame 仅用于世界 AA/SR，独立 JVM SDK 常量通道已删除。
 17. **native 拥有连续历史参考原点与 SDK 转换**，先求 double 位置差再转 float。pending 候选、SDK accepted、实际 Present committed 分阶段推进；失败或中断失效历史，资源按 fence 保留。wrapped-FG 在提前 tag 新帧前先结算上一 pending Present。

@@ -439,9 +439,12 @@ sourceSets.named("main") {
     resources.srcDir(copyNative)
 }
 
-val shaderProcessorRoot = file(providers.gradleProperty("shaderProcessorRoot").getOrElse(
-    if (file("../Illusion-shaders-extension").isDirectory) "../Illusion-shaders-extension"
-    else "../../Illusion-shaders-extension"))
+val shaderProcessorRoot = providers.gradleProperty("shaderProcessorRoot").orNull?.let { file(it) } ?: run {
+    val candidates = listOf("Illusion-Shaders-Processor", "Illusion-shaders-extension").flatMap { name ->
+        listOf(file("../$name"), file("../../$name"))
+    }
+    candidates.firstOrNull { it.resolve("Cargo.toml").isFile } ?: candidates.first()
+}
 val nagaRoot = File(shaderProcessorRoot.parentFile, "naga-for-hlsl")
 val buildShaderProcessor = tasks.register<Exec>("buildShaderProcessor") {
     group = "build"

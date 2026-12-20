@@ -7,6 +7,9 @@ import com.llamalad7.mixinextras.sugar.Local
 import com.llamalad7.mixinextras.sugar.Share
 import com.llamalad7.mixinextras.sugar.ref.LocalRef
 import com.mojang.blaze3d.vertex.BufferBuilder
+import com.mojang.blaze3d.vertex.ByteBufferBuilder
+import com.mojang.blaze3d.vertex.MeshData
+import com.mojang.blaze3d.vertex.VertexSorting
 import io.github.dxegp.d3d12.device.isD3D12BackendActive
 import io.github.dxegp.render.terrain.mesh.D3D12CompiledGeometryResult
 import io.github.dxegp.render.terrain.mesh.D3D12ModelParts
@@ -97,6 +100,15 @@ abstract class SectionCompilerSourcesMixin {
         @Share("terrainSources") capture: LocalRef<D3D12TerrainLayerSources.Capture?>) {
         if (isD3D12BackendActive()) capture.set(D3D12TerrainLayerSources.Capture())
     }
+
+    @WrapOperation(method = [COMPILE], at = [At(value = "INVOKE", target =
+        "Lcom/mojang/blaze3d/vertex/MeshData;sortQuads(Lcom/mojang/blaze3d/vertex/ByteBufferBuilder;" +
+            "Lcom/mojang/blaze3d/vertex/VertexSorting;)Lcom/mojang/blaze3d/vertex/MeshData\$SortState;")],
+        require = 1, allow = 1)
+    private fun D3D12SortSectionTransparency(mesh: MeshData, target: ByteBufferBuilder, sorting: VertexSorting,
+        original: Operation<MeshData.SortState?>,
+        @Share("terrainSources") capture: LocalRef<D3D12TerrainLayerSources.Capture?>): MeshData.SortState? =
+        if (capture.get() == null) original.call(mesh, target, sorting) else null
 
     @Inject(method = [COMPILE], at = [At(value = "INVOKE", target =
         "Lnet/minecraft/client/renderer/block/ModelBlockRenderer;tesselateBlock(Lnet/minecraft/client/renderer/block/BlockQuadOutput;" +

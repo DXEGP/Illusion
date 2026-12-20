@@ -74,7 +74,17 @@ naga 前端与最终 DXIL 都已有处理/缓存环节；native DXIL 磁盘缓�
 
 地形静态 atlas 按不可变几何缓存，CPU 提交紧凑候选范围，GPU 生成可见工作记录。mesh 变体的组内输出、剔除粒度和 occupancy 收益仍需实测。
 
-原版地形仍由 RenderPearl 打开 RenderPass，地形接管只在原版图层绘制处提交 WG 批次。NeoForge 的 `SubmitCustomGeometryEvent` 使用原版实体提交队列，`AfterOpaqueBlocks` 与三个 `OitTranslucent` 阶段使用原版当阶段的附件和 RenderPass。
+D3D12 通过 RenderPearl 提交几何，沿用 NeoForge 的 `SubmitCustomGeometryEvent`、`AfterOpaqueBlocks` 和三个 `OitTranslucent`。每个透明事件收到实际绘制的 RenderPass。OpenGL 和 Vulkan 按原版选项选择透明路径。
+
+### 世界透明
+
+在开发副本设置 `debug.profiling = true` 和 `logging.logLevel = "DEBUG"`，每 300 帧输出 GPU 均值（µs）和有效样本数。DISPLAY 测量呈现所在命令列表。OPAQUE 从世界起点到透明开始，BOUNDS 包含水面遮罩和深度裁剪，TRANSMITTANCE、ACCUMULATE、COMPOSITE 分别记录后续三段。只统计同一列表上两个端点都已记录的区间。复用录制槽时读取已完成的时间戳，缺测跳过。DISPLAY 与世界区间可能重叠，不要相加。
+
+`D3D12WorldTransparency` 在世界帧图声明附件，沿用 LevelTargetBundle 的依赖和寿命。D3D12 将透明提交集中在一个队列，替换主 pass 的透明调用。绘制顺序是深度范围、近不透明表面裁剪、透射率、颜色累积、预乘合成。水面遮罩单独修改地形深度。云层使用裁剪后的深度副本并合入同一组深度桶。轮廓、置顶和 UI 保持各自的绘制顺序。
+
+`D3D12OitShaders` 在 D3D12 编译 OIT 片元时解析私有资源，保留 RenderPearl 材质描述符和绑定名。RGBA32F 存负最近线性深度、最远线性深度、最近设备深度及 Alpha 大于 0.99 的最近设备深度。两张 RGBA16F 的 `Coeff0`、`Coeff1` 存八桶累计吸收量。跨度较大时近 10 格占 75% 的归一化深度范围。颜色阶段扣除片元自身贡献后取透射率，累积到 RGBA16F。合成从末桶计算覆盖率，透射率低于 0.02 时按完全遮挡处理。加色不增加吸收量或覆盖率。
+
+模组优先提供标准 OIT 三阶段管线。`PreparedRenderType` 缺少管线组时，`D3D12OitMaterials` 仅适配匹配已知着色器、顶点、绑定及深度状态的单目标 Alpha、预乘 Alpha 和加色材质。特殊混合、MRT、自定义着色器或深度逻辑会报出材质和管线名。直接在事件中绘制时使用对应阶段的 OIT 管线。
 
 26.3 的 `AddSectionGeometryEvent` 写入原版图层的 BLOCK builder，传入的数据含位置、颜色、UV 和光照。区块编译在最终顶点范围内分别记录模型、流体和追加几何。模型的材质与声明面向通过源 quad 索引关联，当前光栅 shader 从 20 B 压缩顶点读取基础属性。独立的光影包属性流随属性生产者和 shader 消费者接入。 [地形模组兼容性检查](../../src/probes/terrain_compat/README.md)
 

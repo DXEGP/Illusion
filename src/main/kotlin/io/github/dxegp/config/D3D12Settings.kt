@@ -257,7 +257,7 @@ object D3D12Settings {
             rtMode = config(RtMode.OFF) { IllusionConfig.RAYTRACING_MODE.get() }.ordinal,
             dlssgMode = config(DlssFrameGeneration.OFF) { IllusionConfig.DLSS_FRAME_GENERATION.get() }.ordinal,
             dlssgFrames = config(1) { IllusionConfig.DLSS_FRAME_GENERATION_FRAMES.get() },
-            srBackend = config(SrBackend.DLSS) { IllusionConfig.SR_BACKEND.get() },
+            srBackend = config(SrBackend.NONE) { IllusionConfig.SR_BACKEND.get() },
             srSharpness = config(0.0) { IllusionConfig.SR_SHARPNESS.get() }.toFloat(),
         srMask = config(false) { IllusionConfig.SR_MASK.get() },
         )

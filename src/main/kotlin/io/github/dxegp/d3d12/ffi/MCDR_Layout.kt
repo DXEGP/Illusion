@@ -36,6 +36,9 @@ object MCDRLayout {
     val PTR: AddressLayout = ValueLayout.ADDRESS
 
     internal val SET_FRAME_CALL_COUNTERS: FunctionDescriptor = FunctionDescriptor.ofVoid(I32)
+    internal val SET_GPU_TIMING: FunctionDescriptor = FunctionDescriptor.ofVoid(I32)
+    internal val MARK_GPU_TIMING: FunctionDescriptor = FunctionDescriptor.ofVoid(PTR, I32)
+    internal val READ_GPU_TIMING: FunctionDescriptor = FunctionDescriptor.of(I64, I32)
     internal val REPLAY_RENDER_PASS_V1: FunctionDescriptor = FunctionDescriptor.of(I32, PTR, PTR, I32, I32, PTR)
     internal val COPY_BUFFER_BATCH_CHECKED: FunctionDescriptor = FunctionDescriptor.of(I32, PTR, PTR, I32)
     internal val PREPARE_TERRAIN_WORK_GRAPH_BATCHES: FunctionDescriptor = FunctionDescriptor.of(
@@ -219,6 +222,7 @@ object MCDRLayout {
         I32.withName("texelFormat"),
         PTR.withName("buffer"),
         PTR.withName("view"),
+        PTR.withName("sampler"),
         I64.withName("offset"),
         I64.withName("length")
     ).withByteAlignment(8).withName("mcdr_binding_slot")
@@ -257,6 +261,7 @@ object MCDRLayout {
     @JvmField val BINDING_SLOT_TEXEL_FORMAT: Long = offset(BINDING_SLOT, "texelFormat")
     @JvmField val BINDING_SLOT_BUFFER: Long = offset(BINDING_SLOT, "buffer")
     @JvmField val BINDING_SLOT_VIEW: Long = offset(BINDING_SLOT, "view")
+    @JvmField val BINDING_SLOT_SAMPLER: Long = offset(BINDING_SLOT, "sampler")
     @JvmField val BINDING_SLOT_OFFSET: Long = offset(BINDING_SLOT, "offset")
     @JvmField val BINDING_SLOT_LENGTH: Long = offset(BINDING_SLOT, "length")
 
@@ -477,7 +482,7 @@ object MCDRLayout {
         arrayOf<Any>("mcdr_display_post_input", DISPLAY_POST_INPUT, 144L),
         arrayOf<Any>("mcdr_display_frame_input", DISPLAY_FRAME_INPUT, 672L),
         arrayOf<Any>("mcdr_vanilla_resource_use", VANILLA_RESOURCE_USE, 40L),
-        arrayOf<Any>("mcdr_binding_slot",         BINDING_SLOT,        40L),
+        arrayOf<Any>("mcdr_binding_slot",         BINDING_SLOT,        48L),
         arrayOf<Any>("mcdr_buffer_copy_region",  BUFFER_COPY_REGION, 40L),
         arrayOf<Any>("mcdr_partition_draw",       PARTITION_DRAW,      56L),
         arrayOf<Any>("mcdr_color_target_desc",    COLOR_TARGET,        12L),

@@ -334,7 +334,7 @@ open class D3D12VideoSettingsContent {
      */
     open fun allowedValuesProvider(option: OptionInstance<*>): (() -> Set<Any>)? =
         if (option === NvidiaReflex.option()) {
-            { if (FrameGeneration.isEnabled()) setOf<Any>(1, 2) else setOf<Any>(0, 1, 2) }
+            { if (NvidiaReflex.requiredByFrameGeneration) setOf<Any>(1, 2) else setOf<Any>(0, 1, 2) }
         } else {
             null
         }

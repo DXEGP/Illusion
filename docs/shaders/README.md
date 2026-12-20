@@ -11,7 +11,7 @@
 源码缺失或在其他平台构建时，Gradle 会警告并跳过 Rust 编译。只要转换库 DLL 和三份许可证齐全，
 `stageShaderProcessor` 就会把它们一起加入普通 JAR 和 `jarALL`。缺文件时警告并跳过这组资源。
 
-默认从相邻 `Illusion-shaders-extension` 查找源码；重建目录布局使用上两级工作区中的同名目录。
+Gradle 先在父目录、再在上两级目录查找 `Illusion-Shaders-Processor/Cargo.toml`。两处都缺失时按相同顺序查找旧目录 `Illusion-shaders-extension`。
 构建机可用 `-PshaderProcessorRoot=<绝对路径>` 指定转换器工程；其同级必须有 `naga-for-hlsl`。这不是游戏配置或运行时编译器选择器。
 干净检出的 JVM CI 可以在缺少 native 文件时完成打包。Gradle 会列出缺失文件并跳过对应资源，
 其中 XeSS、Agility 和 DXC 分别按 DLL 与许可证是否齐全打包。需要运行 D3D12 时，先构建相邻 MCDR，
@@ -100,7 +100,7 @@ VS/PS 和生成的 MS/AS 均由 DXC 产生 SM6.9 DXIL，具体地形执行约束
 
 `beginPipelineReload` 在渲染线程收集清单。GUI、字体、标题全景、Mojang 标志和两条图集动画管线的两种方向交给 2 个 worker，Tracy 可用时还编译 `TRACY_BLIT`。原版重载只等待这份前端清单，`finishCompile` 取已准备好的结果，必需管线失败沿用原版报告。`publishPipelineReload` 在渲染线程一次性安装。准备期间绘制继续使用已发布缓存，撤销后关闭已建的管线，后台准备与原版前端都退出后才关闭源码。
 
-新缓存发布后，两个 `illusion-pipeline-prewarm-worker` 并行转换 `ORIGINAL` 方向的着色器。渲染线程在 `worldEntryPipelines` 按设备的间接绘制能力和客户端的多重绘制、透明、线框与云选项选取首屏地形、云和粒子管线，同时准备 GUI 合成、世界输出、天空、常用实体和 HUD。世界集合也通过同一对 worker 预先执行原版 `PipelineBuilder`。按管线身份和当前发布源码交出一次 `Pending`，由首次调用方执行 `finishCompile` 取得租约并写入原版缓存。重载换代和源码退休时丢弃未领取的结果，关闭前端设备时在编译器锁外等在途前端任务结束。`warmupProgress()` 仅统计这份集合中的待预热管线。集合处理完成时清空进度。菜单空闲时按批继续准备其他管线，首次请求绘制世界后只完成当前批和余下的首屏管线，后续未命中按需编译。新重载和关闭源码也清空相应进度。
+新缓存发布后，两个 `illusion-pipeline-prewarm-worker` 并行转换 `ORIGINAL` 方向的着色器。渲染线程在 `worldEntryPipelines` 按设备的间接绘制能力和客户端的多重绘制与云选项选取首屏管线。D3D12 预热自有八桶 OIT 的地形、云、实体、物品、天气、世界边界、破坏效果和粒子变体，以及裁剪、遮罩和合成，同时准备 GUI 合成、世界输出、天空、常用实体和 HUD。世界集合也通过同一对 worker 预先执行原版 `PipelineBuilder`。按管线身份和当前发布源码交出一次 `Pending`，由首次调用方执行 `finishCompile` 取得租约并写入原版缓存。重载换代和源码退休时丢弃未领取的结果，关闭前端设备时在编译器锁外等在途前端任务结束。`warmupProgress()` 仅统计这份集合中的待预热管线。集合处理完成时清空进度。菜单空闲时按批继续准备其他管线，首次请求绘制世界后只完成当前批和余下的首屏管线，后续未命中按需编译。新重载和关闭源码也清空相应进度。
 
 按需编译用独立线程池，同一管线、方向和源码共享在途任务。DXC 和 native PSO 创建由 `nativeCreation` 保护。变体资格检查和运动着色器生成在锁外执行，仅有基础 PSO 时只获取一次创建锁。后台失败写日志，实际绘制仍可按需请求该管线。设备关闭须等编译线程退出后才能销毁 native 设备。
 

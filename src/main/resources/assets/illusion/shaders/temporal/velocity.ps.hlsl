@@ -13,7 +13,7 @@ cbuffer DXRMVelocity : register(b0, space0) {
     // 位置，而 PrevViewProj 的视图矩阵只有旋转，所以必须补上这段平移，否则相机自己
     // 走动/侧移造成的视差整块丢失。
     float3 CameraDelta;
-    float HasRasterGuide;
+    float RasterGuideMode;
 };
 
 Texture2D<float> DXRMDepth : register(t1, space0);
@@ -33,6 +33,10 @@ static const uint OBJECT_FIELD_YAW = 11;
 // （漏掉只是退回相机重投影，不会更差，但能补上就补）。
 static const float OBJECT_BOX_MARGIN = 0.25;
 
+float loadObjectField(uint index) {
+    return DXRMObjects.Load(index).x;
+}
+
 // 画世界 AABB 的八个角：轴对齐盒 + 绕 Y 轴 yaw，正好八个顶点，用下标位选正负号。
 float3 objectCorner(float3 center, float3 halfExtent, float yaw, uint index) {
     float3 corner = float3((index & 1u) == 0u ? -halfExtent.x : halfExtent.x,
@@ -47,14 +51,14 @@ float3 objectCorner(float3 center, float3 halfExtent, float yaw, uint index) {
 // 有意的：本 pass 读到的深度、反投影出的世界位置描述的都是**本帧**的几何，所以匹配时
 // 问的是"本帧这个位置，上一帧属于哪个物体"。
 bool insideObjectBox(float3 world, uint base) {
-    float3 center = float3(DXRMObjects.Load(base + OBJECT_FIELD_CUR_X),
-                           DXRMObjects.Load(base + OBJECT_FIELD_CUR_X + 1u),
-                           DXRMObjects.Load(base + OBJECT_FIELD_CUR_X + 2u));
-    float3 halfExtent = float3(DXRMObjects.Load(base + OBJECT_FIELD_HALF_X),
-                               DXRMObjects.Load(base + OBJECT_FIELD_HALF_X + 1u),
-                               DXRMObjects.Load(base + OBJECT_FIELD_HALF_X + 2u))
+    float3 center = float3(loadObjectField(base + OBJECT_FIELD_CUR_X),
+                           loadObjectField(base + OBJECT_FIELD_CUR_X + 1u),
+                           loadObjectField(base + OBJECT_FIELD_CUR_X + 2u));
+    float3 halfExtent = float3(loadObjectField(base + OBJECT_FIELD_HALF_X),
+                               loadObjectField(base + OBJECT_FIELD_HALF_X + 1u),
+                               loadObjectField(base + OBJECT_FIELD_HALF_X + 2u))
                         + OBJECT_BOX_MARGIN;
-    float yaw = DXRMObjects.Load(base + OBJECT_FIELD_YAW);
+    float yaw = loadObjectField(base + OBJECT_FIELD_YAW);
 
     float3 minCorner = float3(1e30, 1e30, 1e30);
     float3 maxCorner = float3(-1e30, -1e30, -1e30);
@@ -87,7 +91,7 @@ VelocityGuides main(float4 position : SV_Position) {
     float depth = DXRMDepth.SampleLevel(DXRMDepthSampler, uv, 0).r;
     if (!isfinite(depth) || depth < 0.0 || depth > 1.0) return motionGuides(0.0, 1u);
     uint coverage = 3u;
-    if (HasRasterGuide > 0.5) {
+    if (RasterGuideMode > 0.5) {
         float4 guide = DXRMRasterGuide.Load(int3(uint2(position.xy), 0));
         if (!all(isfinite(guide))) coverage = 1u;
         else if (guide.w > 0.5) {
@@ -96,7 +100,8 @@ VelocityGuides main(float4 position : SV_Position) {
                 (guide.z == @CELESTIAL_VALID@ && depth == 0.0)) {
                 return motionGuides(guide.xy, 3u);
             }
-            if (guide.z == @CAMERA_SURFACE@ && guide.x >= depth && guide.x <= 1.0) {
+            bool oit = RasterGuideMode == @VALIDATE_OIT@ && guide.z == @OIT_SURFACE@;
+            if ((guide.z == @CAMERA_SURFACE@ || oit) && guide.x >= depth && guide.x <= 1.0) {
                 depth = guide.x;
                 coverage = 3u;
             }
@@ -137,18 +142,18 @@ VelocityGuides main(float4 position : SV_Position) {
     uint rowLimit = (uint)ObjectParams.x;
     for (uint row = 0u; row < rowLimit; ++row) {
         uint base = row * OBJECT_ROW_FLOATS;
-        if (!insideObjectBox(world, base)) {
+        if (!insideObjectBox(world.xyz, base)) {
             continue;
         }
         // 这个像素现在看到的是物体的表面点。它上一帧在哪儿？物体是刚体平移，
         // 所以上一帧位置 = 本帧世界位置 + (上一帧物体位置 - 本帧物体位置)。
         // 这是**精确**的对应关系，不需要也不应该去借物体中心的屏幕位移来近似。
-        float3 cur = float3(DXRMObjects.Load(base + OBJECT_FIELD_CUR_X),
-                            DXRMObjects.Load(base + OBJECT_FIELD_CUR_X + 1u),
-                            DXRMObjects.Load(base + OBJECT_FIELD_CUR_X + 2u));
-        float3 prv = float3(DXRMObjects.Load(base + OBJECT_FIELD_PREV_X),
-                            DXRMObjects.Load(base + OBJECT_FIELD_PREV_X + 1u),
-                            DXRMObjects.Load(base + OBJECT_FIELD_PREV_X + 2u));
+        float3 cur = float3(loadObjectField(base + OBJECT_FIELD_CUR_X),
+                            loadObjectField(base + OBJECT_FIELD_CUR_X + 1u),
+                            loadObjectField(base + OBJECT_FIELD_CUR_X + 2u));
+        float3 prv = float3(loadObjectField(base + OBJECT_FIELD_PREV_X),
+                            loadObjectField(base + OBJECT_FIELD_PREV_X + 1u),
+                            loadObjectField(base + OBJECT_FIELD_PREV_X + 2u));
         float3 prevWorld = world.xyz + (prv - cur) + CameraDelta;
         float4 prevObjectClip = mul(PrevViewProj, float4(prevWorld, 1.0));
         // 同 main 里的守卫：w<=0 会把位置镜像到画面另一处，得到假位移（见上）。
@@ -168,3 +173,4 @@ VelocityGuides main(float4 position : SV_Position) {
     }
     return motionGuides(motion, coverage);
 }
+

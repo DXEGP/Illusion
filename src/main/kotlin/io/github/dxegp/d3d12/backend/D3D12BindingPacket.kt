@@ -25,4 +25,5 @@ internal class D3D12BindingPacket(layout: D3D12BindingLayout) {
         }
     }
     val views = LongArray(entries.size)
+    val samplers = LongArray(entries.size)
 }

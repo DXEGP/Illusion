@@ -27,7 +27,7 @@ object D3D12RasterMotionTuple {
     const val CELESTIAL_VALID = -1.0f
     const val SURFACE_INVALID = -2.0f
     const val CELESTIAL_INVALID = -3.0f
-    const val OIT_INVALID = -4.0f
+    const val OIT_SURFACE = -4.0f
     const val CAMERA_SURFACE = -5.0f
 }
 
@@ -140,7 +140,7 @@ object D3D12RasterMotionShader {
     private fun surfaceMotion(contract: D3D12RasterMotionContract, value: String, originalDepth: String): String {
         val invalidDepth = when (contract.source) {
             D3D12RasterMotionSource.CELESTIAL_TRANSFORM -> D3D12RasterMotionTuple.CELESTIAL_INVALID
-            D3D12RasterMotionSource.OIT_COMPOSITE -> D3D12RasterMotionTuple.OIT_INVALID
+            D3D12RasterMotionSource.OIT_COMPOSITE -> D3D12RasterMotionTuple.OIT_SURFACE
             else -> D3D12RasterMotionTuple.SURFACE_INVALID
         }
         return D3D12ShaderSourceFiles.template(
@@ -153,6 +153,8 @@ object D3D12RasterMotionShader {
             "ADD_ALPHA" to if (contract.composition == D3D12RasterComposition.ADD_ALPHA) 1 else 0,
             "INVALID_DEPTH" to invalidDepth,
             "CAMERA_REPROJECTION" to if (contract.source == D3D12RasterMotionSource.CAMERA_REPROJECTION) 1 else 0,
+            "CONSERVATIVE_TRANSPARENT" to if (contract.source == D3D12RasterMotionSource.OIT_COMPOSITE) 1 else 0,
+            "SURFACE_INVALID" to D3D12RasterMotionTuple.SURFACE_INVALID,
             "CAMERA_SURFACE" to D3D12RasterMotionTuple.CAMERA_SURFACE,
         )
     }

@@ -247,6 +247,9 @@ object MCDR_ABI {
     @JvmField internal val MH_createhiddenwindow = linkRequired("mcdr_dx12CreateHiddenWindow", fd(MCDRLayout.I64, MCDRLayout.I32, MCDRLayout.I32))
     @JvmField internal val MH_destroyhiddenwindow = linkRequired("mcdr_dx12DestroyHiddenWindow", fdv(MCDRLayout.I64))
     @JvmField internal val MH_gettimestampfrequency = linkRequired("MCDR_D3D12_get_timestamp_frequency", fd(MCDRLayout.I64))
+    private val setGpuTiming = linkRequired("mcdr_dx12SetGpuTimingEnabled", MCDRLayout.SET_GPU_TIMING)
+    private val markGpuTiming = linkRequired("mcdr_dx12MarkGpuTiming", MCDRLayout.MARK_GPU_TIMING)
+    private val readGpuTiming = linkRequired("mcdr_dx12ReadGpuTimingNs", MCDRLayout.READ_GPU_TIMING)
     @JvmField internal val MH_createcommandencoder = linkRequired("MCDR_D3D12_create_command_encoder", fd(MCDRLayout.PTR))
     @JvmField internal val MH_destroycommandencoder = linkRequired("mcdr_dx12DestroyCommandEncoder", fdv(MCDRLayout.PTR))
     @JvmField internal val MH_submit = linkRequired("mcdr_dx12Submit", fd(MCDRLayout.I64, MCDRLayout.PTR))
@@ -2205,6 +2208,21 @@ object MCDR_ABI {
             throw unexpected(t)
         }
     }
+    internal fun D3D12SetGpuTimingEnabled(enabled: Boolean) {
+        requireLoaded()
+        setGpuTiming!!.invokeExact(if (enabled) 1 else 0)
+    }
+
+    internal fun D3D12MarkGpuTiming(context: Long, stage: Int) {
+        requireLoaded()
+        markGpuTiming!!.invokeExact(ptr(context), stage)
+    }
+
+    internal fun D3D12ReadGpuTimingNs(stage: Int): Long {
+        requireLoaded()
+        return readGpuTiming!!.invokeExact(stage) as Long
+    }
+
     /** Read the GPU timestamp now (blocking). */
     fun D3D12GetTimestampNow(ctx: Long): Long {
         requireLoaded()
@@ -3666,7 +3684,8 @@ object MCDR_ABI {
     }
     /** Write the core's descriptors into this frame's transient heap and bind root table 0. Parallel arrays, one entry per binding: 0=CBV 1=SRV(texture view) 2=SRV(texel buffer). */
     fun D3D12PushDescriptors(ctx: Long, types: IntArray?, buffers: LongArray?,
-                             offsets: LongArray?, lengths: LongArray?, texelFormats: IntArray?, views: LongArray?): Boolean {
+                             offsets: LongArray?, lengths: LongArray?, texelFormats: IntArray?, views: LongArray?,
+                             samplers: LongArray? = null): Boolean {
         requireLoaded()
         val count = if (types == null) 0 else types.size
         if (count == 0) {
@@ -3681,6 +3700,7 @@ object MCDR_ABI {
                 slots.set(MCDRLayout.I32, base + MCDRLayout.BINDING_SLOT_TEXEL_FORMAT, if (texelFormats == null || index >= texelFormats.size) 0 else texelFormats[index])
                 slots.set(MCDRLayout.PTR, base + MCDRLayout.BINDING_SLOT_BUFFER, ptr(if (buffers == null || index >= buffers.size) 0L else buffers[index]))
                 slots.set(MCDRLayout.PTR, base + MCDRLayout.BINDING_SLOT_VIEW, ptr(if (views == null || index >= views.size) 0L else views[index]))
+                slots.set(MCDRLayout.PTR, base + MCDRLayout.BINDING_SLOT_SAMPLER, ptr(if (samplers == null || index >= samplers.size) 0L else samplers[index]))
                 slots.set(MCDRLayout.I64, base + MCDRLayout.BINDING_SLOT_OFFSET, if (offsets == null || index >= offsets.size) 0L else offsets[index])
                 slots.set(MCDRLayout.I64, base + MCDRLayout.BINDING_SLOT_LENGTH, if (lengths == null || index >= lengths.size) 0L else lengths[index])
             }
@@ -3756,14 +3776,14 @@ object MCDR_ABI {
 
     fun D3D12MultiDrawBound(ctx: Long, indexed: Boolean, parameters: IntArray, instanceCount: Int,
         firstInstance: Int, drawCount: Int, types: IntArray, buffers: LongArray, offsets: LongArray,
-        lengths: LongArray, texelFormats: IntArray, views: LongArray, overrideIndices: IntArray,
+        lengths: LongArray, texelFormats: IntArray, views: LongArray, samplers: LongArray, overrideIndices: IntArray,
         overrideBuffers: LongArray, overrideOffsets: LongArray, overrideLengths: LongArray): Boolean {
         requireLoaded()
         require(drawCount >= 0 && drawCount <= parameters.size / 3)
         if (drawCount == 0) return true
         val count = types.size
         require(buffers.size >= count && offsets.size >= count && lengths.size >= count &&
-            texelFormats.size >= count && views.size >= count)
+            texelFormats.size >= count && views.size >= count && samplers.size >= count)
         require(overrideIndices.all { it in 0 until count && (types[it] == 0 || types[it] == 2) })
         val overrideEntries = Math.multiplyExact(drawCount, overrideIndices.size)
         require(overrideBuffers.size >= overrideEntries && overrideOffsets.size >= overrideEntries &&
@@ -3782,6 +3802,7 @@ object MCDR_ABI {
                 shared.set(MCDRLayout.I32, base + MCDRLayout.BINDING_SLOT_TEXEL_FORMAT, texelFormats[index])
                 shared.set(MCDRLayout.PTR, base + MCDRLayout.BINDING_SLOT_BUFFER, ptr(buffers[index]))
                 shared.set(MCDRLayout.PTR, base + MCDRLayout.BINDING_SLOT_VIEW, ptr(views[index]))
+                shared.set(MCDRLayout.PTR, base + MCDRLayout.BINDING_SLOT_SAMPLER, ptr(samplers[index]))
                 shared.set(MCDRLayout.I64, base + MCDRLayout.BINDING_SLOT_OFFSET, offsets[index])
                 shared.set(MCDRLayout.I64, base + MCDRLayout.BINDING_SLOT_LENGTH, lengths[index])
             }
@@ -3794,6 +3815,7 @@ object MCDR_ABI {
                 bindings.set(MCDRLayout.I32, base + MCDRLayout.BINDING_SLOT_TEXEL_FORMAT, texelFormats[source])
                 bindings.set(MCDRLayout.PTR, base + MCDRLayout.BINDING_SLOT_BUFFER, ptr(overrideBuffers[index]))
                 bindings.set(MCDRLayout.PTR, base + MCDRLayout.BINDING_SLOT_VIEW, MemorySegment.NULL)
+                bindings.set(MCDRLayout.PTR, base + MCDRLayout.BINDING_SLOT_SAMPLER, MemorySegment.NULL)
                 bindings.set(MCDRLayout.I64, base + MCDRLayout.BINDING_SLOT_OFFSET, overrideOffsets[index])
                 bindings.set(MCDRLayout.I64, base + MCDRLayout.BINDING_SLOT_LENGTH, overrideLengths[index])
             }

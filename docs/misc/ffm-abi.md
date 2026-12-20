@@ -104,7 +104,7 @@ CPU 随后录制 GUI；`afterGui` 调用一次 `mcdr_dx12SubmitDisplayFrame(cont
 
 VRS 的候选输出与两份列主序 clip 映射仍在调用内复制，`pipelineFlags` 保持 offset44、结构体96字节。`mcdr_sr_dispatch` 保留配置候选准备所需的 JVM 镜像；逐帧重建参数与 DLSS/FG 相机常量由 native 从冻结帧生成，JVM 不再逐帧调用独立 SDK 入口。异步关闭成功后才能释放仍在消费的资源。
 
-`mcdr_dx12MultiDrawBound` 为新增必需导出，沿用现有 40 字节 `mcdr_binding_slot`，不修改结构体布局。draw 参数统一使用 first/count/base 三元组；共享绑定、覆盖槽索引和逐 draw 完整覆盖绑定在调用内消费。Kotlin 分别使用四个独立 scratch 槽编码参数、共享绑定、覆盖索引和覆盖绑定，任一槽扩容不使其他槽失效；大目标、高对齐或嵌套调用改由同一次调用的 confined arena 持有。native 保序录制，使用原有 descriptors/draw 入口，失败不重放已录制命令；调用返回后不保留宿主数组。新 JVM 需要包含此符号的当前 DLL，版本号相同的旧产物仍不可混用。
+`mcdr_dx12MultiDrawBound` 为新增必需导出，使用当前 48 字节 `mcdr_binding_slot`，包含独立的 sampler 指针。draw 参数统一使用 first/count/base 三元组；共享绑定、覆盖槽索引和逐 draw 完整覆盖绑定在调用内消费。Kotlin 分别使用四个独立 scratch 槽编码参数、共享绑定、覆盖索引和覆盖绑定，任一槽扩容不使其他槽失效；大目标、高对齐或嵌套调用改由同一次调用的 confined arena 持有。native 保序录制，使用原有 descriptors/draw 入口，失败不重放已录制命令；调用返回后不保留宿主数组。新 JVM 需要包含此符号的当前 DLL，版本号相同的旧产物仍不可混用。
 
 `RenderPassColors` 由编码器复用。每次创建 pass 直接把有效颜色附件和清屏值写入堆外数组，native 按实际附件数读取。`mcdr_dx12VanillaBeginRasterPass(context, tokenOut)` 紧接 native `BeginRenderPass`。native 从实际附件范围和当前帧冻结的 `resourceVersion` 创建父声明，空附件集合也会取得 token。
 
@@ -161,7 +161,7 @@ ABI 38 提供 `mcdr_dx12CopyBufferBatchChecked`。每条记录占 40 字节，�
 第一级在**任何 native 调用之前**就能发现漂移，连 DLL 没编出来都能查：
 
 ```kotlin
-arrayOf<Any>("mcdr_binding_slot", BINDING_SLOT, 40L),
+arrayOf<Any>("mcdr_binding_slot", BINDING_SLOT, 48L),
 ```
 
 第二级是 `mcdrABILayout(&fields, &count)` 返回一张 `mcdr_abi_field{ name, offset, size }` 表，名字形如 `"mcdr_binding_slot.buffer"`。`verify()` 做**双向**比对，三类问题分别报：

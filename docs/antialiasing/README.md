@@ -85,6 +85,9 @@ TAA 锐化在 native resolve 的回填阶段执行；历史保存未锐化颜色
 
 所有锐化读写目标必须独立，禁止 `src == dst`；输出与历史租约都必须覆盖实际 GPU 读取。资源仅在所属 context 成功完成并销毁后释放，超时保留。
 
+Blit、SMAA、TAA 和锐化的 D3D12 后处理使用持久化 SRV/sampler 索引和 `GpuMaterialRecord`。
+后处理根签名启用 CBV/SRV heap 与 sampler heap 直接索引，不写每 pass 的 transient SRV，也不使用 static sampler。
+
 ## 6. 验证范围
 
 FG 同帧 validity 等待/回读暂保留，其性能没有实测；拖影、闪烁和运动稳定性由用户实际观察。

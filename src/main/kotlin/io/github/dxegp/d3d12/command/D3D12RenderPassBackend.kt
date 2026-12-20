@@ -77,10 +77,6 @@ class D3D12RenderPassBackend internal constructor(
         policy.setViewport(areaX(), areaY(), areaWidth(), areaHeight())
     }
 
-    private var multiDrawPackedScratch = EMPTY_INTS
-    private var multiDrawFirstScratch = EMPTY_INTS
-    private var multiDrawCountScratch = EMPTY_INTS
-    private var multiDrawBaseScratch = EMPTY_INTS
     private var motionOverrideBuffers = EMPTY_LONGS
     private var motionOverrideOffsets = EMPTY_LONGS
     private var motionOverrideLengths = EMPTY_LONGS
@@ -273,18 +269,6 @@ class D3D12RenderPassBackend internal constructor(
         this.anyDescriptorDirty = true
     }
 
-    private fun packedMultiDrawParameters(size: Int): IntArray {
-        if (multiDrawPackedScratch.size < size) multiDrawPackedScratch = IntArray(size)
-        return multiDrawPackedScratch
-    }
-
-    private fun ensureMultiDrawColumns(size: Int, indexed: Boolean) {
-        if (multiDrawFirstScratch.size < size) {
-            multiDrawFirstScratch = IntArray(size)
-            multiDrawCountScratch = IntArray(size)
-        }
-        if (indexed && multiDrawBaseScratch.size < size) multiDrawBaseScratch = IntArray(size)
-    }
     override fun setViewport(x: Int, y: Int, width: Int, height: Int) {
         commands.viewport(x, y, width, height)
         policy.setViewport(x, y, width, height)
@@ -381,10 +365,14 @@ class D3D12RenderPassBackend internal constructor(
                 D3D12BindGroupEntry.Type.SAMPLED_IMAGE -> {
                     val texture = textures[entry.name]?.view() as? D3D12GpuTextureView
                         ?: throw IllegalStateException("Texture '${entry.name}' was not bound before core")
+                    val sampler = textures[entry.name]?.sampler() as? D3D12GpuSampler
+                        ?: throw IllegalStateException("Sampler '${entry.name}' was not bound before core")
                     if (texture.isClosed) {
                         throw IllegalStateException("Texture '${entry.name}' is closed")
                     }
+                    check(!sampler.isClosed) { "Sampler '${entry.name}' is closed" }
                     views[i] = texture.handle()
+                    packet.samplers[i] = sampler.handle()
                 }
             }
         }
@@ -422,7 +410,7 @@ class D3D12RenderPassBackend internal constructor(
             commands.flush()
             check(MCDR_ABI.D3D12MultiDrawBound(ctx, indexed, parameters, instanceCount, firstInstance,
                 drawCount, packet.types, packet.buffers, packet.offsets, packet.lengths,
-                packet.texelFormats, packet.views, overrides, motionOverrideBuffers,
+                packet.texelFormats, packet.views, packet.samplers, overrides, motionOverrideBuffers,
                 motionOverrideOffsets, motionOverrideLengths)) {
                 "Raster motion batch failed: ${MCDR_ABI.D3D12LastError()}"
             }
@@ -514,7 +502,6 @@ class D3D12RenderPassBackend internal constructor(
     }
 
     companion object {
-        private val EMPTY_INTS = IntArray(0)
         private val EMPTY_LONGS = LongArray(0)
         private val LOGGER: Logger = LoggerFactory.getLogger("dxrmc")
 
@@ -580,16 +567,16 @@ class D3D12RenderPassBackend internal constructor(
             D3D12RenderProf.recordMultiDraw(0, profT0)
             return
         }
-        val parameterCount = Math.multiplyExact(drawCount, 3)
-        val parameters = packedMultiDrawParameters(parameterCount)
-        drawParameters.get(parameters, 0, parameterCount)
+        val parameterCount = DrawKind.INDEXED.checkParameters(drawParameters, drawCount)
         if (instanceCount > 0) policy.retainIndexedGeometryReads(lastVertexBuffer, currentIndexBuffer)
         withLineQuad {
             if (canRecordRasterMotion()) {
-                recordMotionBatch(true, parameters, instanceCount, firstInstance, drawCount)
+                val triples = commands.batchParameters(parameterCount).array()
+                drawParameters.get(triples, 0, parameterCount)
+                recordMotionBatch(true, triples, instanceCount, firstInstance, drawCount)
             } else {
                 this.pushDescriptors()
-                commands.multiDraw(DrawKind.INDEXED, parameters, drawCount, instanceCount, firstInstance)
+                commands.multiDraw(DrawKind.INDEXED, drawParameters, drawCount, instanceCount, firstInstance)
             }
         }
         D3D12RenderProf.recordMultiDraw(drawCount, profT0)
@@ -606,29 +593,21 @@ class D3D12RenderPassBackend internal constructor(
         val indexType = this.currentIndexType
             ?: throw IllegalStateException("multiDrawDirectSeparate requires a bound index buffer")
         val elementBytes = if (indexType == IndexType.INT) 4L else 2L
-        ensureMultiDrawColumns(drawCount, indexed = true)
-        val firstIndices = multiDrawFirstScratch
-        val counts = multiDrawCountScratch
-        val bases = multiDrawBaseScratch
-        for (i in 0 until drawCount) {
+        val parameters = commands.batchParameters(Math.multiplyExact(drawCount, DrawKind.INDEXED.elements))
+        val triples = parameters.array()
+        for (index in 0 until drawCount) {
             val byteOffset = firstIndexOffsets.get()
             require(byteOffset >= 0L && byteOffset % elementBytes == 0L) {
                 "index offset $byteOffset is not aligned to $elementBytes bytes"
             }
-            firstIndices[i] = Math.toIntExact(byteOffset / elementBytes)
-            counts[i] = indexCounts.get()
-            bases[i] = vertexOffsets.get()
+            triples[index * 3] = Math.toIntExact(byteOffset / elementBytes)
+            triples[index * 3 + 1] = indexCounts.get()
+            triples[index * 3 + 2] = vertexOffsets.get()
         }
         policy.retainIndexedGeometryReads(lastVertexBuffer, currentIndexBuffer)
-        val parameters = packedMultiDrawParameters(Math.multiplyExact(drawCount, 3))
-        for (index in 0 until drawCount) {
-            parameters[index * 3] = firstIndices[index]
-            parameters[index * 3 + 1] = counts[index]
-            parameters[index * 3 + 2] = bases[index]
-        }
         withLineQuad {
             if (canRecordRasterMotion()) {
-                recordMotionBatch(true, parameters, 1, 0, drawCount)
+                recordMotionBatch(true, triples, 1, 0, drawCount)
             } else {
                 this.pushDescriptors()
                 commands.multiDraw(DrawKind.INDEXED, parameters, drawCount, 1, 0)
@@ -697,16 +676,12 @@ class D3D12RenderPassBackend internal constructor(
             D3D12RenderProf.recordMultiDraw(0, profT0)
             return
         }
-        val parameterCount = Math.multiplyExact(drawCount, 2)
-        val parameters = packedMultiDrawParameters(parameterCount)
-        drawParameters.get(parameters, 0, parameterCount)
+        DrawKind.DIRECT.checkParameters(drawParameters, drawCount)
         if (canRecordRasterMotion()) {
-            val triples = packedMultiDrawParameters(Math.multiplyExact(drawCount, 3))
-            for (index in drawCount - 1 downTo 0) {
-                val first = parameters[index * 2]
-                val count = parameters[index * 2 + 1]
-                triples[index * 3] = first
-                triples[index * 3 + 1] = count
+            val triples = commands.batchParameters(Math.multiplyExact(drawCount, 3)).array()
+            for (index in 0 until drawCount) {
+                triples[index * 3] = drawParameters.get()
+                triples[index * 3 + 1] = drawParameters.get()
                 triples[index * 3 + 2] = 0
             }
             recordMotionBatch(false, triples, instanceCount, firstInstance, drawCount)
@@ -714,7 +689,7 @@ class D3D12RenderPassBackend internal constructor(
             return
         }
         this.pushDescriptors()
-        commands.multiDraw(DrawKind.DIRECT, parameters, drawCount, instanceCount, firstInstance)
+        commands.multiDraw(DrawKind.DIRECT, drawParameters, drawCount, instanceCount, firstInstance)
         D3D12RenderProf.recordMultiDraw(drawCount, profT0)
     }
 
@@ -725,21 +700,21 @@ class D3D12RenderPassBackend internal constructor(
             D3D12RenderProf.recordMultiDraw(0, profT0)
             return
         }
-        ensureMultiDrawColumns(drawCount, indexed = false)
-        val first = multiDrawFirstScratch
-        val counts = multiDrawCountScratch
-        firstVertices.get(first, 0, drawCount)
-        vertexCounts.get(counts, 0, drawCount)
+        val firstStart = firstVertices.position()
+        if (firstVertices.remaining() < drawCount) throw java.nio.BufferUnderflowException()
+        firstVertices.position(firstStart + drawCount)
+        if (vertexCounts.remaining() < drawCount) throw java.nio.BufferUnderflowException()
         val motion = canRecordRasterMotion()
         val elements = if (motion) 3 else DrawKind.DIRECT.elements
-        val parameters = packedMultiDrawParameters(Math.multiplyExact(drawCount, elements))
+        val parameters = commands.batchParameters(Math.multiplyExact(drawCount, elements))
+        val packed = parameters.array()
         for (index in 0 until drawCount) {
-            parameters[index * elements] = first[index]
-            parameters[index * elements + 1] = counts[index]
-            if (motion) parameters[index * elements + 2] = 0
+            packed[index * elements] = firstVertices.get(firstStart + index)
+            packed[index * elements + 1] = vertexCounts.get()
+            if (motion) packed[index * elements + 2] = 0
         }
         if (motion) {
-            recordMotionBatch(false, parameters, 1, 0, drawCount)
+            recordMotionBatch(false, packed, 1, 0, drawCount)
             D3D12RenderProf.recordMultiDraw(drawCount, profT0)
             return
         }

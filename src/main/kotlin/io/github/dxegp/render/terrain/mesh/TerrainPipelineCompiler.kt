@@ -85,7 +85,7 @@ internal object TerrainPipelineCompiler {
         val composition = D3D12RasterMotionShader.composition(info)
         val motionPixel = if (compilation.orientation == D3D12PipelineOrientation.ORIGINAL &&
             info.depthStencilState != null && composition == D3D12RasterComposition.REPLACE &&
-            !D3D12TerrainWorkGraph.requiresOrderedDraw(info) && !info.location.toString().contains("oit_")) {
+            !D3D12TerrainWorkGraph.isOrderIndependentTransparency(info) && !D3D12TerrainWorkGraph.requiresOrderedDraw(info)) {
             val motionSource = if (result.cameraReprojectable) D3D12RasterMotionSource.CAMERA_REPROJECTION
                 else D3D12RasterMotionSource.CONTRIBUTION_ONLY
             val fragment = checkNotNull(D3D12RasterMotionShader.buildTerrainFragment(compiled, 1,
