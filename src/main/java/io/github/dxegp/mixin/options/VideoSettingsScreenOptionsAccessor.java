@@ -6,10 +6,9 @@ import net.minecraft.client.gui.screens.options.VideoSettingsScreen;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.gen.Invoker;
 
-/** 取出 {@code VideoSettingsScreen} 的三个私有静态选项数组，按自绘界面重新分组；控件仍由原版生成。 */
+/** Kotlin 的 companion 调用会绕过 Mixin 改写的静态入口。 */
 @Mixin(VideoSettingsScreen.class)
 public interface VideoSettingsScreenOptionsAccessor {
-
     @Invoker("displayOptions")
     static OptionInstance<?>[] dxrmcDisplayOptions(Options options) {
         throw new AssertionError("mixin should have replaced VideoSettingsScreen.displayOptions");

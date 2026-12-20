@@ -1,0 +1,131 @@
+package io.github.dxegp.render.presentation.latency
+
+import com.mojang.serialization.Codec
+import io.github.dxegp.Illusion
+import io.github.dxegp.d3d12.ffi.MCDR_ABI
+import io.github.dxegp.d3d12.device.isD3D12BackendActive
+import java.io.File
+import java.nio.charset.StandardCharsets
+import java.util.Optional
+import net.minecraft.client.OptionInstance
+import net.minecraft.client.gui.components.CycleButton
+import net.minecraft.client.gui.components.Tooltip
+import net.minecraft.network.chat.Component
+
+/**
+ * Reflex（Streamline `sl.reflex`）：`off` / `on` / `boost`，下标即下发给 native 的模式值，不得重排。
+ * 关闭时仍每帧发 sleep 与 PCL 标记（mode = `eOff`），不发会让 PCL 统计断链。
+ */
+object NvidiaReflex {
+
+    /** `options.txt` 里的键（不改名）。 */
+    const val OPTIONS_KEY: String = "dxrMcReflex"
+
+    /** 下标即 native 模式值，也是 options.txt 字面量，不得重排。 */
+    private val MODE_NAMES: List<String> = listOf("off", "on", "boost")
+
+    private const val DEFAULT_MODE: Int = 1
+
+    private object ModeValues : OptionInstance.CycleableValueSet<Int> {
+        override fun validateValue(value: Int): Optional<Int> =
+            if (value in MODE_NAMES.indices) Optional.of(value) else Optional.empty()
+
+        override fun valueListSupplier(): CycleButton.ValueListSupplier<Int> =
+            CycleButton.ValueListSupplier.create(MODE_NAMES.indices.toList())
+
+        override fun codec(): Codec<Int> = Codec.intRange(0, MODE_NAMES.size - 1)
+    }
+
+    private val OPTION: OptionInstance<Int> = OptionInstance(
+        "options.reflex",
+        { Tooltip.create(Component.translatable("options.reflex.tooltip")) },
+        { _, value -> Component.translatable("options.reflex.${MODE_NAMES[value]}") },
+        ModeValues,
+        DEFAULT_MODE,
+        { value -> push(value) },
+    )
+
+    @JvmStatic
+    fun option(): OptionInstance<Int> = OPTION
+
+    @JvmStatic
+    fun mode(): Int = currentMode
+
+    /** native 三个入口都解析到才算可用。 */
+    @JvmStatic
+    fun isAvailable(): Boolean = isD3D12BackendActive() && MCDR_ABI.D3D12ReflexAvailable() == 1
+
+    private var currentMode: Int = DEFAULT_MODE
+
+    var requiredByFrameGeneration = false
+        private set
+    private var preferredMode = DEFAULT_MODE
+
+    private fun push(mode: Int) {
+        if (!requiredByFrameGeneration || mode != 1 || preferredMode != 0) preferredMode = mode
+        currentMode = if (mode == 0 && requiredByFrameGeneration) 1 else mode
+        if (isD3D12BackendActive()) applyDeviceMode()
+    }
+
+    fun applyDeviceMode() = MCDR_ABI.D3D12SetReflexMode(currentMode)
+
+    /** 帧生成强制开启入口：必须同时写选项与 native —— 只写选项在 `Options.load` 期间不触发回调。 */
+    @JvmStatic
+    fun forceOn() {
+        requiredByFrameGeneration = true
+        if (currentMode != 0) return
+        push(1)
+        OPTION.set(currentMode)
+    }
+
+    /** 帧生成关掉时还原被强制前的选择，只还原强制过的那次。 */
+    @JvmStatic
+    fun releaseFrameGenerationForce() {
+        if (!requiredByFrameGeneration) return
+        requiredByFrameGeneration = false
+        push(preferredMode)
+        OPTION.set(currentMode)
+    }
+
+    @JvmStatic
+    fun load(file: File, lines: List<String>) {
+        try {
+            for (line in lines) {
+                if (!line.startsWith("$OPTIONS_KEY:")) {
+                    continue
+                }
+                val raw = line.substring(OPTIONS_KEY.length + 1).trim().lowercase()
+                val byName = MODE_NAMES.indexOf(raw).takeIf { it >= 0 }
+                val value = byName ?: raw.toIntOrNull()?.takeIf { it in MODE_NAMES.indices }
+                if (value != null) {
+                    preferredMode = value
+                    OPTION.set(value)
+                }
+                break
+            }
+        } catch (t: Throwable) {
+            Illusion.LOGGER.warn("could not read $OPTIONS_KEY from $file", t)
+        }
+        push(OPTION.get())
+        if (OPTION.get() != currentMode) {
+            OPTION.set(currentMode)
+        }
+    }
+
+    /** 写回 `options.txt`：先删同键旧行再追加，避免两行。 */
+    @JvmStatic
+    fun save(file: File) {
+        if (!file.isFile) {
+            return
+        }
+        try {
+            val eol = System.lineSeparator()
+            val kept = file.readLines(StandardCharsets.UTF_8)
+                .filterNot { line -> line.startsWith("$OPTIONS_KEY:") }
+            val text = (kept + "${OPTIONS_KEY}:${MODE_NAMES[preferredMode]}").joinToString(eol) + eol
+            file.writeText(text, StandardCharsets.UTF_8)
+        } catch (t: Throwable) {
+            Illusion.LOGGER.warn("could not write $OPTIONS_KEY to $file", t)
+        }
+    }
+}

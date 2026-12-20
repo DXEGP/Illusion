@@ -2,32 +2,30 @@
 
 本文只讲一件事：**JVM 侧怎么安全地调用 MCDR 这个 C++ DLL**，以及调用时必须遵守的用法与边界约束。
 
+编译器另外使用 `illusion_shader.dll` 的三函数 C ABI，由 `MCDR_ABI.D3D12ConvertShader` 经内部 `NagaLibrary` 调用；
+JSON/manifest 归 shader 业务适配层所有，FFM 只传输数据。必需资源解包、版本和内存所有权见 [着色器接口](../shaders/README.md#4-资源绑定)。
+该库不属于 MCDR 导出计数，也不修改 `MCDR_Layout` 的结构体布局；`mcdr_binding_slot.texelFormat=-1` 表示 RAW SRV。
+
 三个参与者：
 
 | 层 | 文件 | 角色 |
 | --- | --- | --- |
 | 契约 | `MCDR\include\mcdr_abi.h` | 唯一真相：`extern "C"` 导出、结构体定义、错误码约定 |
-| 布局 | `Illusion\src\main\kotlin\io\github\dxegp\d3d12\extern\MCDR_Layout.kt` | 结构体的 `MemoryLayout` 镜像 + 自检 |
-| 句柄 | `Illusion\src\main\kotlin\io\github\dxegp\d3d12\extern\MCDR_ABI.kt` | 252 个 `downcallHandle` + 每个导出的调用封装 |
+| 布局 | `Illusion/src/main/kotlin/io/github/dxegp/d3d12/ffi/MCDR_Layout.kt` | 结构体的 `MemoryLayout` 镜像 + ABI 校验 |
+| 句柄 | `Illusion/src/main/kotlin/io/github/dxegp/d3d12/ffi/MCDR_ABI.kt` | `downcallHandle` 绑定与每个导出的调用封装 |
 
 适用范围：Java 25 / Minecraft release-26.1 起 FFM 已退出预览。**本项目禁止 JNI**（`System.loadLibrary`、`external fun`、`RegisterNatives` 一律不许出现），native 侧也不许再提供 `JNIEXPORT` 入口。
 
-核心 JVM 命名空间为 `io.github.dxegp`；RT、SR 与帧生成分别位于 `experimental.raytracing`、
-`experimental.superresolution` 与 `experimental.framegen`。完整类名、反射查找、Mixin 清单和早期窗口服务必须使用当前包名。
-源码包名不决定外部标识：保留 `dxr_mc` mod id、`config/dxr_mc-client.toml` 的 `[rt]` / `[sr]`、
-光影包的 `rt:<key>` 与工作目录 `dxrmc/`。`MCDR.dll` 和 SDK 运行库仍解压到同一 `dxrmc/` 目录。
-早期窗口服务只进入独立 companion JAR；主 JAR 内嵌路径为 `META-INF/dxrmc/earlywindow.jar`。
+导出数量随实现变化，不以历史计数作为 ABI 一致性的证据。校验对象是当前头文件、JVM 绑定与运行中 DLL 的版本和布局。
 
-当前头文件、绑定声明和布局表的规模：
 
-| 项 | 数值 |
-| --- | --- |
-| native 导出 | 257 |
-| Kotlin 绑定 | 252 |
-| 其中"允许缺失"的可选导出 | 75 |
-| 头文件有、Kotlin 未绑定 | 5（回读 / 落盘 / 诊断辅助） |
-| 签名不匹配 | 0 |
-| 双方镜像的结构体 | 40 个检查大小，其中 38 个逐字段检查，共 425 字段 |
+FFM 不读取业务配置。JVM 计时开关由诊断域的 `RenderProfiling.enabled` 读取，命令和批次路径保留动态配置读取；配置到 native 的发布仍由 `D3D12Settings.pushToNative()` 显式执行。
+
+命令录制、复制、draw、dispatch 和 present 的高频 FFM 入口在 `MCDR_ABI` 首次初始化时绑定必需导出，并将 `MethodHandle` 保存为 JVM 的 `static final` 字段。绑定或 ABI 核对失败时由 `unavailableReason()` 报告原因。调用使用 `invokeExact` 和 `int`、`long` 等 JVM primitive 签名。可选导出按各自入口的不可用分支处理。
+
+发布 JAR 的核心类由 `compileReleaseKotlin` 和 `compileReleaseJava` 编译。发布 Kotlin 编译省去编译器自动生成的参数、平台调用结果和接收者空值检查。ABI、参数范围等显式校验继续执行。开发客户端和测试仍使用带自动检查的常规 Kotlin 编译。可用 `javap -c -p -classpath build/intermediates/illusion-core.jar io.github.dxegp.d3d12.ffi.MCDR_ABI` 检查发布类。
+
+`jar` 和 `jarALL` 都从 `MCDR/vcpkg_installed/x64-windows/x64-windows` 打包 `bin/dxcompiler.dll`、`bin/dxil.dll` 和 `share/directx-dxc/copyright`。缺文件时 Gradle 停止打包。三份资源随 `vendor/manifest.txt` 放在内嵌核心 JAR，启动时解到 `dxrmc/`，与 `MCDR.dll` 同目录。解包逐字节比对，内容不同就替换旧文件。DXC 的两份 DLL 都成功解包后才加载 MCDR。
 
 ## 1 三层结构
 
@@ -41,7 +39,7 @@ MCDR\include\mcdr_abi.h            契约：extern "C" 平铺导出 / 结构体 
 MCDR_Layout.kt                     布局：MemoryLayout 镜像 + byteSize 断言 + 偏移比对
         │
         ▼
-MCDR_ABI.kt                        句柄：252 个 downcallHandle + 每导出的封装
+MCDR_ABI.kt                        句柄：downcallHandle + 每导出的封装
         │
         ▼
 MCDR_PipelineDesc.kt               打包器：把 Kotlin 对象铺进 arena
@@ -50,11 +48,15 @@ MCDR_MeshPipelineDesc.kt
 
 ### 1.1 契约层：`mcdr_abi.h`
 
+`mcdr_dx12PrepareFramePrograms(context, generation, flags, candidateOut)` 为同代 frameprep/display 构造共同候选，成功返回 `1` 和非空独占句柄，失败保留运行态且将输出置空。`mcdr_dx12CommitFramePrograms(context, candidate)` 先验证各域，再交换它们的 owner；成功消费候选，失败保留候选供调用者关闭。`mcdr_dx12AbortFramePrograms(candidate)` 释放未发布候选，接受空句柄，关闭后不再访问 context。非空句柄只交还一次。
+
+这三个入口使用 ABI 15 的具名结果分类；JVM 的 `FrameProgramsException.failure` 区分请求无效、编译失败、忙碌、候选过期、context 不符和提交结果未知，未识别的返回值归为 ABI 契约错误。`mcdrLastError()` 仅提供诊断内容。同一 context 只有一个控制调用者，prepare 与 commit 之间不录制新工作；重开 command list、录制业务状态变化或其他候选发布都会撤销旧候选。已提交 GPU 工作由录制租约持有程序与资源直到对应 fence 完成。这次新增入口不改变世界/显示输入 schema 或结构体布局。
+
 头文件开头把设计规则写成了七条，逐条对应到实现：
 
 | 规则 | 含义 | 落地位置 |
 | --- | --- | --- |
-| 只有 C 链接 | `extern "C"`，无名字修饰，无生成的头文件 | 全部 257 个导出 |
+| 只有 C 链接 | `extern "C"`，无名字修饰，无生成的头文件 | 全部公共导出 |
 | 每个聚合体只有一份定义 | Java 侧 1:1 `MemoryLayout`，不手写偏移、不 packed blob | `MCDR_Layout.kt` |
 | 句柄是不透明指针 | `mcdr_object*` 等，不是"让 Java 猜含义的整数" | §2.1 |
 | 字符串由调用方分配 | UTF-8 缓冲，被调方返回所需字节数（含 NUL） | §2.3 |
@@ -67,11 +69,60 @@ MCDR_MeshPipelineDesc.kt
 - **调用约定是 `__cdecl`**。`MCDR_CALL` 在 Windows 上展开成 `__cdecl`；`MCDR_API` 在 native 编译时是 `__declspec(dllexport)`，在消费方是 `dllimport`。x64 上只有一种调用约定，但这个宏让头文件在 32 位下也不会错。
 - **MSVC 的 `long` 是 32 位**。头文件为此专门写了一条注释：凡是写成 `int32_t` 的参数，Java 侧必须是 `JAVA_INT`；只有 `int64_t` / `size_t` / 指针才是 `JAVA_LONG` / `JAVA_ADDRESS`。这一条是 §5 里"类型不逐字匹配"坑的根源。
 
-版本号是双份的：宏 `MCDR_ABI_VERSION`（当前 `44u`），以及运行时函数 `mcdrABIVersion()`。两者相等才算握手成功，防止"Java 常量被编译器内联、DLL 却是旧的"。
+原版帧、显示帧、PreparedFrame 和 provider mask schema 为 2，世界输出 schema 为 3；native 宏、运行时 `mcdrABIVersion()` 与 JVM 期望版本必须一致。mesh 描述符含 `rasterMotion` 与对齐字段 `_pad4`，x64 大小为 104 字节。世界开始提交完整冻结帧，WorldReady/GuiReady 仅提交身份；真实输入生产完成后发布一次 PreparedFrame，AA/SR 评价只提交身份、consumer、reset 请求和输出绑定。早期 opaque 路径从 `Recording → OpaqueReady → OpaquePost`，其后继续实际透明和晚期绘制，真正 WorldReady 后进入 WorldPost；完整世界路径仍在 WorldReady 后重建。`sourceStage` 只在世界输出描述声明，禁止借修改颜色绑定静默切换语义。显示帧在 GUI 前冻结场景和 guides 输入，GUI 后补齐 UI 并裁决 FG。native 同步复制宿主数据并保留实际资源租约。旧的独立 SR/DLSS/TAA 每帧参数、DLSS/FG 相机常量与早期 DLSS→FG 标签出口已删除，JVM 与 DLL 必须配套部署。
 
-RT 几何注册使用 120 B `mcdr_rt_geometry_desc` 与 56 B `mcdr_rt_geometry_output`，追踪使用 128 B `mcdr_rt_frame_desc`。
-FFM 在 confined Arena 中复制 CPU payload，native 在返回前完成 CPU 数据复制并记录上传；Arena 关闭不影响 GPU 在途寿命。
-复用组传 NULL/0，trace 仅传 snapshotId；native 拥有五个缓冲，输出句柄只可借用。详见 [RT 帧资源边界](../rt/README.md#1610-native-帧资源与录制边界)。
+| C 结构 | x64 字节数 | 用途 |
+| --- | --- | --- |
+| `mcdr_mesh_pipeline_desc` | 104 | MS/AS/PS 字节码、附件/绑定与显式 raw MRT 标记 |
+| `mcdr_frame_identity` | 32 | 世界、真实帧、配置和资源版本 |
+| `mcdr_raster_camera` | 256 | double 原点、jitter 与可选镜头参数。偏移 40 B 起依次为投影、光栅投影和视图旋转，原版帧与显示帧均一次复制这 192 B |
+| `mcdr_frame_settings` | 56 | 本帧选定的 AA、SR、FG 和 TAA 参数 |
+| `mcdr_vanilla_frame_input` | 696 | 完整输入，含当前与可选相容前帧 |
+| `mcdr_prepared_binding` | 16 | 实际 texture/view 与精确 subresource 范围 |
+| `mcdr_prepared_frame` | 184 | 同身份的已生产输入、coverage 和 reset 原因 |
+| `mcdr_provider_mask_input` | 200 | 分类事实、历史映射和 FSR/XeSS mask 输出 |
+| `mcdr_world_output_input` | 360 | schema 3，世界输入/输出绑定、内嵌 mask 事实与 sourceStage |
+| `mcdr_reconstruction_request` | 64 | 一次评价请求与实际输出 |
+| `mcdr_display_layer_input` | 584 | 世界或手部层的真实深度、运动、覆盖、相机与合成语义 |
+| `mcdr_display_post_input` | 144 | 颜色处理、显式 UV 变换或未提供映射的后处理 |
+| `mcdr_display_frame_input` | 672 | Prepare 冻结同身份 SceneDisplay、显示相机与层/后处理；Submit 保持冻结值并补 UiDisplay/backdrop |
+| `mcdr_present_receipt_v1` | 112 | schema 1，实际提交、Present、退休结果及 native 历史发布标记 |
+
+全部字段及内联矩阵/数组参与现有双向布局校验；C 编译同时检查实际大小。原版当前发布 mip0、单层、单采样纹理，绑定范围 first0/count1；无效 view、尺寸、格式、缺少必需输入、重复评价和意外别名在 SDK 调用前拒绝。NONE 仅要求真实颜色；TAA 要求颜色与真实运动；SR/DLSS 还要求深度、曝光及有效透视参数。DLSS/DLAA 不提交当前模型不支持的 current-color bias。首次缺少可用前帧/运动时发布 NONE，由世界呈现路径显示。
+
+mesh 描述符的 `rasterMotion` 只接受 `0` 或 `1`。设为 `1` 时要求真实深度、有效 PS 和两张颜色输出，末张必须是全通道写入的 `RGBA32_FLOAT` raw target。normal/raw PSO 共用原 mesh 根签名；raw 片段包装不新增 binding 或顶点插值量。录制时按实际 pass 的 motion 附件选择 PSO，native 继续校验附件数量和深度，禁止从普通双 MRT 布局推测 raw 语义。
+
+`mcdr_dx12BeginDisplayFrame(context)` 在本帧清理 UI 前完成上一帧 Present 与 SDK 输入读取等待，并准备 provider/交换链。`beforeGui` 完成现有 GuiReady 后调用一次 `mcdr_dx12PrepareDisplayFrame(context, input)`，不提供 UI/backdrop；native 在返回前深复制 scene、layers、posts 与相机值，保留资源租约，录制显示 guides，并提前提交世界与 guides 命令，保存准确的 context `guideFence` 后切换 command-list ring 继续录制。该中间提交不接受 SDK 输入，也不创建最终 Present ticket。Prepare 返回 `1` 表示已提交 guides，`0` 表示已记录本帧输入不可用、最终阶段将跳过 FG，负值表示失败。
+
+CPU 随后录制 GUI；`afterGui` 调用一次 `mcdr_dx12SubmitDisplayFrame(context, input)`，复用冻结输入只补 UI/backdrop，native 校验所有冻结值保持一致，再等待该帧准确的 `guideFence`、读取 validity。通过有效性裁决才向 SDK 提交，缺少输入或 GUI 含场景背景时跳过；返回 `1` 表示 SDK 接受，`0` 表示跳过，负值表示协议或运行失败。两次 FFM 调用的临时 arena 各自只需存活到调用返回，接受、最终命令提交与实际 Present 成功分别记账。
+
+`mcdr_dx12AbortDisplayFrame(context)` 用于本帧没有呈现或渲染中止的清理：结算异步提交/Present 后取消匹配 context 的 FG ticket，再清理 vanilla 帧状态。正常 `VanillaResetFrame` 保留已排队的 Present 回执，两者用途不同。成功返回 `1`，失败保留相关 owner 并传播错误。
+
+正常 `Present` 后 JVM 封存显示历史候选。共享编码器下次使用前取得提交结果中的实际 fence，调用 `mcdr_dx12VanillaResetFrame`。`mcdr_dx12SettleDisplayFrameV1` 在下一显示帧开始、投影冻结和配置应用前结算实际 Present，重载与关闭也会结算。JVM 从回执校验真实身份、fence 和 `S_OK`，随后发布世界及 viewmodel previous。结算结果区分 Empty、Completed、TimedOut 和 SubmissionUnknown。超时、提交未知或退休信号未知时保留 native owner 与未消费回执。录制完成的世界帧和已呈现的历史各自保存。
+
+显示工作图在同一显示投影下合并世界和手部的 depth/MV/validity/provenance，XeSS 对完整 tuple 做 3×3 dilation。世界与手部各自提供独立 `R8_UNORM` coverage，字节值只允许 0、1、3，分别表示未覆盖、已覆盖但无有效运动、已覆盖且运动有效；shader 写入时编码为字节值除以 255。世界运动使用有限值 `RG16_FLOAT`，显示工作图消费世界及手部 coverage。不把 NaN 或 `65504` 当作运动有效性标记，`65504` 只用于 RG16_FLOAT 数值范围检查。任一最终 tuple 无有效运动即跳过本帧 FG，未声明的 coverage 值直接报错。提前提交将 guide 执行与 CPU GUI 录制重叠，最终阶段仍须同帧等待/回读；等待缩短和吞吐收益待实测，独立 coverage 不补足多运动透明来源。
+
+VRS 的候选输出与两份列主序 clip 映射仍在调用内复制，`pipelineFlags` 保持 offset44、结构体96字节。`mcdr_sr_dispatch` 保留配置候选准备所需的 JVM 镜像；逐帧重建参数与 DLSS/FG 相机常量由 native 从冻结帧生成，JVM 不再逐帧调用独立 SDK 入口。异步关闭成功后才能释放仍在消费的资源。
+
+`mcdr_dx12MultiDrawBound` 为新增必需导出，使用当前 48 字节 `mcdr_binding_slot`，包含独立的 sampler 指针。draw 参数统一使用 first/count/base 三元组；共享绑定、覆盖槽索引和逐 draw 完整覆盖绑定在调用内消费。Kotlin 分别使用四个独立 scratch 槽编码参数、共享绑定、覆盖索引和覆盖绑定，任一槽扩容不使其他槽失效；大目标、高对齐或嵌套调用改由同一次调用的 confined arena 持有。native 保序录制，使用原有 descriptors/draw 入口，失败不重放已录制命令；调用返回后不保留宿主数组。新 JVM 需要包含此符号的当前 DLL，版本号相同的旧产物仍不可混用。
+
+`RenderPassColors` 由编码器复用。每次创建 pass 直接把有效颜色附件和清屏值写入堆外数组，native 按实际附件数读取。`mcdr_dx12VanillaBeginRasterPass(context, tokenOut)` 紧接 native `BeginRenderPass`。native 从实际附件范围和当前帧冻结的 `resourceVersion` 创建父声明，空附件集合也会取得 token。
+
+`mcdr_dx12ReplayRenderPassV1` 回放一个 pass 内的有序命令。JVM 编码器复用堆外缓冲，依次写入管线、视口、裁剪、顶点和索引输入、描述符、push constants 及普通绘制。每条命令以两个 32 位值存放 opcode 和载荷字节数，头部和载荷从 8 字节边界开始。native 在调用内读取数据，并使用原有入口录制 D3D12 命令。绘制录制完成后，native 持有使用过的资源直到 fence 退休。
+
+编码器复用命令上下文的 `MemorySegment`。`GetFenceValue` 和 `IsListOpen` 通过 `critical(false)` 读取当前字段值。涉及等待的提交和 Fence 结算使用普通下调。ABI 40 的 `MCDR_PASS_TERRAIN_LAYER_V1` 操作码为 12，载荷是一个 8 B 非零借用句柄。Tier 3 的 mesh 管线、描述符和图层绘制同段立即回放，返回后允许关闭 `Prepared`。恢复管线随下一段回放。
+
+普通 pass 用一次 END 回放尾段、处理附件并结算声明。Work Graph、motion 多绘制、时间戳、复制及其他直接操作 native 列表的路径先用 CONTINUE 回放已排队的段，再执行原有操作。回放失败时拒绝当前列表，JVM 清空尾段并清理 pass。管线对象从写入命令起保持引用，直到 pass 结束或取消。
+
+命令流中的相邻 32 位参数按小端 64 位写入，ABI 字节布局保持不变。
+
+录制循环保持 8 字节对齐。多绘制参数数组仍按原元素顺序写入，native 回放无需分支。
+
+附件声明和实际 transition 使用同一 mip/slice/plane 范围。原生尺寸 100%、无抗锯齿、重建、帧生成和运动附件的世界光栅声明在 pass 末校验附件写状态，列表关闭时回到 `COMMON`。其余 pass 在结束时恢复附件到 `COMMON`。实际 CBV/SRV/VB/IB/indirect 输入由 native draw 消费边界导入，JVM 不为逐 draw 增加声明 downcall；bulk 按全部实际覆盖绑定冻结兼容读取并集。普通父/输入声明 effects 为 0，专用外部 pass 仍声明自己的 graphics/descriptor effects。native foreign-state 恢复会重绑成功保存的实际 IA 视图，随后使 descriptor 快照失效，不要求 JVM 补建一份 IA manager。
+
+未进入当前生产调用的 bundle/pool、旧 executor、预过渡、frame-slot 与分区 descriptor 的 JVM 句柄、包装及必需符号查找已删除，`D3D12AsyncContext` 和三个无效 bundle 配置也已移除。native 公开 ABI7 导出和实际实现保留给现有 C 消费方，当前 JVM 不实例化这套 owner。真实 `Init/DestroyAsyncRenderer`、录制/提交握手、context fence 和已保留的 AsyncFence 包装继续独立工作；不能把删除闲置包装解释为关闭异步提交。
+
+ABI 38 提供 `mcdr_dx12CopyBufferBatchChecked`。每条记录占 40 字节，依次存放源句柄、源偏移、目标句柄、目标偏移、长度。调用方在录制期间持有两端的资源与范围租约。native 校验整批后按输入顺序录制，同一批中的后续复制可以读取先前写入的范围。堆外记录区在调用返回后即可复用，GPU 页和范围按提交 Fence 退休。启用 JFR 事件 `io.github.dxegp.TerrainCopyBatch` 可查看每次下调的记录数、字节数、耗时与录制结果。
 
 ### 1.2 布局层：`MCDR_Layout.kt`
 
@@ -80,6 +131,14 @@ FFM 在 confined Arena 中复制 CPU payload，native 在返回前完成 CPU 数
 1. **`MemoryLayout.structLayout` 完全不插入 padding**。它只是按顺序拼接成员，C 编译器会插的每一个 pad 字节都必须显式写出来 —— 要么命名成 `_padN`，要么用 `MemoryLayout.paddingLayout(n)`。
 2. **尾部 padding 决定 `byteSize()` 能不能当数组 stride**。C 的 `sizeof` 会把结构体补到对齐的整数倍；漏掉尾部 pad，`byteSize()` 就比 `sizeof` 小，按它算 stride 写数组时每一项都会错位。
 3. **不写字面量偏移**。所有偏移都经 `offset(layout, field)`（`layout.byteOffset(PathElement.groupElement(field))`）解析一次，存成 `@JvmField val XXX_YYY: Long`。
+
+变长旁表和输出缓冲通过 `FfmAllocation.allocateFfmArray` 按真实元素布局分配：先用 `Math.multiplyExact(count.toLong(), element.byteSize())` 计算字节数，再按元素对齐分配；元素数为零时传 `MemorySegment.NULL`，旧入口明确需要非空地址时显式选择 `FfmEmptyAllocation.NON_NULL`。结构体只按对应 `MemoryLayout` 分配，数组 stride 包含尾部 padding，不能按固定尺寸猜测不同目标的占用。
+
+同一线程的 scratch 只允许最外层 FFM 作用域使用缓存槽；作用域嵌套时自动切换到本次调用的 confined arena，避免内层 ABI 辅助调用覆盖外层尚未消费的地址。大于缓存上限或对齐要求更高的目标也使用本次调用 arena，返回后立即关闭。native 若要跨调用保留数据，必须复制内容并取得真实资源租约，不能保存这些 JVM 地址。
+
+作用域已经选择临时 arena 时，该作用域内的小参数也从这个 arena 分配；分配函数不能只凭单次请求大小重新选回线程缓存。push constants、VRS 矩阵与回读结果同样进入作用域，回读值复制到 JVM 数组后才结束作用域。
+
+热路径中接收 lambda 的编码作用域、`recordCommands` 和 staging writer 使用 Kotlin `inline`，避免高阶调用生成逐 draw 的闭包；需要禁止非局部返回的边界使用 `crossinline`。FFM 数组分配、业务调度和 SDK 调用保持普通函数。Mixin 调用业务登记的边界保持普通函数，避免 Kotlin 把辅助类内联复制进 Mixin 包。
 
 几个具体的"坑位"已经写在代码注释里，值得记住它们的形状：
 
@@ -92,7 +151,7 @@ FFM 在 confined Arena 中复制 CPU payload，native 在返回前完成 CPU 数
 
 **互操作要求**：标量布局（`I32`/`I64`/`F32`/`F64`/`I8`/`PTR`）与所有偏移常量必须是 `@JvmField`。普通 `val` 会生成 `MCDRLayout.INSTANCE.getI32()` 这样的访问器，Java 侧的 static import 解析不到（混编工程里仍有 Java 调用方）。
 
-**两级自检，分工明确**：
+**两级 ABI 校验，分工明确**：
 
 | 检查 | 触发时机 | 需要 DLL | 覆盖内容 |
 | --- | --- | --- | --- |
@@ -102,7 +161,7 @@ FFM 在 confined Arena 中复制 CPU payload，native 在返回前完成 CPU 数
 第一级在**任何 native 调用之前**就能发现漂移，连 DLL 没编出来都能查：
 
 ```kotlin
-arrayOf<Any>("mcdr_binding_slot", BINDING_SLOT, 40L),
+arrayOf<Any>("mcdr_binding_slot", BINDING_SLOT, 48L),
 ```
 
 第二级是 `mcdrABILayout(&fields, &count)` 返回一张 `mcdr_abi_field{ name, offset, size }` 表，名字形如 `"mcdr_binding_slot.buffer"`。`verify()` 做**双向**比对，三类问题分别报：
@@ -115,21 +174,21 @@ arrayOf<Any>("mcdr_binding_slot", BINDING_SLOT, 40L),
 
 `STRUCTS` 这张表存在的意义是"枚举一致性"：`describe()` 和 `verify()` 都从它出发，所以新结构体只要登记进去就自动被两个方向检查，不会出现"加了结构体但没人校验"。
 
-**当前的缺口**：`mcdr_dlss_constants` 只出现在 `EXPECTED_C_SIZES` 里（尺寸 312 被断言），但没有登记进 `STRUCTS`，因此它的字段偏移不参与 `verify()` 比对 —— 总大小对、内部字段错位仍然检测不到。
+SDK 私有翻译结构已退出 JVM 镜像与 `mcdrABILayout`；完整帧、prepared 输入和评价请求的每个字段均参与双向校验。
 
 ### 1.3 句柄层：`MCDR_ABI.kt`
 
-一个 Kotlin `object`，内部 252 个方法句柄字段：
+一个 Kotlin `object`，内部保存方法句柄字段：
 
 ```kotlin
-private var MH_createdevice: MethodHandle? = null
+@JvmField internal val MH_createdevice = linkRequired("mcdr_dx12CreateDevice", fd(MCDRLayout.I32, MCDRLayout.PTR, MCDRLayout.I32))
 ```
 
 三个刻意的选择：
 
 - **可空**：可选导出缺了就是 `null`，调用方靠 `?:` 降级。
-- **非 `final`**：初始化失败不能变成 `ExceptionInInitializerError` —— 那会让整个类变成 `NoClassDefFoundError`，后端连"报告不可用"都做不到。
-- **只链接一次**：`downcallHandle` 在 `bindAll()` 里做完，逐帧路径只 `invokeExact`。
+- **失败可查询**：必需导出链接失败时保存首个异常，`unavailableReason()` 返回原因。
+- **只链接一次**：`downcallHandle` 在对象初始化时完成，逐帧路径只 `invokeExact`。
 
 两种绑定的语义差别是本层的核心设计：
 
@@ -138,20 +197,7 @@ private var MH_createdevice: MethodHandle? = null
 | `skip(name, desc)` | 抛 `IllegalStateException("MCDR export not found: ...")` | 没有它整个库没有意义：版本、布局报告、错误串、日志开关 |
 | `skipOptional(name, desc)` | 返回 `null`，连 `Throwable` 也吞 | 单个功能（SR / FG / DLSS / PIX / VRS…），旧 DLL 上只是那个功能不可用 |
 
-目前 177 个必需、75 个可选。可选绑定允许能力探测处理缺失的功能入口；ABI 版本握手仍必须通过。
-
-当前几何生产入口为 `D3D12CreateRtGeometryDelta`：112 B 描述、每条 72 B 内容引用与 72 B 输出。
-调用方保留完整 64 B record table，只有变化的 heap 内容才复制到 FFM arena；未变内容以 identity/长度引用。
-内容列表为空时传零记录表，records/contents 均写空指针、长度与数量均为 0，禁止将零长度外部地址当作几何数据。
-native 返回合法非零快照及最小 raw 缓冲；材质仍须提供或合法复用，复用材质的空请求没有 staging 上传。
-生产配合独立所需目标构造带有限代理或无界 unknown 标记的 scene；没有已观测目标时撤销场景，不以空载荷推断空空间。
-`D3D12GetRtGeometryMemory` 的 16 B 输出分别为在用 DEFAULT/UPLOAD committed 容量，不将多个快照共用的 arena 重复相加。
-几何布局、背压、取消与退休约束见 [native 几何快照](../../../MCDR/docs/advanced/rt-frame.md#11-不可变几何快照)。
-
-时间戳快照的 `D3D12QueueQueryValues` / `D3D12TryReadQueryValues` 是 ABI 38 的兼容追加入口。
-缺少它们时分别返回 `false` / `-1`，不回退到同步读回。轮询的 `1` / `0` / `-1` 分别表示
-已复制并消费、尚未完成、错误；仅 `1` 复制到 JVM 输出数组，pending 或错误均保持数组原值。
-采样窗口与缺失槽的口径见 [RT 逐阶段耗时](../rt/README.md#96-逐阶段耗时)。
+**可选绑定不能绕过 ABI 版本握手**。只有版本兼容的 DLL 才进入功能查询；版本不匹配首先拒绝初始化。必需的 Work Graph 与批量 draw 入口按强制绑定处理，具体 SDK 是否可用仍由能力查询判断。
 
 描述符助手两个：
 
@@ -162,13 +208,13 @@ private fun fdv(vararg args: MemoryLayout) = FunctionDescriptor.ofVoid(*args)
 
 ### 1.4 封装层：每个导出的四种形态
 
-`MCDR_ABI` 的公开函数采用**四种失败语义**：
+`MCDR_ABI` 的公开函数具有**四种明确区分的失败语义**：
 
 | 形态 | 返回 | 缺句柄时 | 抛异常时 | 例 |
 | --- | --- | --- | --- | --- |
 | 状态码 | `Int` | `Int.MIN_VALUE` | `Int.MIN_VALUE` + WARN | `D3D12SetDlssQuality`、`D3D12SetHdrMode` |
 | 谓词 | `Boolean` | `false` | `false` + WARN | `D3D12SetPipeline`、`AsyncFenceSignal` |
-| 句柄 | `Long` | `0L` | 包成 `IllegalStateException` | `D3D12CreateSurface`、`D3D12AsyncExecutorCreate` |
+| 句柄 | `Long` | `0L` | 包成 `IllegalStateException` | `D3D12CreateSurface`、`D3D12CreateCommandEncoder` |
 | 命令 | `Unit` | 静默返回 | 包成 `IllegalStateException` | `D3D12PresentSurface`、`ID3D12DestroyResource` |
 
 `Int.MIN_VALUE` 是一个**哨兵**，含义是"本地 DLL 没有这个导出"，与"调用失败"（其它负值）区分开。少数查询函数有自己更合适的默认值：`D3D12DlssAvailable` 缺导出返回 **1**（"未知 = 可用"，避免旧 DLL 上把 DLSS 面板藏掉）；`D3D12ReflexAvailable` 缺导出返回 **0**；`D3D12HdrAppliedMode` 缺导出返回 **-1**。
@@ -214,16 +260,13 @@ MCDRPipelineDesc().apply { /* 填字段 */ }.pack(arena)   // 返回的段只在
 2. **结构体有变就升版本**：宏 `MCDR_ABI_VERSION` 加一，并在注释里写清"加了什么、哪些旧入口被降级成转发"。
 3. **native 实现**：在对应 `src\c_abi\abi_*.cpp` 里定义，导出函数必须与声明处在同一模块单元内。
 4. **`MCDR_Layout.kt`**：新结构体写 `structLayout`（pad 全部显式），加一行 `EXPECTED_C_SIZES`，若是新类型还要登记进 `STRUCTS`（漏登记 = 该结构体完全不被校验）。
-5. **`MCDR_ABI.kt` 加字段**：`private var MH_xxx: MethodHandle? = null`，命名统一小写。
+5. **`MCDR_ABI.kt` 加字段**：`@JvmField internal val MH_xxx`，命名统一小写。
 6. **`bindAll()` 的对应 `bindXxx()`** 里加一行：必需用 `skip`，功能级用 `skipOptional`，描述符用 `fd` / `fdv` 逐字写对每个参数宽度。
 7. **写公开封装**：按 §1.4 选一种失败语义；文档注释里写清返回值的哨兵含义。
-8. **跑自检**：
-
-   ```
-   python _port\abi_check.py
-   ```
-
-   期望看到 `native exports` 与 `kotlin bindings` 同步 +1、`mismatched symbols: (none)`、`struct layout problems: (none)`。它**不需要 DLL、不需要 GPU、不用启动游戏**：符号表是正则解析头文件与 Kotlin 源码得到的，结构体布局是按 MSVC x64 的自然对齐规则静态模拟出来的。
+8. **跑 ABI 校验**：启动一次客户端。`MCDR_ABI.bindAll()` 会在设备创建前比对
+   `MCDR_ABI_VERSION` 与 `MCDR_Layout.EXPECTED_C_SIZES`，不匹配直接抛
+   `ABI version mismatch` 或结构体布局错误，不会走到首次绘制。**不需要 GPU 自检脚本**：
+   校验发生在加载期，失败信息里带两端版本号与不一致的字段。
 9. **编译两边**：`cd Illusion; .\gradlew.bat compileKotlin`，native 侧 `MSBuild MCDR\MCDR.vcxproj /p:Configuration=Release /p:Platform=x64`。
 
 ## 2 调用约定与内存
@@ -245,15 +288,17 @@ MCDRPipelineDesc().apply { /* 填字段 */ }.pack(arena)   // 返回的段只在
 
 | Arena | 位置 | 生命周期 | 装什么 |
 | --- | --- | --- | --- |
-| `ARENA = Arena.ofShared()` | `MCDR_ABI` 字段 | 进程 | `libraryLookup` 的库句柄、upcall stub（**永不关闭**） |
+| `ARENA = Arena.global()` | `MCDR_ABI` 字段 | 进程 | `libraryLookup` 的库句柄、upcall stub（**永不关闭**） |
 | `Arena.ofConfined().use { }` | 单个函数体内 | 本次调用 | 一次性的路径串、长度出参、临时结构体 |
-| `SCRATCH`（ThreadLocal，4 个 confined slot） | 每线程 | 首次分配后复用 | 逐帧的数组与结构体打包 |
+| `SCRATCH`（ThreadLocal，4 个 auto slot） | 每线程 | 有界复用，GC 回收 | 小型数组与结构体打包 |
+| `Arena.ofAuto()` | 命令编码器 | 随容量增长替换，关闭时丢弃引用，GC 回收旧段 | 普通绘制命令流和地形复制参数数组，native 在返回前读完，GPU 资源由独立提交租约持有 |
+| `FfmScratch.withScope` 的 confined arena | 单次 downcall | 编码、native 同步消费和结果复制结束即关闭 | 大目标、高对齐目标或嵌套作用域内的全部参数 |
 | 调用方传入的 arena（`pack(arena)`） | 描述符 | 跟随调用方 | 管线描述符 + 嵌套 shader blob |
 
 两条纪律：
 
 - **共享 Arena 只装"活到进程结束"的东西**。库句柄和 upcall stub 都必须如此 —— stub 被回收就是悬空函数指针，库句柄被关就是 DLL 被卸载。
-- **confined Arena 绝不跨线程**。这是 API 语义：`Arena.ofConfined()` 的段只能在分配它的线程上访问，跨线程是运行时异常。所以逐帧的复用槽必须是 `ThreadLocal`，每个渲染线程（主线程与 bundle 录制 worker）各有一套。
+- **confined Arena 绝不跨线程**。这是 API 语义：`Arena.ofConfined()` 的段只能在分配它的线程上访问，跨线程是运行时异常。小型复用段虽采用 `Arena.ofAuto()`，仍由 `ThreadLocal` 限定所有者；它们与调用内的大段都不交给 native 提交线程延期读取。
 
 指针参数的有效期：头文件没有逐条声明，但代码的用法是**只在本次调用期间有效** —— `pack()` 的返回值在同一段 `use { }` 里直接传给 downcall，随后 arena 关闭。native 侧负责把需要留存的数据拷进 D3D12 对象。
 
@@ -297,17 +342,41 @@ return if (written > 0) buf.getString(0) else ""
 数组参数一律是 **(pointer, count)**：
 
 ```kotlin
-val arr = scratch(0, count * 8L)                    // count 个指针
-arr.setAtIndex(MCDRLayout.PTR, i, ptr(objects[i]))
-MH_prepareobjects!!.invokeExact(ptr(ctx), arr, count)
+withScratch(checkedArrayBytes(count, MCDRLayout.PTR), MCDRLayout.PTR.byteAlignment()) { temporary ->
+    val handles = scratchArray(0, count, MCDRLayout.PTR, temporary)
+    for (index in objects.indices) handles.setAtIndex(MCDRLayout.PTR, index.toLong(), ptr(objects[index]))
+    MH_prepareobjects!!.invokeExact(ptr(ctx), handles, count)
+}
 ```
 
-结构体数组用 `arena.allocate(layout, count)`，然后按 `layout.byteSize()` 逐项写：
+结构体数组用 `arena.allocateFfmArray(count, layout)`，然后按 `layout.byteSize()` 逐项写：
 
 ```kotlin
-val array = arena.allocate(MCDRLayout.COLOR_TARGET, targets.size.toLong())
+val array = arena.allocateFfmArray(targets.size, MCDRLayout.COLOR_TARGET)
 val stride = MCDRLayout.COLOR_TARGET.byteSize()      // 这就是尾部 padding 必须算对的原因
 ```
+
+FFM 变长目标的缓存规则由 `FfmScratch` 拥有：每线程四个独立槽，单槽最多缓存 64 KiB，从 256 B 起按两倍扩容，对齐上限 256 B。缓存保存容量，`allocate` 每次返回精确到本次请求字节数的 slice；因此同一槽先后服务不同大小目标时，调用方看到的边界不会带入上一次的容量。新段分配成功后才替换旧段，分配失败保留原缓存；替换后的旧段和线程退出后的小缓存由 GC 回收。超过大小或对齐上限的请求使用本次调用的 confined arena，不把峰值留在线程缓存中。多数组调用的作用域共同覆盖所有参数编码、同一次 downcall 和返回值复制，`withScope` 保持短路径内联但以 `crossinline` 禁止把非局部返回带入 Arena 关闭边界。一个槽扩容不会撤销其它槽的地址。
+
+调用方的 `maximumBytes` 只是缓存选择的上界提示，不是安全前提；若实际目标后来超过大小或对齐阈值，`allocate` 会在当前作用域内惰性创建 confined arena，直到该作用域结束。惰性创建后，后续的小目标也在这个 arena 分配，保留先前已经编码的缓存地址。这样不同大小的目标可以共用一条内联编码路径，不需要为“小目标”和“大目标”复制整段业务代码。
+
+terrain Work Graph prepare 和普通 Work Graph dispatch 的 bindings 上限为 32，句柄、offset、length 分别使用三个 scratch 槽，大小和对齐按 `PTR` / `I64` 布局计算。terrain prepare 的 `bindingCount` 表示本次有效项数，复用数组的容量可更大；只校验、复制和提交有效前缀，不能把上次管线留下的尾部当作绑定。offset 与 length 从原始 `LongArray` 直接复制，避免 vararg 展开再复制数组；普通 dispatch 的零绑定明确传三个 NULL。native 在 downcall 返回前读取这些数组并保存实际资源租约，CPU 编码内存随即可以复用；GPU 资源继续按 recording fence 持有。
+
+ABI 35 的 `mcdr_dx12CreateTerrainWorkGraphV3` 接收支持多页的图，`mcdr_dx12PrepareTerrainWorkGraphBatches`
+按页传入 `bindingCount` 个句柄、offset 和 length。每页一个 section 数、meshlet 容量及返回句柄，使用第四个 scratch 槽。
+native 一次派发整组，录制成功后才返回各页的句柄。各页独立绘制和关闭，录制租约保留到 fence 完成。
+ABI 36 增加 `mcdr_dx12CreateTerrainWorkGraphV4` 和 `mcdr_dx12PrepareTerrainWorkGraphLayer`。层接口沿用按页扁平化的参数，
+使用描述符页表读取最多 65,535 页。`mcdr_dx12TerrainOcclusionEpoch` 提供当前录制中活动 D32 附件的遮挡版本。
+
+Tier 3 的 `mcdr_dx12CreateTerrainWorkGraphV6` 使用 V5 的创建签名。整层间接绘制的 `bindingMode` 取 3，按页返回句柄的驻留表取 2。层 prepare 将 uniforms 与 globals 放在共享前缀中。每页独立绑定驻留表、meshlet atlas、可达掩码与 fade。驻留表由每 section 40 B 和每 region 32 B 组成；动态输入每 region 12 B，随后每个命中 section 占 4 B。绑定切片的声明长度必须与实际数据一致。
+
+普通 compute、SRI 和三纹理 compute 共用内联的常量编码作用域：0～8 个 dword 按实际数量从 scratch 分配并一次复制，零常量传 `NULL`。三个入口的 dispatch lambda 各展开一次，小参数调用不再逐次新建 confined arena；嵌套调用仍使用独立 arena。
+
+DXIL、Work Graph 节点代码和寄存器数组按真实字节数直接分配后复制，禁止使用 `allocateFrom(..., *array)`：Kotlin 的 spread 会先制造一份额外 JVM 数组，大 DXIL 会增加复制和峰值内存。空寄存器数组继续传 `NULL`，非空数组才进入本次 confined arena。
+
+显式 `inline` 用于接收 lambda 的编码作用域和 staging writer。作用域的业务 lambda 只在源码中调用一次，再按大小选择其 arena；把业务 lambda 分别写进小缓存和大分配分支会让 Kotlin 复制整段批量编码。结构体按实际 `byteSize()` 和 `byteAlignment()` 分配；不能用对齐值代替长度，也不能按指针大小估算指向的数据。
+
+CPU 调用参数和 GPU 上传具有不同寿命。GPU 上传继续由 `SubmissionUploadArena` 按页切片，内联传递资源和字节偏移。暂存写入仅返回实际写入长度对应的切片，页保留到实际 submission fence 完成；大页的回收由上传池预算决定，不能在 FFM 调用返回时释放。DXIL、字节串和固定常量按各自字节长度分配，不能套用结构体数组 stride。`SubmissionRetirement` 每个命令上下文独立维护批次，要求提交 Fence 严格递增。按提交顺序从队首检查完成值，整批释放后最多保留三个空容器。释放途中出错时保留当前游标。
 
 **索引必须按"实际起始偏移"算**：索引"每槽一份"的类型数组时用 `startDraw` 之后的绝对下标，不要用 slot 下标 —— 后者只在 `startDraw == 0` 的 worker 上正确，其余 worker 抛 `ArrayIndexOutOfBoundsException`，整条并行录制退化成串行。
 
@@ -327,7 +396,7 @@ val stride = MCDRLayout.COLOR_TARGET.byteSize()      // 这就是尾部 padding 
 
 - 头文件**没有** `#pragma pack`，所以布局就是 MSVC x64 的自然对齐：`int64_t`/指针 8 字节对齐，`int32_t`/`float` 4 字节，`uint8_t` 1 字节，结构体整体对齐到其成员的最大对齐。
 - 每个"编译器会插"的位置在 C 侧都写了一个具名 `_padN`，Java 侧必须有对应成员；C 侧没命名、只能靠编译器补的位置（如 `INPUT_ELEMENT` 里 28→32 的 4 字节），Java 侧必须补 `paddingLayout(n)`。
-- **arena 分配的地址**：`scratch()` 用 16 字节对齐（`allocate(need, 16L)`），比结构体最大对齐（8）更严，避免 SIMD 拷贝路径上的意外。
+- **arena 分配的地址**：数组按元素布局对齐，固定常量的 `scratch()` 默认 16 字节；更高对齐的请求不能复用不满足要求的段。
 
 ## 3 生命周期与线程
 
@@ -362,7 +431,7 @@ fun unavailableReason(): String? = LOAD_FAILURE?.toString()
 
 `LOAD_FAILURE == null` 意味着**三件事都成立**：DLL 找到了、必需句柄全绑上了、`mcdrABIVersion()` 与 `MCDR_ABI_VERSION` 相等且布局逐字段一致。它不等价于"显卡能用" —— 设备创建失败是另一层的事。
 
-版本不匹配直接抛 `MCDR ABI version mismatch: java=4, native=3`。这是**故意做成硬失败**的：版本不同意味着结构体可能不同，继续调用就是按错误布局读写内存。
+版本不匹配直接抛 `MCDR ABI version mismatch: java=5, native=4`。这是硬失败：版本不同意味着结构体或函数签名可能不同，继续调用无法保证内存安全。
 
 ### 3.4 线程约束
 
@@ -370,117 +439,11 @@ fun unavailableReason(): String? = LOAD_FAILURE?.toString()
 | --- | --- |
 | 绑定（`bindAll`） | 只在类初始化时、单线程跑一次 |
 | 主渲染线程 | 独占一条命令列表；`SCRATCH` 槽只它用 |
-| bundle 录制 worker | 各线程自己的 `SCRATCH`；共享的只有描述符分配器的原子游标 |
+| native 提交线程 | 只消费已移交的 context/命令与 native 租约，不访问 JVM confined scratch |
 | upcall（围栏回调） | 从 native 自己的 `std::thread` 进来，**不是** JVM 线程 |
 | confined arena | 绝不跨线程传递段 |
 
 upcall 这条要单独说：`onFenceComplete` 在 native 线程上执行，异常一旦逃出去会**直接终止 JVM**（不是抛到某处可以捕获）。所以它自己 `catch (Throwable)`，只打一条 WARN，不依赖任何 `catchException` 包装。
-
-### 3.5 NRD 显式偏移入口
-
-当前 ABI 版本为 44。`MCDR_ABI.D3D12NrdDenoiseTemporal` 绑定九个参数：
-encoder、七纹理句柄数组、纹理数、64-float 矩阵地址、四 float 偏移地址、帧号、reset、诊断地址与容量。
-FFM descriptor 依次为 `PTR/PTR/I32/PTR/PTR/I32/I32/PTR/I32`，返回 `I32`。
-偏移个数使用 `MCDRLayout.NRD_JITTER_FLOAT_COUNT`，矩阵段至少 256 B，偏移段至少 16 B。
-四个偏移的顺序、单位与数值范围见 [光追接口](../rt/README.md#234-引擎侧的接口s4-4-c)。
-参数段与纹理句柄数组必须在调用返回前有效；调用返回不表示 GPU 已完成，纹理仍受提交 fence 约束。
-实际 RT 帧由 native 帧上下文直接调用 NRD，偏移与光栅/PT 同源，NRD 取 `(-Jx,+Jy)`。
-RR/RT SR 的 104-float 相机载荷 68–71 为当前/上一帧屏幕内容偏移 xy，
-不再作为保留位。SDK 矩阵仍无 jitter；四分量须有限且位于 `[-0.5,0.5]`。
-
-### 3.6 RT 显式曝光入口
-
-`MCDR_ABI.D3D12DlssdEvalExposure` / `D3D12RtSrEvalExposure` 绑定同名 native 导出，
-参数依次为 encoder、纹理句柄数组、纹理数、输入宽/高、输出宽/高、帧号、reset、
-104-float 相机段、独立曝光段、诊断段与容量，共十三项。
-FFM descriptor 为 `PTR/PTR/I32/I32/I32/I32/I32/I32/I32/PTR/PTR/PTR/I32`，返回 `I32`。
-wrapper 检查相机段至少 416 B，曝光数组个数为 `MCDRLayout.RT_EXPOSURE_FLOAT_COUNT=2`，
-且所有分量有限；Arena 分配两 float 参数段及纹理指针数组，生命周期覆盖调用。
-曝光分量依次为 `preExposure / exposureScale`，native 另检查闭区间 `[2^-16,2^16]`。
-
-RR 允许八/九纹理、RT SR 允许四/五纹理；可选最后一张为 1×1 `R32_FLOAT` 最终曝光倍率。
-缺少资源时 SR 显式启用 `useAutoExposure`；RR 没有同名开关，缺资源的内部行为代码中未明确。
-资源模式切换会等待上次求值 fence、释放 feature 并请求 reset；同一未提交列表内切换返回 0。
-旧入口默认两个曝光分量为 1。玩家 RR 与独立 DLSS-SR 由 native 帧直接求值，两个分量仍为 1，
-附带由引擎测光生成的同帧曝光纹理；手动/AUTO 均保留纹理，切换时不改变 SDK 资源模式。
-资源与 GPU 生命周期见 [native ABI](../../../MCDR/docs/abi/README.md#4-版本握手)。
-
-### 3.7 native RT 帧入口
-
-native RT 帧通过 `D3D12CreateRtFrame` / `D3D12RtFrame` / `D3D12ReleaseRtFrame` 管理；
-上下文使用 I64 编号，录制签名为 `PTR/I64/PTR/PTR -> I32`。144 / 128 / 128 B 三个结构体登记在
-`MCDRLayout`，CPU 常量使用 confined arena，仅在调用内借用；返回的 GPU 资源不得由 JVM 销毁。
-描述末尾携带帧时间戳、曝光模式/EV/速率和 reset；native 持有曝光纹理及适应状态，输出附带同帧曝光句柄。
-还包括信号编码（0=RAW、1=REBLUR、2=RR）、当前减上一帧的屏幕 jitter 和 denoisingRange；输出附带同帧 motion、NRD packed-normal、viewZ、diffuse/specular 信号及反射距离借用句柄。
-描述中的 gbufferRevision 位于 56，CPU 常量指针位于 64；contentJitterX/Y 位于 120/124，
-与当前 SL 68/69 同源，供 RAW、失败回退与重建后的合光使用。
-`D3D12CreateRtGeometrySnapshot` 使用 120 B 描述和 56 B 输出，调用内复制 CPU 数据并在当前主列表上传。
-`D3D12CreateRtAcceleration` 为 `I64/I64 -> I64`，以几何编号与可选复用 AS 编号创建 native AS 上下文。
-`D3D12PrepareRtAcceleration` 为 `PTR/I64/PTR -> I32`；`D3D12FilterRtAcceleration` 为 `PTR/I64/PTR/I32/PTR -> I32`。
-两者返回 80 B 输出，必须另查 ready；GPU 资源均为借用句柄。过滤数组通过 confined arena 在调用内传递。
-`D3D12ReleaseRtAcceleration` 为 `I64 -> I32`，撤销编号；`D3D12RtAccelerationMemory` 为 `I64/I64 -> I64`，按实际资源去重计费。
-追踪描述的 snapshotId 位于 32，accelerationId 位于 48；两者均为 I64 注册令牌，不能把 TLAS view 地址当作 AS 令牌。
-构建、过滤和追踪资源保留至实际列表槽 fence 完成；未知、撤销或不匹配的令牌在 native 入口拒绝。
-生产场景通过 `D3D12CreateRtScene`（`-> I64`）、`D3D12PrepareRtSceneTargets`（`PTR/I64/PTR/PTR/I32/PTR -> I32`）
-和 `D3D12ReleaseRtScene`（`I64 -> I32`）管理。64 B 描述携带 worldEpoch、候选几何令牌、liveRevision 和 16 B section 版本数组，
-偏移 40 为真实 `frameId`，同一真实帧共享 scene 构建额度；偏移 48、56、60 为 outputs 指针、数量与完整模式。
-版本数组、独立 8 B node 目标数组与 48 B 当前输出支持记录由同一 CPU 锁内的快照提供；无可信有限界的要求不按来源段盒排除。
-输出支持记录含 node/layer/version、flags/reserved 与局部界六个 float；flags=1 为当前有限界，flags=0 为无界且坐标全零。
-layer=-1 表示等待整段当前编译；具备当前冻结来源证明时可导出包含段盒的有限候选界，否则保持无界。当前输出界不签发空间状态 1/2。
-目标指针和数量仍位于入口参数中，签名登记于 `MCDRLayout.RT_SCENE_TARGETS_CALL`。
-FFM 复制输出 ByteBuffer 当前剩余切片到 confined arena，不修改调用方位置；native 在返回前复制并校验完整清单。
-同世界同 liveRevision 的版本与输出必须逐字节相同；完整模式不得降级，错误输入不修改原场景。
-confined arena 只在调用内有效；native 完成候选构建、发布与局部失效，内容不变时复用目标查找表。
-旧 `D3D12PrepareRtScene`（`PTR/I64/PTR/PTR -> I32`）供独立低层与自检；显式目标 scene 拒绝退回旧入口，生产不以其兜底。
-232 B 输出包括两份配对令牌、版本、去重容量，以及 active/candidate 两份 80 B AS 输出；偏移 224 的 coverageFlags bit 0 表示无界 unknown。
-成功返回后仍须检查 active.ready；ready 不表示查询空间完整。
-scene 自有 AS 令牌拒绝直接 Prepare/Filter/Release；释放 scene 撤销其候选和已发布令牌，资源由实际列表槽退休。
-`D3D12GetRtSceneStats` 使用 `MCDRLayout.RT_SCENE_STATS`（`I64/PTR/I32 -> I32`）。
-confined arena 分配 112 B 数组并传入数量 14，返回后立即解包为 `RtSceneStats`；字段顺序见
-[native RT 文档](../../../MCDR/docs/advanced/rt-frame.md)的 scene 统计表。读取不等待 GPU，也不推进录制或预算。
-可选绑定缺失返回 `null`，统计 JSON 写 `scene:null`；不能写成零积压或退回同步 GPU 查询。
-ABI 版本握手必须与 native 的 44 匹配，不能将可选绑定规则解释为允许混用旧 ABI DLL。
-RT 有限失效体积使用程序化 AABB，并按当前输出界变换；射线库必须提供 `RtInvalidIntersection` 并处理程序化候选。
-无界 unknown 使用追踪表 flags bit 1。调用方在来源全集尚无有限输出范围时置此位，native 在 scene 另有无界要求时也置此位，
-不得清除调用方已冻结的标记；shader 在非空原查询的 TMin 返回 unknown，不制造有限替代盒或缩短生产射线。
-`D3D12RtFrameSetSpatial` 为 `PTR/I64/I64/I64/I64/PTR/I64 -> I32`，签名登记在
-`MCDRLayout.RT_FRAME_SET_SPATIAL`；依次传 encoder、frame context、frameId、worldEpoch、liveRevision、空间载荷与字节数。
-FFM arena 复制 ByteBuffer 当前剩余切片，native 在返回前再次复制；调用方的 buffer 位置与只读性保持不变。
-空间网格和 live versions 必须来自同一池锁快照，冻结发生在当前 G-Buffer 重放之后、追踪之前。
-该入口为必需绑定；与缺少此入口的旧 DLL 混用会导致加载失败，不允许静默跳过空间证明。
-64 B 表头的 flags 仅允许 0–3：bit 0 是可靠物理界，bit 1 是尚未闭合来源的全局 unknown；reserved 必须为 0。
-即使每个格子标为已知，bit 1 仍阻止它们充当完整空间证明。来源的支持、内容、层与生命周期保守清单由
-同一 `Coverage.sources` 提供；它不授予空空间、内容依赖或本帧实际可查询资格。
-受认证的静态模型/普通 fluid 资源全集及空附加监听器列表可把未观测来源限制到逐格范围，
-此时调用方 bit 1 为 0，尚未取得内容或仍有未观测来源的格子继续保持 unknown。
-资源注册表或附加监听器变化须推进同一池 revision，不能把不同证明代次的 versions 和网格混合提交。
-`D3D12RtFrameBeginGBuffer` 签名为 `PTR/I64/I64/I32/I32/PTR -> I32`，传入 frameNanos 与尺寸，
-返回 88 B `mcdr_rt_gbuffer_output`：重放编号、资源代际、时间戳、尺寸、六张借用附件与字节数。
-`D3D12CreateRtGBufferProgram` 为 `PTR -> I64`，提交 56 B 配方：MS/PS DXIL 指针/长度、bindings 指针/数量、剔除与多边形模式。
-native 复制配方、创建并缓存 PSO/根签名；JVM 持有注册令牌，关闭/替换时经 `D3D12ReleaseRtGBufferProgram`（`I64 -> I32`）撤销。
-96 B 批次的首字段是 I64 程序令牌，禁止传入通用 pipeline 指针；在途程序由 native 列表槽保留，释放令牌后仍能重放已经捕获的批次。
-源 pass 的成功绘制立即调用 `D3D12RtCaptureGBuffer`，签名 `PTR/I64/I64/PTR -> I64`，
-传入旧令牌、frameNanos 和 96 B 批次，返回非零令牌；40 B binding 数组复用 `BINDING_SLOT`。
-native 复制常量/表、保留程序并复制精确 view，JVM arena 只在调用内有效。JVM 不再保留批次和绑定 map。
-native 分配/清屏并打开 pass 后，`D3D12RtFrameReplayCapturedGBuffer` 以 `PTR/I64/I64/PTR -> I32`
-提交捕获令牌、48 B 描述中的重放编号、16-float 投影与相机偏移，批次数和数组指针须为零。
-`D3D12RtReleaseGBufferCapture` 为 `PTR/I64 -> I32`，finally 撤销令牌；捕获资源由列表槽 fence 保活。
-独立诊断保留 `D3D12RtFrameReplayGBuffer`（`PTR/I64/PTR -> I32`），在调用内借用整组批次。
-重放后调用 `D3D12RtFrameEndGBuffer`，签名 `PTR/I64/I64/I32 -> I32`，
-传入重放编号和成功标志。只有成功 End 的同列表、同时间戳、同尺寸输入能进入 trace。
-trace 描述不携带 guide 指针；五张颜色与独立深度全部归 native，JVM 仅持借用元数据。
-整组预检失败可重试，录制中失败必须取消；成功批次不得在同一回放编号上重复提交。
-`D3D12RtFrameDenoise` 的签名为 `PTR/I64/PTR/PTR -> I32`，提交 64 B 降噪描述，返回 48 B 输出。
-描述携带当前 frameId、历史代际/序号、Plan 代际、显示尺寸与 NRD/SL 相机常量。
-native 持有双通道 NRD 输出和显示尺寸 RR 输出，执行 SDK、同帧回退与独立历史确认；
-JVM 只发布借用 Long 句柄。独立 SR 通过 `D3D12RtFrameUpscale`，签名为 `PTR/I64/I64/I32/PTR -> I32`，
-传入当前 frameId 和后端，返回同样的 48 B 输出。native 持有重调制 PSO、三张 SR 纹理与历史，
-复用降噪时复制的相机和历史快照。失败保留本帧 NRD 输出，成功后 native 合光线性重建结果。
-`D3D12RtFrameComposite` 签名为 `PTR/I64/I64/PTR/I32/PTR -> I32`，提交当前 frameId、原版颜色和 debugMode；
-native 自动选择本帧输入，拥有合光 PSO/输出。48 B 返回结构的 diffuse 为借用纹理，JVM 仅用于上屏或调试覆盖。
-`D3D12RtFrameReblur` 保留为独立诊断入口，签名 `PTR/I64/I64 -> I32`。
-这些入口都要求同一 encoder 尚未提交的当前帧；本帧重建与合光结束前不得重新 Begin G-Buffer。
-完整输入、输出与在途寿命见 [native RT 帧接口](../../../MCDR/docs/advanced/rt-frame.md)。
 
 ## 4 失败处理
 
@@ -505,7 +468,7 @@ native 自动选择本帧输入，拥有合光 PSO/输出。48 B 返回结构的
 
 - 绑定失败：`MCDR export not found: mcdr_dx12CreateSurface`
 - 库缺失：`MCDR.dll is neither packaged in the JAR nor present at ... — build the MCDR native project first`
-- 版本：`MCDR ABI version mismatch: java=4, native=3`
+- 版本：`MCDR ABI version mismatch: java=5, native=4`
 - 布局：`MCDR ABI layout mismatch (N field(s)); ...` 后面逐行列出
 - 尺寸：`MCDR ABI struct size mismatch for mcdr_fg_dispatch: java=92 c=96 — fix the mirror ...`
 - 调用：`MCDR native call failed: <原始异常>`
@@ -516,7 +479,7 @@ native 自动选择本帧输入，拥有合光 PSO/输出。48 B 返回结构的
 - native 侧**不抛 Java 异常**，C++ 异常也不得穿过 FFM 边界。
 - 布尔 / 三态入口一律返回 `int32_t`（1 = 成功，0 = 失败或未启用，-1 = 参数或加载失败），失败详情只从 `mcdrLastError()` 读，不要另开错误通道。
 - 需要硬失败时由 JVM 侧封装包成 `IllegalStateException`；native 侧不得感知 JVM 的存在。
-- `FunctionDescriptor` 与 `invokeExact` 的类型必须**逐字匹配**：`int32_t` 用 `I32` 并 `as Int`，`int64_t` / `size_t` / 指针用 `I64` / `PTR` 并 `as Long`；写错是运行期 `WrongMethodTypeException`，不是编译错误。
+- `FunctionDescriptor` 与 `invokeExact` 的类型必须逐字匹配。返回 `int32_t` 时用 `I32` 和 `as Int`，返回 `int64_t` 或 `size_t` 时用 `I64` 和 `as Long`，返回指针时用 `PTR` 和 `as MemorySegment`。在 Lambda 里调用返回 `void` 的句柄时，让调用落在语句位置，例如调用后单写 `Unit`。如果 Kotlin 将调用当作 Lambda 的返回表达式，可能生成返回 `Object` 的签名，第一次调用就会抛 `WrongMethodTypeException`。
 
 ## 5 常见坑（用法约束）
 
@@ -539,25 +502,35 @@ native 自动选择本帧输入，拥有合光 PSO/输出。48 B 返回结构的
 
 | 文件 | 职责 |
 | --- | --- |
-| `d3d12\extern\MCDR_ABI.kt` | 唯一入口：解包 DLL、绑定 252 个方法句柄、封装每个导出、维护 `isAvailable()` |
-| `d3d12\extern\MCDR_Layout.kt` | 结构体的 `MemoryLayout` 镜像、尺寸断言、与运行中 DLL 的字段偏移比对 |
-| `d3d12\extern\MCDR_PipelineDesc.kt` | 图形管线描述符 → `mcdr_pipeline_desc` 的 arena 打包 |
-| `d3d12\extern\MCDR_MeshPipelineDesc.kt` | mesh 管线描述符（DXIL）→ `mcdr_mesh_pipeline_desc` 的 arena 打包 |
-| `misc\IllusionLogger.kt` | FFM 调用失败时的唯一日志出口（`infoMessage` / `warnMessage`） |
-| `misc\settings\D3D12Settings.kt` | 配置 → 启动期快照，再经 `MCDR_ABI` 的 `Set*` 入口推给 native |
-| `IllusionConfig.kt` | 所有开关的定义处（本层不读环境变量，只读这里） |
+| `d3d12/ffi/MCDR_ABI.kt` | 唯一入口：绑定方法句柄、封装每个导出、维护 `isAvailable()`；资源解包由 NativeLibraryResources 承担 |
+| `d3d12/ffi/MCDR_Layout.kt` | 结构体的 `MemoryLayout` 镜像、尺寸断言、与运行中 DLL 的字段偏移比对 |
+| `d3d12/ffi/MCDR_PipelineDesc.kt` | 图形管线描述符 → `mcdr_pipeline_desc` 的 arena 打包 |
+| `d3d12/ffi/MCDR_MeshPipelineDesc.kt` | mesh 管线描述符（DXIL）→ `mcdr_mesh_pipeline_desc` 的 arena 打包 |
+| `diagnostics/IllusionLogger.kt` | FFM 调用失败时的唯一日志出口（`infoMessage` / `warnMessage`） |
+| `config/D3D12Settings.kt` | 配置 → 启动期快照，再经 `MCDR_ABI` 的 `Set*` 入口推给 native |
+| `config/IllusionConfig.kt` | 所有开关的定义处（本层不读环境变量，只读这里） |
 
 本层之外但必须一起看：
 
 | 路径 | 职责 |
 | --- | --- |
 | `MCDR\include\mcdr_abi.h` | 契约本体：导出声明、结构体、错误码、版本宏 |
-| `_port\abi_check.py` | 静态自检：符号/签名宽度比对 + 结构体布局镜像比对 |
+| `MCDR_ABI.kt` 的 `bindAll()` | 加载期校验：版本号 + 每个结构体的 `EXPECTED_C_SIZES` |
 
 ## 7 文档维护
 
-- **本文的数字来自 `_port\abi_check.py` 的实际输出**。改了导出数量、结构体字段或版本号，先跑一遍脚本，再同步开头的表格与 §1.6 的步骤。
+- **本文的数字来自头文件与 `MCDR_Layout.kt` 的字段定义**。改了导出数量、结构体字段或版本号，先按 §1.6 的步骤核对两端镜像，再同步开头的表格。
 - **判定标准是"代码里能读到的"**。凡是头文件注释没写、Kotlin 侧也没实现的，写"代码中未明确"，不要补合理推测。
 - **不要在这里复制源码**。要引代码就引签名与一行关键逻辑，实现细节以源码注释为准 —— 两处都写必然会漂移，而漂移的注释比没有注释更贵。
 - **只写当下**。不写设计史与方案对比；必须遵守的写法写成祈使句，已经发现的缺陷单独列成警告清单。
 - **新增坑位就加进 §5**，并尽量给出"触发条件 + 失败形式"，因为这一节的价值在于让人一眼认出自己正踩的是哪一条。
+
+## native 资源所有者
+
+ABI 39 提供 `mcdr_dx12TryReuseTerrainLayerV1`。无深度输入的 SOLID 整层可用上次准备的非零 scope 请求复用。输入为 context、program、scope、当前 globals 句柄与字节范围、并行的顶点句柄和范围数组、页数及输出指针。返回 1 时，新句柄供当前录制绘制，空指针要求重新准备。返回 0 时通过 `mcdrLastError` 报错。每次录制单独持有顶点和输出租约。
+
+Tier 3 地形使用 `mcdr_dx12PrepareTerrainWorkGraphLayerV3`。每线程复用 `TerrainLayerBindings` 的堆外列，按页数和绑定数扩容。先写顶点范围供可见结果复用校验。需要重新准备时，范围数须为 `uniformCount + 1 + 3 × pageCount`，页数为 1 到 65,535。V2 调用者仍逐页提供完整绑定。入参校验句柄、偏移、长度、加法溢出和各列数量。FFM 在一次同步调用中提交绑定范围、各页容量以及顶点句柄、字节偏移和长度。调用返回一个图层句柄，命令流回放时调用 `mcdr_dx12DrawTerrainWorkGraphLayer(ctx, layer)`，OIT 各阶段可复用。调用方通过 `mcdr_dx12DestroyTerrainBatch` 释放句柄；录制中引用的 GPU 资源由对应提交保留至 fence 完成。
+
+原版选中 D3D12 后，`d3d12.ffi.NativeLibraryResources` 启动一次后台解包，读取 vendor 清单并按内容刷新运行库与 `MCDR.dll`。
+文件先分块比较，有变化时先写临时文件再替换。OpenGL 和 Vulkan 的后端选择不触发解包。
+`MCDR_ABI` 首次加载时等待解包结果，再用自身共享 Arena 完成 `libraryLookup`、绑定和布局校验。解包线程只读写文件，完成后退出。

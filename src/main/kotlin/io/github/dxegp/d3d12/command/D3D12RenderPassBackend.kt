@@ -1,0 +1,736 @@
+package io.github.dxegp.d3d12.command
+
+import io.github.dxegp.d3d12.backend.D3D12BindGroupEntry
+import io.github.dxegp.d3d12.backend.D3D12BindingPacket
+import io.github.dxegp.d3d12.backend.D3D12CompiledRenderPipeline
+
+import com.mojang.renderpearl.api.pipeline.IndexType
+import com.mojang.renderpearl.api.buffers.GpuBuffer
+import com.mojang.renderpearl.api.buffers.GpuBufferSlice
+import com.mojang.renderpearl.api.pipeline.BindGroupLayout
+import com.mojang.renderpearl.backend.api.BackendRenderPipeline
+import com.mojang.renderpearl.api.commands.GpuQueryPool
+import com.mojang.renderpearl.api.commands.RenderPass.RenderArea
+import com.mojang.renderpearl.backend.api.RenderPassBackend
+import com.mojang.renderpearl.api.textures.GpuSampler
+import com.mojang.renderpearl.api.textures.GpuTextureView
+import com.mojang.renderpearl.util.TextureViewAndSampler
+import io.github.dxegp.d3d12.ffi.MCDR_ABI
+import io.github.dxegp.d3d12.device.D3D12Device
+import io.github.dxegp.d3d12.resource.D3D12GpuBuffer
+import io.github.dxegp.d3d12.resource.D3D12GpuQueryPool
+import io.github.dxegp.d3d12.resource.D3D12GpuTextureView
+import io.github.dxegp.d3d12.shader.D3D12GpuSampler
+import io.github.dxegp.d3d12.shader.D3D12PipelineOrientation
+import io.github.dxegp.diagnostics.D3D12RenderProf
+import io.github.dxegp.diagnostics.RenderProfiling
+import org.lwjgl.PointerBuffer
+import org.slf4j.Logger
+import org.slf4j.LoggerFactory
+import java.nio.ByteBuffer
+import java.nio.IntBuffer
+import it.unimi.dsi.fastutil.objects.Object2ObjectArrayMap
+import java.util.function.Supplier
+import io.github.dxegp.d3d12.command.D3D12RenderPassCommands.DrawKind
+
+private val terrainLayerSerial = java.util.concurrent.atomic.AtomicLong()
+
+/**
+ * D3D12 render pass 后端。绑定和值按绘制顺序写入 encoder 的命令流。
+ */
+class D3D12RenderPassBackend internal constructor(
+    private val device: D3D12Device?,
+    private val ctx: Long,
+    private val commands: D3D12RenderPassCommands,
+    private val renderArea: RenderArea?,
+    private val outputWidth: Int,
+    private val outputHeight: Int,
+    private val hasDepth: Boolean,
+    private val colorTargetHandle: Long,
+    /** 是否使用 shader Y-flip 变体管线（GUI 离屏 pass，由 CommandEncoder 按 texture usage 判断）。 */
+    private val flipY: Boolean,
+    private val policy: D3D12RasterPassPolicy,
+    private val rasterMotionTarget: Long = 0L,
+) : RenderPassBackend {
+    private var pushedDebugGroups = 0
+
+    /** 最近一次 slot0 顶点切片的字节偏移（MDI 每段的 `baseVertex` 相对它）。 */
+    private var lastVertexSliceOffset = -1L
+
+    /** 最近一次 slot0 顶点切片的缓冲（meshlet 派发要把它当 t14 的 RAW SRV 绑定）。 */
+    private var lastVertexBuffer: GpuBuffer? = null
+    private var lastVertexStride = 0
+
+    /** stride 只能从管线推导，故先绑顶点缓冲时必须挂起等 [setPipeline] 落实；抛异常会让加载屏整条 draw 被吞掉。 */
+    private var pendingVertexBuffers: LinkedHashMap<Int, GpuBufferSlice>? = null
+
+    private var pipeline: D3D12CompiledRenderPipeline? = null
+    private var anyDescriptorDirty = false
+    private var constantSnapshot: ByteBuffer? = null
+    private var motionPacket: D3D12BindingPacket? = null
+    private var motionBindings: D3D12MotionBindings? = null
+    private enum class RasterTopology { PIPELINE, LINE_QUAD }
+    private var rasterTopology = RasterTopology.PIPELINE
+    private var route = D3D12RasterRoute.INDIRECT
+
+    init {
+        policy.setViewport(areaX(), areaY(), areaWidth(), areaHeight())
+    }
+
+    private var motionOverrideBuffers = EMPTY_LONGS
+    private var motionOverrideOffsets = EMPTY_LONGS
+    private var motionOverrideLengths = EMPTY_LONGS
+
+    /** 当前管线的 uniform 名字表（顺序 = CreateInfo.uniforms，非 layouts 展平顺序）。 */
+    private var uniformNames: List<String> = emptyList()
+    private var currentIndexType: IndexType? = null
+    private var currentIndexBuffer: GpuBuffer? = null
+    private val uniforms = Object2ObjectArrayMap<String, GpuBufferSlice>()
+    private val textures = Object2ObjectArrayMap<String, TextureViewAndSampler>()
+
+    /** 当前管线的 location 字符串（如 minecraft:pipeline/animate_sprite_blit）。 */
+    fun pipelineLocation(): String? {
+        val p = this.pipeline ?: return null
+        return p.info().location.toString()
+    }
+
+    fun colorTargetHandle(): Long {
+        return this.colorTargetHandle
+    }
+
+    /** 本 pass 是否是 GUI 离屏图集 pass（usage==13 且带深度，几何整体 Y 翻转）。 */
+    fun isFlipY(): Boolean {
+        return this.flipY
+    }
+
+    fun outputWidth(): Int {
+        return this.outputWidth
+    }
+
+    fun outputHeight(): Int {
+        return this.outputHeight
+    }
+
+    fun areaX(): Int {
+        val area = this.renderArea
+        return area?.x() ?: 0
+    }
+
+    fun areaY(): Int {
+        val area = this.renderArea
+        return area?.y() ?: 0
+    }
+
+    fun areaWidth(): Int {
+        val area = this.renderArea
+        return area?.width() ?: this.outputWidth
+    }
+
+    fun areaHeight(): Int {
+        val area = this.renderArea
+        return area?.height() ?: this.outputHeight
+    }
+
+    override fun pushDebugGroup(label: Supplier<String>) {
+        this.pushedDebugGroups++
+    }
+
+    override fun popDebugGroup() {
+        this.pushedDebugGroups--
+    }
+
+    override fun writeTimestamp(pool: GpuQueryPool, index: Int) {
+        commands.flush()
+        MCDR_ABI.D3D12WriteTimestamp(this.ctx,
+            (pool as D3D12GpuQueryPool).nativeHandle(), index)
+    }
+    override fun setPipeline(pipeline: BackendRenderPipeline) {
+        val device = this.device
+            ?: throw IllegalStateException("No D3D12 device bound to this render pass")
+        val base = pipeline as? D3D12CompiledRenderPipeline
+            ?: throw IllegalStateException(
+                "Pipeline ${pipeline.javaClass.name} is not a D3D12 compiled pipeline")
+        val compiled = if (this.flipY || !base.isValid()) {
+            device.pipelines.getOrCompilePipeline(base.info(),
+                if (this.flipY) D3D12PipelineOrientation.FLIPPED_Y else D3D12PipelineOrientation.ORIGINAL)
+        } else {
+            base
+        }
+        if (!compiled.isValid()) {
+            throw IllegalStateException(
+                "Pipeline ${base.info().location} is not valid (shader compilation failed)")
+        }
+        if (this.pipeline?.rootConstants != compiled.rootConstants ||
+            this.pipeline?.info()?.pushConstantSize() != compiled.info().pushConstantSize()) {
+            constantSnapshot = null
+        }
+        if (this.pipeline !== compiled) motionPacket = null
+        this.pipeline = compiled
+        motionBindings = null
+
+        if (compiled !== base) {
+            compiled.setUniformNames(base.uniformNamesSnapshot())
+        }
+        this.uniformNames = compiled.uniformNamesSnapshot()
+        if (this.uniformNames.isEmpty()) {
+            this.uniformNames = BindGroupLayout.flattenUniforms(compiled.info().bindGroupLayouts)
+                .map { it.name() }
+        }
+        this.anyDescriptorDirty = true
+        val pipelineHasDepth = compiled.info().depthStencilState != null
+        val useDepth = this.hasDepth && pipelineHasDepth
+        route = policy.selectPipeline(compiled)
+        commands.retainPipeline(compiled)
+        bindRasterPipeline(compiled, useDepth)
+        policy.setVertexInput(lastVertexBuffer, lastVertexSliceOffset)
+        pendingVertexBuffers?.let { pending ->
+            val formatBindings = compiled.info().vertexFormatBindings
+            pendingVertexBuffers = null
+            for ((slot, value) in pending) {
+                val stride = formatBindings.getOrNull(slot)?.vertexSize ?: 0
+                if (stride == 0) {
+                    LOGGER.warn(
+                        "vertex buffer slot {} has no format in pipeline {} (dropped)",
+                        slot, base.info().location)
+                    continue
+                }
+                this.applyVertexBuffer(slot, value, stride)
+            }
+        }
+    }
+
+    private fun bindRasterPipeline(compiled: D3D12CompiledRenderPipeline, useDepth: Boolean) {
+        if (route == D3D12RasterRoute.TERRAIN_WORK_GRAPH && rasterMotionTarget == 0L)
+            commands.deferTerrainRaster(compiled.handle(), useDepth)
+        else commands.pipeline(compiled.handle(), useDepth)
+    }
+
+    /** 把回调进来的 uniform 下标记翻回名字（本类内部按名字绑定描述符，与 native `pushDescriptors` 契约一致）。 */
+    override fun setUniform(index: Int, value: Any?) {
+        val name = this.uniformNames.getOrNull(index)
+        if (name == null) {
+            LOGGER.warn("setUniform({}) ignored: pipeline has {} uniforms",
+                index, this.uniformNames.size)
+            return
+        }
+        when (value) {
+            null -> {
+                val texture = this.textures.remove(name)
+                val uniform = this.uniforms.remove(name)
+                if (texture == null && uniform == null) return
+                this.anyDescriptorDirty = true
+            }
+            is TextureViewAndSampler -> bindTexture(name, value)
+            is GpuBufferSlice -> this.setUniformByName(name, value)
+            is GpuBuffer -> this.setUniformByName(name, value.slice())
+            else -> throw IllegalArgumentException(
+                "Unsupported uniform value for '$name': ${value.javaClass.name}")
+        }
+    }
+
+    override fun pushConstants(data: ByteBuffer) {
+        val selected = checkNotNull(pipeline) { "Push constants require a pipeline" }
+        val required = selected.info().pushConstantSize()
+        require(data.remaining() == required) { "Push constant size must be $required bytes" }
+        if (required == 0) return
+        val snapshot = constantSnapshot?.takeIf { it.capacity() >= required } ?: ByteBuffer.allocate(required)
+        snapshot.clear()
+        snapshot.put(data.duplicate())
+        snapshot.flip()
+        constantSnapshot = snapshot
+    }
+
+    private fun bindTexture(name: String, value: TextureViewAndSampler) {
+        val textureView: GpuTextureView? = value.view()
+        val sampler: GpuSampler? = value.sampler()
+        if (textureView == null || sampler == null) {
+            if (textureView != null || sampler != null) {
+                throw IllegalArgumentException("Both texture and sampler must be null or non-null")
+            }
+            if (this.textures.remove(name) == null) return
+            this.anyDescriptorDirty = true
+            return
+        }
+        val previous = textures[name]
+        if (previous?.view() === textureView && previous.sampler() === sampler && !textureView.isClosed) return
+        require(textureView is D3D12GpuTextureView && sampler is D3D12GpuSampler)
+        textures[name] = value
+        this.anyDescriptorDirty = true
+    }
+
+    private fun setUniformByName(name: String, value: GpuBufferSlice) {
+        if (this.hasDepth) {
+            policy.captureUniform(name, value)
+        }
+        val previous = uniforms[name]
+        if (previous != null && previous.buffer() === value.buffer() && previous.offset() == value.offset() &&
+            previous.length() == value.length() && !value.buffer().isClosed) return
+        this.uniforms[name] = value
+        this.anyDescriptorDirty = true
+    }
+
+    override fun setViewport(x: Int, y: Int, width: Int, height: Int) {
+        commands.viewport(x, y, width, height)
+        policy.setViewport(x, y, width, height)
+    }
+
+    private fun rasterMotionPipeline(): Long = when (rasterTopology) {
+        RasterTopology.PIPELINE -> pipeline?.rasterMotionPso ?: 0L
+        RasterTopology.LINE_QUAD -> pipeline?.rasterMotionLineQuadPso ?: 0L
+    }
+
+    private fun activeRasterPipeline(): Long = when (rasterTopology) {
+        RasterTopology.PIPELINE -> checkNotNull(pipeline).handle()
+        RasterTopology.LINE_QUAD -> checkNotNull(pipeline).lineQuadPipeline()
+    }
+
+    private fun canRecordRasterMotion(): Boolean = rasterMotionTarget != 0L && rasterMotionPipeline() != 0L &&
+        !flipY && hasDepth
+
+    private inline fun <T> withRasterMotion(prepareBindings: () -> D3D12MotionBindings, action: () -> T): T {
+        if (!canRecordRasterMotion()) return action()
+        motionBindings = prepareBindings()
+        var failure: Throwable? = null
+        try {
+            commands.pipeline(rasterMotionPipeline(), true)
+            anyDescriptorDirty = true
+            return action()
+        } catch (drawFailure: Throwable) {
+            failure = drawFailure
+            throw drawFailure
+        } finally {
+            motionBindings = null
+            anyDescriptorDirty = true
+            try {
+                commands.pipeline(activeRasterPipeline(), true)
+            } catch (cleanup: Throwable) {
+                if (failure == null) throw cleanup
+                if (failure !== cleanup) failure.addSuppressed(cleanup)
+            }
+        }
+    }
+
+    private fun pushDescriptors() {
+        val packet = prepareDescriptors() ?: return
+        commands.descriptors(packet)
+        this.anyDescriptorDirty = false
+    }
+
+    private fun prepareDescriptors(): D3D12BindingPacket? {
+        val selected = this.pipeline
+        if (selected != null && selected.info().pushConstantSize() != 0) {
+            val constants = checkNotNull(constantSnapshot) { "Push constants were not supplied for the selected layout" }
+            commands.constants(constants)
+        }
+        if (!this.anyDescriptorDirty) {
+            return null
+        }
+        val pipeline = this.pipeline
+        if (pipeline == null || !pipeline.isValid()) {
+            LOGGER.warn("pushDescriptors: SKIP (pipeline null or invalid)")
+            return null
+        }
+        val motion = motionBindings
+        val packet = if (motion == null) commands.bindingPacket(pipeline.bindingLayout) else {
+            motionPacket ?: commands.bindingPacket(pipeline.motionBindingLayout(
+                D3D12MotionBindings.PARAMETER_NAME, D3D12MotionBindings.HISTORY_NAME)).also { motionPacket = it }
+        }
+        val bindings = packet.entries
+        val count = bindings.size
+        if (count == 0) {
+            this.anyDescriptorDirty = false
+            return null
+        }
+        val buffers = packet.buffers
+        val offsets = packet.offsets
+        val lengths = packet.lengths
+        val views = packet.views
+        for (i in 0 until count) {
+            val entry = bindings[i]
+            when (entry.type) {
+                D3D12BindGroupEntry.Type.UNIFORM_BUFFER, D3D12BindGroupEntry.Type.TEXEL_BUFFER -> {
+                    val name = entry.name
+                    val value = when {
+                        motion == null -> uniforms[name]
+                        name == D3D12MotionBindings.PARAMETER_NAME -> motion.parameters
+                        name == D3D12MotionBindings.HISTORY_NAME -> motion.history
+                        else -> uniforms[name]
+                    } ?: throw IllegalStateException("Uniform '$name' was not set before core")
+                    val buffer = value.buffer() as D3D12GpuBuffer
+                    check(!buffer.isClosed) { "Uniform '$name' buffer is closed" }
+                    buffers[i] = buffer.handle()
+                    offsets[i] = value.offset()
+                    lengths[i] = value.length()
+                }
+                D3D12BindGroupEntry.Type.SAMPLED_IMAGE -> {
+                    val texture = textures[entry.name]?.view() as? D3D12GpuTextureView
+                        ?: throw IllegalStateException("Texture '${entry.name}' was not bound before core")
+                    val sampler = textures[entry.name]?.sampler() as? D3D12GpuSampler
+                        ?: throw IllegalStateException("Sampler '${entry.name}' was not bound before core")
+                    if (texture.isClosed) {
+                        throw IllegalStateException("Texture '${entry.name}' is closed")
+                    }
+                    check(!sampler.isClosed) { "Sampler '${entry.name}' is closed" }
+                    views[i] = texture.handle()
+                    packet.samplers[i] = sampler.handle()
+                }
+            }
+        }
+        return packet
+    }
+
+    private fun recordMotionBatch(indexed: Boolean, parameters: IntArray, instanceCount: Int,
+        firstInstance: Int, drawCount: Int) {
+        val overrideCount = Math.multiplyExact(drawCount, 2)
+        if (motionOverrideBuffers.size < overrideCount) {
+            motionOverrideBuffers = LongArray(overrideCount)
+            motionOverrideOffsets = LongArray(overrideCount)
+            motionOverrideLengths = LongArray(overrideCount)
+        }
+        var firstBindings: D3D12MotionBindings? = null
+        for (draw in 0 until drawCount) {
+            val base = parameters[draw * 3 + if (indexed) 2 else 0]
+            val bindings = policy.prepareMotionBindings(base, instanceCount)
+            if (draw == 0) firstBindings = bindings
+            val parameterSlot = draw * 2
+            motionOverrideBuffers[parameterSlot] = (bindings.parameters.buffer() as D3D12GpuBuffer).handle()
+            motionOverrideOffsets[parameterSlot] = bindings.parameters.offset()
+            motionOverrideLengths[parameterSlot] = bindings.parameters.length()
+            motionOverrideBuffers[parameterSlot + 1] = (bindings.history.buffer() as D3D12GpuBuffer).handle()
+            motionOverrideOffsets[parameterSlot + 1] = bindings.history.offset()
+            motionOverrideLengths[parameterSlot + 1] = bindings.history.length()
+        }
+        motionBindings = firstBindings
+        var failure: Throwable? = null
+        try {
+            commands.pipeline(rasterMotionPipeline(), true)
+            anyDescriptorDirty = true
+            val packet = checkNotNull(prepareDescriptors())
+            val overrides = checkNotNull(packet.overrideSlots)
+            commands.flush()
+            check(MCDR_ABI.D3D12MultiDrawBound(ctx, indexed, parameters, instanceCount, firstInstance,
+                drawCount, packet.types, packet.buffers, packet.offsets, packet.lengths,
+                packet.texelFormats, packet.views, packet.samplers, overrides, motionOverrideBuffers,
+                motionOverrideOffsets, motionOverrideLengths)) {
+                "Raster motion batch failed: ${MCDR_ABI.D3D12LastError()}"
+            }
+        } catch (drawFailure: Throwable) {
+            failure = drawFailure
+            throw drawFailure
+        } finally {
+            motionBindings = null
+            anyDescriptorDirty = true
+            try {
+                commands.pipeline(activeRasterPipeline(), true)
+            } catch (cleanup: Throwable) {
+                if (failure == null) throw cleanup
+                if (failure !== cleanup) failure.addSuppressed(cleanup)
+            }
+        }
+    }
+
+    override fun enableScissor(x: Int, y: Int, width: Int, height: Int) {
+        val scissorY = if (this.flipY) y else this.outputHeight - y - height
+        commands.scissor(x, scissorY, width, height)
+    }
+
+    override fun disableScissor() {
+        val area = this.renderArea
+        if (area != null) this.enableScissor(area.x(), area.y(), area.width(), area.height())
+        else this.enableScissor(0, 0, this.outputWidth, this.outputHeight)
+    }
+
+    override fun setVertexBuffer(slot: Int, vertexBuffer: GpuBufferSlice?) {
+        if (vertexBuffer == null) {
+            if (slot == 0) {
+                lastVertexBuffer = null
+                lastVertexSliceOffset = -1L
+                lastVertexStride = 0
+                policy.setVertexInput(null, -1L)
+            }
+            pendingVertexBuffers?.remove(slot)
+            return
+        }
+
+        val buffer = vertexBuffer.buffer()
+        if (buffer.isClosed) throw IllegalStateException("Vertex buffer at slot ${slot} has been closed!")
+
+        if ((buffer.usage() and USAGE_VERTEX) == 0) throw IllegalStateException("Vertex buffer at slot ${slot} doesn't have GpuBuffer.USAGE_VERTEX flag!")
+
+        val pipeline = this.pipeline
+        var stride = 0
+        if (pipeline != null) {
+            val info = pipeline.info()
+            val bindings = info.vertexFormatBindings
+            if (slot < bindings.size) {
+                val binding = bindings[slot]
+                if (binding != null) {
+                    stride = binding.vertexSize
+                }
+            }
+        }
+        if (stride == 0) {
+            val pending = pendingVertexBuffers ?: LinkedHashMap<Int, GpuBufferSlice>().also { pendingVertexBuffers = it }
+            pending[slot] = vertexBuffer
+            if (slot == 0) policy.setVertexInput(buffer, vertexBuffer.offset())
+            return
+        }
+        this.applyVertexBuffer(slot, vertexBuffer, stride)
+    }
+
+    /** 按已知 stride 真正下发顶点缓冲绑定，并维护 slot0 的 meshlet 记账。 */
+    private fun applyVertexBuffer(slot: Int, slice: GpuBufferSlice, stride: Int) {
+        val buffer = slice.buffer() as D3D12GpuBuffer
+        val offset = slice.offset()
+        commands.vertexBuffer(buffer.handle(), slot, offset, slice.length(), stride)
+        if (slot == 0) {
+            this.lastVertexSliceOffset = offset
+            policy.setVertexInput(buffer, offset)
+            this.lastVertexBuffer = buffer
+            this.lastVertexStride = stride
+        }
+    }
+
+    override fun setIndexBuffer(indexBuffer: GpuBuffer, indexType: IndexType) {
+        if (indexBuffer.isClosed) throw IllegalStateException("Index buffer has been closed!")
+
+        if ((indexBuffer.usage() and USAGE_INDEX) == 0) throw IllegalStateException("Index buffer doesn't have GpuBuffer.USAGE_INDEX flag!")
+
+        commands.indexBuffer((indexBuffer as D3D12GpuBuffer).handle(), if (indexType == IndexType.INT) 1 else 0)
+        this.currentIndexType = indexType
+        this.currentIndexBuffer = indexBuffer
+    }
+
+    companion object {
+        private val EMPTY_LONGS = LongArray(0)
+        private val LOGGER: Logger = LoggerFactory.getLogger("dxrmc")
+
+        private const val USAGE_VERTEX = 0x20
+        private const val USAGE_INDEX = 0x40
+
+    }
+
+    override fun drawIndexed(indexCount: Int, instanceCount: Int, firstIndex: Int,
+        vertexOffset: Int, firstInstance: Int) {
+        val profT0 = if (RenderProfiling.enabled) System.nanoTime() else 0L
+        if (indexCount > 0 && instanceCount > 0) {
+            policy.retainIndexedGeometryReads(lastVertexBuffer, currentIndexBuffer)
+        }
+        withLineQuad {
+            withRasterMotion({ policy.prepareMotionBindings(vertexOffset, instanceCount) }) {
+                this.pushDescriptors()
+                commands.drawIndexed(indexCount, instanceCount, firstIndex, vertexOffset, firstInstance)
+            }
+        }
+        D3D12RenderProf.recordIndexedDraw(profT0)
+    }
+
+    private inline fun <Result> withLineQuad(action: () -> Result): Result {
+        val selected = pipeline?.takeIf { it.hasLineQuadVariant() } ?: return action()
+        val useDepth = hasDepth && selected.info().depthStencilState != null
+        val previousTopology = rasterTopology
+        rasterTopology = RasterTopology.LINE_QUAD
+        var failure: Throwable? = null
+        try {
+            commands.pipeline(activeRasterPipeline(), useDepth)
+            anyDescriptorDirty = true
+            return action()
+        } catch (drawFailure: Throwable) {
+            failure = drawFailure
+            throw drawFailure
+        } finally {
+            rasterTopology = previousTopology
+            try {
+                commands.pipeline(activeRasterPipeline(), useDepth)
+                anyDescriptorDirty = true
+                pushDescriptors()
+            } catch (cleanup: Throwable) {
+                if (failure == null) throw cleanup
+                if (failure !== cleanup) failure.addSuppressed(cleanup)
+            }
+        }
+    }
+
+
+    /** DispatchMesh 入口：先推描述符再下发；没有 IA 状态、没有顶点/索引缓冲。 */
+    fun dispatchMesh(x: Int, y: Int, z: Int) {
+        this.pushDescriptors()
+        commands.flush()
+        if (!MCDR_ABI.D3D12DispatchMesh(this.ctx, x, y, z)) throw IllegalStateException("dx12DispatchMesh(${x}, ${y}, ${z}) failed")
+    }
+
+    override fun multiDrawIndexed(drawParameters: IntBuffer, instanceCount: Int,
+        firstInstance: Int, drawCount: Int) {
+        val profT0 = if (RenderProfiling.enabled) System.nanoTime() else 0L
+        require(drawCount >= 0) { "drawCount must be non-negative" }
+        if (drawCount == 0) {
+            D3D12RenderProf.recordMultiDraw(0, profT0)
+            return
+        }
+        val parameterCount = DrawKind.INDEXED.checkParameters(drawParameters, drawCount)
+        if (instanceCount > 0) policy.retainIndexedGeometryReads(lastVertexBuffer, currentIndexBuffer)
+        withLineQuad {
+            if (canRecordRasterMotion()) {
+                val triples = commands.batchParameters(parameterCount).array()
+                drawParameters.get(triples, 0, parameterCount)
+                recordMotionBatch(true, triples, instanceCount, firstInstance, drawCount)
+            } else {
+                this.pushDescriptors()
+                commands.multiDraw(DrawKind.INDEXED, drawParameters, drawCount, instanceCount, firstInstance)
+            }
+        }
+        D3D12RenderProf.recordMultiDraw(drawCount, profT0)
+    }
+
+    override fun multiDrawIndexed(firstIndexOffsets: PointerBuffer, indexCounts: IntBuffer,
+        vertexOffsets: IntBuffer, drawCount: Int) {
+        val profT0 = if (RenderProfiling.enabled) System.nanoTime() else 0L
+        require(drawCount >= 0) { "drawCount must be non-negative" }
+        if (drawCount == 0) {
+            D3D12RenderProf.recordMultiDraw(0, profT0)
+            return
+        }
+        val indexType = this.currentIndexType
+            ?: throw IllegalStateException("multiDrawDirectSeparate requires a bound index buffer")
+        val elementBytes = if (indexType == IndexType.INT) 4L else 2L
+        val parameters = commands.batchParameters(Math.multiplyExact(drawCount, DrawKind.INDEXED.elements))
+        val triples = parameters.array()
+        for (index in 0 until drawCount) {
+            val byteOffset = firstIndexOffsets.get()
+            require(byteOffset >= 0L && byteOffset % elementBytes == 0L) {
+                "index offset $byteOffset is not aligned to $elementBytes bytes"
+            }
+            triples[index * 3] = Math.toIntExact(byteOffset / elementBytes)
+            triples[index * 3 + 1] = indexCounts.get()
+            triples[index * 3 + 2] = vertexOffsets.get()
+        }
+        policy.retainIndexedGeometryReads(lastVertexBuffer, currentIndexBuffer)
+        withLineQuad {
+            if (canRecordRasterMotion()) {
+                recordMotionBatch(true, triples, 1, 0, drawCount)
+            } else {
+                this.pushDescriptors()
+                commands.multiDraw(DrawKind.INDEXED, parameters, drawCount, 1, 0)
+            }
+        }
+        D3D12RenderProf.recordMultiDraw(drawCount, profT0)
+    }
+
+    override fun drawIndexedIndirect(commands: GpuBufferSlice, drawCount: Int) {
+        require(drawCount >= 0) { "Draw count must be non-negative" }
+        if (drawCount == 0) return
+        policy.retainIndexedGeometryReads(lastVertexBuffer, currentIndexBuffer)
+        withRasterMotion({ policy.prepareIndirectMotionBindings() }) {
+            this.pushDescriptors()
+            this.commands.indirect((commands.buffer() as D3D12GpuBuffer).handle(), commands.offset(),
+                drawCount, DrawKind.INDEXED)
+        }
+    }
+
+    internal fun withTerrainLayer(batches: List<D3D12TerrainBatch>, record: (() -> Unit) -> Unit) {
+        if (batches.isEmpty()) return
+        check(route == D3D12RasterRoute.TERRAIN_WORK_GRAPH) { "No Work Graph terrain pipeline bound" }
+        val compiled = checkNotNull(pipeline) { "No terrain pipeline bound" }
+        val useDepth = hasDepth && compiled.info().depthStencilState != null
+        val motionTarget = if (!flipY && hasDepth) rasterMotionTarget else 0L
+        commands.flushBeforeTerrain()
+        val scope = terrainLayerSerial.incrementAndGet()
+        var meshPipeline = 0L
+        var failure: Throwable? = null
+        try {
+            val layer = D3D12TerrainLayer(compiled, batches, scope, motionTarget, uniforms)
+            policy.recordTerrain(layer) { pipeline, prepared ->
+                record {
+                    if (meshPipeline != pipeline) anyDescriptorDirty = true
+                    meshPipeline = pipeline
+                    commands.pipeline(pipeline, useDepth)
+                    pushDescriptors()
+                    prepared.draw(ctx, commands)
+                }
+            }
+        } catch (drawFailure: Throwable) {
+            failure = drawFailure
+            throw drawFailure
+        } finally {
+            anyDescriptorDirty = true
+            try {
+                bindRasterPipeline(compiled, useDepth)
+            } catch (cleanup: Throwable) {
+                if (failure == null) throw cleanup else failure.addSuppressed(cleanup)
+            }
+        }
+    }
+
+    override fun draw(vertexCount: Int, instanceCount: Int, firstVertex: Int, firstInstance: Int) {
+        withRasterMotion({ policy.prepareMotionBindings(firstVertex, instanceCount) }) {
+            this.pushDescriptors()
+            commands.draw(vertexCount, instanceCount, firstVertex, firstInstance)
+        }
+    }
+
+    override fun multiDraw(drawParameters: IntBuffer, instanceCount: Int, firstInstance: Int,
+        drawCount: Int) {
+        val profT0 = if (RenderProfiling.enabled) System.nanoTime() else 0L
+        require(drawCount >= 0) { "drawCount must be non-negative" }
+        if (drawCount == 0) {
+            D3D12RenderProf.recordMultiDraw(0, profT0)
+            return
+        }
+        DrawKind.DIRECT.checkParameters(drawParameters, drawCount)
+        if (canRecordRasterMotion()) {
+            val triples = commands.batchParameters(Math.multiplyExact(drawCount, 3)).array()
+            for (index in 0 until drawCount) {
+                triples[index * 3] = drawParameters.get()
+                triples[index * 3 + 1] = drawParameters.get()
+                triples[index * 3 + 2] = 0
+            }
+            recordMotionBatch(false, triples, instanceCount, firstInstance, drawCount)
+            D3D12RenderProf.recordMultiDraw(drawCount, profT0)
+            return
+        }
+        this.pushDescriptors()
+        commands.multiDraw(DrawKind.DIRECT, drawParameters, drawCount, instanceCount, firstInstance)
+        D3D12RenderProf.recordMultiDraw(drawCount, profT0)
+    }
+
+    override fun multiDraw(firstVertices: IntBuffer, vertexCounts: IntBuffer, drawCount: Int) {
+        val profT0 = if (RenderProfiling.enabled) System.nanoTime() else 0L
+        require(drawCount >= 0) { "drawCount must be non-negative" }
+        if (drawCount == 0) {
+            D3D12RenderProf.recordMultiDraw(0, profT0)
+            return
+        }
+        val firstStart = firstVertices.position()
+        if (firstVertices.remaining() < drawCount) throw java.nio.BufferUnderflowException()
+        firstVertices.position(firstStart + drawCount)
+        if (vertexCounts.remaining() < drawCount) throw java.nio.BufferUnderflowException()
+        val motion = canRecordRasterMotion()
+        val elements = if (motion) 3 else DrawKind.DIRECT.elements
+        val parameters = commands.batchParameters(Math.multiplyExact(drawCount, elements))
+        val packed = parameters.array()
+        for (index in 0 until drawCount) {
+            packed[index * elements] = firstVertices.get(firstStart + index)
+            packed[index * elements + 1] = vertexCounts.get()
+            if (motion) packed[index * elements + 2] = 0
+        }
+        if (motion) {
+            recordMotionBatch(false, packed, 1, 0, drawCount)
+            D3D12RenderProf.recordMultiDraw(drawCount, profT0)
+            return
+        }
+        this.pushDescriptors()
+        commands.multiDraw(DrawKind.DIRECT, parameters, drawCount, 1, 0)
+        D3D12RenderProf.recordMultiDraw(drawCount, profT0)
+    }
+
+    override fun drawIndirect(commands: GpuBufferSlice, drawCount: Int) {
+        require(drawCount >= 0) { "Draw count must be non-negative" }
+        if (drawCount == 0) return
+        withRasterMotion({ policy.prepareIndirectMotionBindings() }) {
+            this.pushDescriptors()
+            this.commands.indirect((commands.buffer() as D3D12GpuBuffer).handle(), commands.offset(),
+                drawCount, DrawKind.DIRECT)
+        }
+    }
+}
+

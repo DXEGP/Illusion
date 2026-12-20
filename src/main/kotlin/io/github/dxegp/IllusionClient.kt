@@ -1,10 +1,11 @@
 package io.github.dxegp
 
-import io.github.dxegp.d3d12.backend.D3D12PixCaptureController
-import io.github.dxegp.d3d12.debug.D3D12ExitWatchdog
-import io.github.dxegp.d3d12.render.advanced.mesh.D3D12SectionGeometry
-import io.github.dxegp.experimental.framegen.FrameGenerationSelfTest
-import io.github.dxegp.misc.IllusionLogger
+import io.github.dxegp.Illusion.Companion.MODID
+import io.github.dxegp.Illusion.Companion.MOD_NAME
+import io.github.dxegp.diagnostics.D3D12DebugWindow
+import io.github.dxegp.diagnostics.D3D12PixCaptureController
+import io.github.dxegp.diagnostics.IllusionLogger
+import io.github.dxegp.render.config.RenderConfiguration
 import net.neoforged.api.distmarker.Dist
 import net.neoforged.fml.ModContainer
 import net.neoforged.fml.common.Mod
@@ -12,33 +13,23 @@ import net.neoforged.neoforge.client.gui.ConfigurationScreen
 import net.neoforged.neoforge.client.gui.IConfigScreenFactory
 
 /**
- * Client-only half of the mod.
- *
- * Loading this class on a dedicated server is impossible: `@Mod(dist = CLIENT)`
- * makes FML skip it entirely, so the client-only classes it references are
- * never touched server-side.
+ * Client-only half of the mod. `@Mod(dist = CLIENT)` makes FML skip this class on a dedicated server, so the
+ * client-only classes it references are never touched server-side.
  */
-@Mod(value = Illusion.MODID, dist = [Dist.CLIENT])
+@Mod(value = MODID, dist = [Dist.CLIENT])
 class IllusionClient(container: ModContainer) {
     init {
-        // Apply log level in the init stage in order to correctly start the logger.
         IllusionLogger.applyDefaults()
+        RenderConfiguration.initialize()
         container.registerExtensionPoint(
             IConfigScreenFactory::class.java,
             IConfigScreenFactory { modContainer, parent -> ConfigurationScreen(modContainer, parent) }
         )
 
-        Illusion.LOGGER.info("${Illusion.MOD_NAME} client ready; D3D12 backend registered")
-        D3D12ExitWatchdog.start()
-        // PIX timing capture on a key press: the binding has to be registered during mod loading,
-        // and the handler only runs on the client bus (this class never loads on a server).
-        // `eventBus` is null only for a mod that has no mod-bus events at all, which cannot happen
-        // here (the binding is one), but there is nothing to gain from crashing if it is.
+        Illusion.LOGGER.info("[$MODID] $MOD_NAME Client setup: D3D12 backend is registered via PreferredGraphicsApiMixin; creation is driven by the vanilla backend-selection loop")
         container.eventBus?.let {
             D3D12PixCaptureController.register(it)
-            D3D12SectionGeometry.registerModelReloads(it)
-            // 仅当传了 -Pdxrmc.selfTest=… 才挂 tick 钩子（不设属性就什么都不做）。
-            FrameGenerationSelfTest.install()
+            D3D12DebugWindow.register(it)
         }
     }
 }

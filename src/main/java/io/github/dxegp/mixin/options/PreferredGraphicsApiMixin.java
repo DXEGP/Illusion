@@ -3,9 +3,10 @@ package io.github.dxegp.mixin.options;
 import com.llamalad7.mixinextras.injector.ModifyReturnValue;
 import com.mojang.renderpearl.api.device.GpuBackend;
 import com.mojang.serialization.Codec;
-import io.github.dxegp.d3d12.debug.D3D12Fatal;
+import io.github.dxegp.diagnostics.D3D12Fatal;
 import io.github.dxegp.d3d12.backend.D3D12Backend;
 import io.github.dxegp.d3d12.backend.D3D12GraphicsApi;
+import io.github.dxegp.d3d12.ffi.NativeLibraryResources;
 import net.minecraft.client.PreferredGraphicsApi;
 import net.minecraft.util.StringRepresentable;
 import org.spongepowered.asm.mixin.Final;
@@ -17,11 +18,8 @@ import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 
 /**
- * 在原版图形后端枚举尾部（Vulkan 之后）追加 D3D12，使循环按钮变成四项。
- *
- * <p>常量必须用 {@code @Invoker("<init>")} 现造，造完必须重建 {@code CODEC} ——
- * {@code StringRepresentable.fromEnum} 快照的是当时那个数组。未选中 D3D12 时不改原版行为。
- * 见 docs/misc/mixins-and-earlywindow.md §3.7</p>
+ * 在原版图形后端枚举尾部（Vulkan 之后）追加 D3D12，使循环按钮变成四项；未选中 D3D12 时不改原版行为。常量必须用
+ * {@code @Invoker("<init>")} 现造，造完必须重建 {@code CODEC} —— {@code StringRepresentable.fromEnum} 快照的是当时那个数组。
  */
 @Mixin(PreferredGraphicsApi.class)
 public abstract class PreferredGraphicsApiMixin {
@@ -65,6 +63,7 @@ public abstract class PreferredGraphicsApiMixin {
     private GpuBackend[] dxr_mc$injectDx12Backend(GpuBackend[] vanilla) {
         if (!D3D12GraphicsApi.isDx12(this)) return vanilla;
 
+        NativeLibraryResources.prefetchMcdr();
         return new GpuBackend[] { new D3D12Backend() };
     }
 }

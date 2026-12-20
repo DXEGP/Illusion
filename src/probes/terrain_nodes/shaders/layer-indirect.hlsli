@@ -1,0 +1,1 @@
+#define TERRAIN_LAYER_INDIRECT 1

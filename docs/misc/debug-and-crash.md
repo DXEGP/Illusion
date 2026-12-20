@@ -14,13 +14,13 @@
 
 | 路径 | 触发点（代码位置） | 谁写报告 | 谁弹窗 | 进程如何退出 |
 | --- | --- | --- | --- | --- |
-| Java 异常（后端初始化/自检失败） | `d3d12/backend/D3D12Backend.kt` 的 `createWindow` / `createDevice` → `d3d12/debug/D3D12Fatal.kt:crash` | `D3D12Fatal`：自定义 `CrashReport` + `ReportedException`，最终落到 `crash-reports/` | `D3D12Fatal.showPopup`（原生 `MessageBoxW`） | `ReportedException` 逃出原版候选后端循环，被 `Main.main` 的 `catch (Throwable)` 接住 → 原版崩溃流程 |
-| Java 异常（运行期任意异常） | 渲染/资源调用内部，例如 `d3d12/render/core/D3D12GpuBuffer.kt` 的 `mapFailureMessage` | 原版 `CrashReport.forThrowable`（DXRMC 不介入） | 无（原版崩溃界面是游戏内 GUI） | 原版崩溃流程；退出码代码中未明确 |
-| native 访问冲突 / 未处理 SEH | `MCDR\src\core\d3d12_device.cpp` 的 `dx12CrashFilter` | **不写文件**，只往 stderr 打 `FATAL` 行 | 无 | 过滤器返回 `EXCEPTION_EXECUTE_HANDLER`，由 Windows 按未处理异常终止进程；代码未设置退出码，实际退出码即异常码（如访问冲突 `0xC0000005`） |
-| 设备被移除 / 复位 | `MCDR\src\core\d3d12_surface.cpp` 的 `presentSurface`、`MCDR\src\core\d3d12_device.cpp` 的 `deviceRemoved` / `logDeviceStatus`，以及 JVM 侧 `D3D12GpuBuffer` | 不专门写报告；只有后续任意一个会失败的调用把它变成上表第二行 | 无 | 不主动退出，见 1.4 |
-| 卡死（watchdog） | `d3d12/debug/D3D12ExitWatchdog.kt` 的 `dumpAndExit` | 不写崩溃报告；把全部线程栈写 stderr 并追加到 `%TEMP%\backend-java.log` | 无 | `System.exit(1)` |
+| Java 异常（后端初始化/能力契约失败） | `d3d12/backend/D3D12Backend.kt` 的 `createWindow` / `createDevice` → `diagnostics/D3D12Fatal.kt:crash` | `D3D12Fatal`：自定义 `CrashReport` + `ReportedException`，最终落到 `crash-reports/` | `D3D12Fatal.showPopup`（原生 `MessageBoxW`） | `ReportedException` 逃出原版候选后端循环，被 `Main.main` 的 `catch (Throwable)` 接住 → 原版崩溃流程 |
+| Java 异常（运行期任意异常） | 渲染/资源调用内部，例如 `d3d12/resource/D3D12GpuBuffer.kt` 的 `mapFailureMessage` | 原版 `CrashReport.forThrowable`（DXRMC 不介入） | 无（原版崩溃界面是游戏内 GUI） | 原版崩溃流程；退出码代码中未明确 |
+| native 访问冲突 / 未处理 SEH | `MCDR/src/diagnostics/d3d12_diagnostics.cpp` 的 `dx12CrashFilter` | **不写文件**，只往 stderr 打 `FATAL` 行 | 无 | 过滤器返回 `EXCEPTION_EXECUTE_HANDLER`，由 Windows 按未处理异常终止进程；代码未设置退出码，实际退出码即异常码（如访问冲突 `0xC0000005`） |
+| 设备被移除 / 复位 | `MCDR\src/render/presentation/d3d12_surface.cpp` 的 `presentSurface`、`MCDR\src/backend/device/d3d12_device.cpp` 的 `deviceRemoved` / `logDeviceStatus`，以及 JVM 侧 `D3D12GpuBuffer` | 不专门写报告；只有后续任意一个会失败的调用把它变成上表第二行 | 无 | 不主动退出，见 1.4 |
+| 卡死（watchdog） | `diagnostics/D3D12ExitWatchdog.kt` 的 `dumpAndExit` | 不写崩溃报告；把全部线程栈写 stderr 并追加到 `%TEMP%\backend-java.log` | 无 | `System.exit(1)` |
 
-补充一条不在这四条里的：**native 库缺失/符号绑定失败**。`d3d12/extern/MCDR_ABI.kt` 把失败记进
+补充一条不在这四条里的：**native 库缺失/符号绑定失败**。`d3d12/ffi/MCDR_ABI.kt` 把失败记进
 `LOAD_FAILURE`，之后任何 `requireLoaded()` 都抛 `IllegalStateException("MCDR native library is unavailable: …")`，
 于是它走上表第一行——被 `createDevice` 的 `catch (t: Throwable)` 接住，交给 `D3D12Fatal.crash`。
 
@@ -39,10 +39,9 @@ D3D12 的失败一旦落进这一层，就会静默变成一次 OpenGL 启动：
    异常一路冒到 `Main.main` 的 `catch (Throwable)`；`CrashReport.forThrowable` 会复用我们这份报告，
    最后 `Minecraft.crash(...)` 写出 `crash-reports/` 并弹出崩溃报告界面。
 
-`crash` 的调用点只有三处，都在 `D3D12Backend.kt`：`createWindow` 里 `SDL_CreateWindow` 返回 0、
-`[debug] failDevice` 打开的故意失败钩子、以及 `createDevice` 末尾的 `catch (t: Throwable)`。
-进入 `catch` 前会先 `device.close()`（自检阶段的 catch 里），并打两条 ERROR：
-`D3D12 self-test failed`（带栈）与 `D3D12 failure is fatal by design: no GL/Vulkan fallback, …`。
+`crash` 的调用点只有两处，都在 `D3D12Backend.kt`：`createWindow` 里 `SDL_CreateWindow` 返回 0，
+以及 `createDevice` 末尾的 `catch (t: Throwable)`。初始化失败会打出
+`D3D12 initialization failed`（带栈）与 `D3D12 failure is fatal by design: no GL/Vulkan fallback, …`。
 
 `resetPreferredGraphicsApi` 有两条实现，取决于 `Minecraft` 实例是否已经存在：
 
@@ -113,12 +112,10 @@ watchdog 杀掉（watchdog 只看 `Render thread` 在不在），只能由用户
 
 ### 1.5 卡死：`D3D12ExitWatchdog`
 
-在 `IllusionClient` 的 `init` 里 `D3D12ExitWatchdog.start()`（mod 加载期启动，客户端专用）。
+创建 D3D12 设备时，`D3D12ExitWatchdog.start` 接收当前渲染线程。
 
 - 线程名 `backend-exit-watchdog`，`isDaemon = true`。
-- 每 `POLL_MS = 5_000` ms 扫一次 `Thread.getAllStackTraces()`，看有没有名字恰为 `Render thread` 的线程。
-- **先见到过** `Render thread` 才开始判退出（`sawRenderThread`），避免慢启动被误判成退出卡死。
-- 一旦该线程消失，再等 `GRACE_MS = 15_000` ms 复核；仍不在就 `dumpAndExit()`。
+- 守护线程通过 `join()` 等待渲染线程结束。宽限 15 秒后 JVM 仍在运行才调用 `dumpAndExit()`。
 - `dumpAndExit` 把全部线程的 `name [state] daemon=` 与栈帧打到 stderr，并**追加**写
   `%TEMP%\backend-java.log`（`System.getProperty("java.io.tmpdir")`，失败就只留 stderr），最后 `System.exit(1)`。
 
@@ -136,7 +133,7 @@ watchdog 杀掉（watchdog 只看 `Render thread` 在不在），只能由用户
 | 字段 | 值从哪来 | 为什么 D3D12 问题非要它 |
 | --- | --- | --- |
 | description（标题） | 常量 `TITLE`：`DXRMC: the Direct3D 12 backend failed to initialise; the preferred graphics API is back to default` | 报告列表/首屏就能看出「不是随便哪个 mod 崩了」，并顺带告知设置已被复位 |
-| `Failure` | `crash` 的 `what` 形参：`SDL_CreateWindow failed for DX12 (video driver: …)`、`DX12 self-test failed: <异常>`、`simulated Direct3D 12 device failure ([debug] failDevice = true)` | 具体失败点。自检失败时 `what` 里带的是异常 `toString()`，因此包含原生返回码 |
+| `Failure` | `crash` 的 `what` 形参：`SDL_CreateWindow failed for DX12 (video driver: …)` 或 `DX12 initialization failed: <异常>` | 具体失败点，异常 `toString()` 会保留原生返回码 |
 | `Fallback` | 固定文案：`disabled by DXRMC: Direct3D 12 is the only backend offered, so the game does not silently continue on OpenGL/Vulkan` | 直接堵住「为什么不自动换 GL」这个最常见疑问，也说明这是**策略**不是缺陷 |
 | `preferredGraphicsBackend` | 复位函数的返回值，形如 `reset "d3d12" -> "default", marked startedCleanly …, and saved options.txt (…)` | 下一次启动到底会试哪个后端、为什么不会再被改成 opengl |
 | `Next launch` | 固定文案：设置已被 DXRMC 自己复位、本次崩溃按「已处理关停」记录，所以原版的不洁关停保护不会强推 OpenGL；要再试 D3D12 请去「选项 → 视频设置」重新选 | 避免用户以为「DXRMC 自己关掉了 D3D12」 |
@@ -203,12 +200,11 @@ watchdog 杀掉（watchdog 只看 `Render thread` 在不在），只能由用户
   报告与 `ReportedException` 照旧。
 - 已弃用的逃生口（不作为唯一入口）：系统属性 `-Ddxrmc.noPopup=true`；Gradle 侧的 `-Pdxrmc.noPopup`
   转发成它。`D3D12Settings` 里这两条是「或」的关系。
-- 与自动化自检配套：`[debug] failDevice` / `selfTest*` 故意让后端失败时，如果不关弹窗，无人值守的
-  CI / 回归就会停在一个等点击的模态框上。
+- 行为验证不再通过配置项让后端故意失败；独立 probe 进程应使用 `noCrashPopup` 或进程级超时处理模态错误。
 
 ## 4. 日志体系
 
-### 4.1 唯一出口：`misc/IllusionLogger.kt`
+### 4.1 唯一出口：`diagnostics/IllusionLogger.kt`
 
 JVM 侧只有这一个门面，所有地方都不得直接 `println` / `System.err.println`：
 
@@ -309,7 +305,7 @@ int formatLogPrefix(char* out, size_t outSize, const char* level, const char* lo
 - **工单号只留在代码注释里**，消息正文里不出现。
 - native 前缀只由 `formatLogPrefix()` 生成；JVM 出口只有 `IllusionLogger`；`MCDR_ABI` 里 FFM 调用失败也走
   `IllusionLogger.warnMessage`。
-- 裸 `fprintf(stderr, …)` 只留给**崩溃旁路**与 JVM 自检，且行首写 `FATAL ` 而不是 `[dx12] `。
+- 裸 `fprintf(stderr, …)` 只留给**崩溃旁路**与 JVM 初始化错误，且行首写 `FATAL ` 而不是 `[dx12] `。
 
 ### 4.6 现存的不一致（复核时优先看）
 
@@ -322,11 +318,10 @@ int formatLogPrefix(char* out, size_t outSize, const char* level, const char* lo
    和前 4 次特定用途的关闭生效，属于临时手段而非日志规范。
 4. 环境变量名在注释与代码之间不一致：`IllusionLogger` 实际读的是 `D3D12_LOG_VERBOSE`，而
    `IllusionConfig` 与该类自己的注释里写的是 `DX12_LOG_VERBOSE`。只有前者生效。
-5. `D3D12ExitWatchdog` 的 dump 头行写「after 20s」，实际是 5 s 轮询 + 15 s 宽限。
 
 ## 5. 诊断开关清单
 
-全部在 `config/dxr_mc-client.toml`，由 `IllusionConfig.kt` 定义、`D3D12Settings` 解析成 `Snapshot`。
+全部在 `config/dxr_mc-client.toml`，由 `config/IllusionConfig.kt` 定义、`D3D12Settings` 解析成 `Snapshot`。
 需要 native 在建设备前就知道的值通过专用 ABI 或 `D3D12SetEnvironment` 推进去（配置是唯一入口）。
 
 ### 5.1 `[logging]`
@@ -345,32 +340,33 @@ int formatLogPrefix(char* out, size_t outSize, const char* level, const char* lo
 | `pixCapture` | `false` | 启动时加载 PIX 的抓帧层（`WinPixGpuCapturer.dll`），PIX 才能对本进程抓 GPU 帧 | 必须在**第一个 D3D12 设备创建前**加载，所以 `gameRestart()`；PIX 要开着才能真正保存 |
 | `pixDirectory` | `""` | PIX 安装目录或其中某个 DLL 的路径 | 空 = 自动检测（先找 MCDR.dll 旁边，再找 `%ProgramFiles%\Microsoft PIX\<版本>`）；`gameRestart()` |
 | `pixTimingCapture` | `false` | 启用 F9（`选项 → 控制 → DXRMC`）的 PIX **timing** 抓帧 | 按下才抓，帧数在按下瞬间读配置，**不用重启**；ETW 会话要求当前用户能创建（PIX 文档建议加进 `Performance Log Users` 组，不需要提权） |
+| `debugWindow` | `false` | 显示 D3D12 诊断面板 | 改配置后即时生效。F10 可在本次游戏中开关，键位在 `选项 → 控制 → DXRMC` 修改。 |
 | `pixCaptureFrames` | `600`（60..20000） | 一次按键抓多少帧 | 60 fps 下 600 帧约 10 秒，开内存事件后文件可达数百 MB |
-| `debugLayer` | `false` | 带 D3D12 调试层建设备 | 逐调用校验，帧率代价大；要求 `D3D12Core.dll` 旁边有**同版本**的 `d3d12SDKLayers.dll`（vcpkg 的 `installed\x64-windows\debug\bin\` 里那份，版本号与 `D3D12Core.dll` 一致才认），缺了只打一行 `dx12 debug layer: <path> not found - validation stays off` 并照常跑；设备创建失败会自动关掉调试层重试；`gameRestart()`。开关经专用 ABI `mcdr_dx12SetDebugLayer` 在设备创建前送达，不依赖环境变量 |
+| `debugLayer` | `false` | 带 D3D12 调试层建设备 | 逐调用校验，帧率代价大；**Agility SDK 的 D3D12Core 生效时会被忽略**（inbox 校验层对不上）；`gameRestart()` |
+| `frameCallCounters` | `false` | 统计 MCDR 的 D3D12 调用 | 每 300 次成功 Present 输出一次均值，单位为次/帧。 |
+| `frameJvmAllocations` | `false` | 统计 D3D12 渲染线程的 JVM 分配 | 每 300 次 `Minecraft.renderFrame` 返回，记录平均和最大每帧字节数。把 `[logging] logLevel` 设为 `"INFO"` 即可查看 `JVM alloc:` 日志。 |
 | `profiling` | `false` | 逐帧/逐批次计时（对应已弃用的 `DX12_PROF=1` 环境变量）：记录、PSO 绑定、pass 提交的 CPU 毫秒 | 每批几次计时读取；`gameRestart()` 类的一次性读取 |
 | `dumpHlsl` | `false` | 把每次翻译出的 HLSL 落盘到游戏目录下 `dxrmc/hlsl/` | 最多 60 对；stage 行为异常时是唯一的现场 |
 | `skipGlSwap` | `false` | 让残留的 GL surface `present()` 变空操作 | 只在 `[renderer] glContext = true` 时才有意义 |
 | `asyncRenderThread` | `true` | 独立渲染线程（acquire/present/fence 等待离主线程） | 关掉是**诊断手段**：怀疑渲染线程与录制线程抢同一个堆时用来隔离；`gameRestart()` |
 | `temporalChain` | `false` | 强制打开时域链（jitter、投影注入、velocity attachment） | 玩法上不需要（选 TAA/DLAA/DLSS 会自动开）；没有 AA 时观察链路用 |
 | `temporalJitter` | `true` | 是否把亚像素 jitter 注入投影矩阵 | 关掉可分离「jitter 错了」与「矩阵错了」 |
-| `selfTestSurface` | `false` | 在真实窗口上建/呈现/销毁一条一次性交换链 | **默认关**：RTSS/Afterburner 会把 OSD 绑到第一条被 Present 的链上，自检链会把它抢走一整个会话；`gameRestart()` |
-| `selfTestMesh` | `false` | mesh shader 自检（DXC 现场编译 → mesh PSO → DispatchMesh → 回读） | 现场编译 HLSL，不放进启动关键路径；`gameRestart()` |
-| `selfTestCompute` | `false` | compute 自检（`cs_6_8` → compute PSO → Dispatch → 回读），同时驱动着色率图像（R8_UINT SRI）自检 | 同上；`gameRestart()` |
-| `meshDiagnostics` | `NONE` | 一次性 mesh 回读隔离：`CLEAR` 只写平色再回读，`PASS` 先跑完整 mesh pass | 区分「回读通路坏了」与「pass 没落到纹理上」；只在取证时开 |
-| `failDevice` | `false` | 故意让建设备第一步就失败 | 端到端验证失败策略（不回退 + 复位设置 + 带说明的崩溃报告）；配合 `noCrashPopup` 用；**不要用来玩游戏** |
 | `noCrashPopup` | `false` | 抑制致命错误对话框，只写崩溃报告 | 自动化运行必备（对话框是模态的，会一直等一个不会到来的点击） |
 
-另外三组**每次启动都会跑**、没有开关的 Java 侧自检：`selfTestJavaResources`、`selfTestCommandLayer`、
-`selfTestPipelines`（在 `D3D12Backend.createDevice` 里无条件调用）。任何一组抛异常都会关设备并走
-`D3D12Fatal.crash("DX12 self-test failed: …")`——所以「什么都没改却启动崩溃」时先看这三组。
+资源、工作图和 ABI 的行为验证位于 `src/probes/`，不在 `D3D12Backend.createDevice` 启动路径执行。
+
+JVM 分配量取 `ThreadMXBean` 的渲染线程计数差，范围从 `renderFrame` 入口到返回。后台区块线程、原生内存和 VRAM 不在计数范围内。做对照时给两次运行使用同一场景、采样开关和日志级别，只比较稳定场景内完整的 300 帧窗口。
+
+按 F10 切换游戏右上方的诊断面板，标题界面、加载、设置、暂停和世界内都可用。左上角保留给着色器编译进度。按住键只切换一次，正在编辑键位时暂停响应。控制设置可改成其他键、组合键或鼠标按钮。
+
+面板由游戏 GUI 绘制，常规采样间隔 250 ms。Native ImGui 把面板写入 `DynamicTexture` 持有的 RGBA8 像素缓冲，D3D12 按常规 GUI 纹理上传和绘制。字体图集按窗口显示 DPI 和 GUI 缩放后的实际纹理尺寸重建，使用水平 3 倍、垂直 2 倍 oversampling，纹理采样使用双线性过滤，避免高 DPI 或缩放后的文字发虚和锯齿。渲染 FPS 和 CPU 帧耗时取自 Minecraft，呈现 FPS 来自成功回执并包含生成帧。两个等待值显示最近一次结算异步命令提交和读取 Present 回执的 CPU 时间。显存显示适配器专用容量，JVM heap 显示已用和上限。GPU 帧耗时与显存用量、预算显示 `Not measured`。切换世界后重新采样，隐藏面板或退出游戏时释放纹理。
+
+D3D12 地形可见性随 JVM 渲染 profiler 每 300 帧在 DEBUG 日志中报告。`sections` 行的 `refreshes` 是本窗口内实际刷新视锥列表的次数，`reachableNonempty` 是最后一次刷新时该棵八叉树已接纳的不同区块位置数（仅统计插入时已加载、非空的位置），`frustum` 是同次遍历追加到原版 `visibleSections` 的条目数。没有刷新时省略这一行。空区块也可参与 BFS 传播；WG 候选和最终 draw 数需单独采集。
 
 ### 5.3 自动化入口（不是功能开关）
 
 构建脚本里的 `-Pdxrmc.*` 只用于自动化跑测试，按项目约定**不是功能入口**：
 
-- `-Pdxrmc.selfTest=fg-on@20,fg-off@400` → 系统属性 `dxrmc.selfTest`，由
-  `dxrmc/framegen/FrameGenerationSelfTest.install()` 在 tick 上按时间点开关帧生成；没设属性时只做一次
-  `System.getProperty` 就返回，不注册任何监听器。
 - `-Pdxrmc.noPopup` → 系统属性 `dxrmc.noPopup`，等价于 `[debug] noCrashPopup = true` 的已弃用逃生口。
 
 ### 5.4 设备状态取证（无开关）
@@ -389,28 +385,29 @@ JVM 侧（相对 `Illusion\src\main\kotlin\io\github\dxegp\`）：
 
 | 路径 | 一句话职责 |
 | --- | --- |
-| `d3d12/debug/D3D12Fatal.kt` | 后端失败策略：复位首选图形 API、原生弹窗、自定义崩溃报告，抛 `ReportedException` |
-| `d3d12/debug/D3D12ExitWatchdog.kt` | 退出卡死看守：`Render thread` 消失 15 s 后 dump 全线程栈并 `System.exit(1)` |
-| `d3d12/debug/D3D12DebugInfo.kt` | F3 `system_specs` 组追加的分辨率/显存/后端行，以及地形行的 `with mesh` 后缀 |
-| `d3d12/debug/D3D12FrameStats.kt` | F3 帧率行的 `rendered/output` 双数值与 `(FG n.nx)` 倍率（1 s 窗口 + 指数平滑） |
-| `d3d12/debug/D3D12VrsDebugEntry.kt` | 独立的 F3 debug entry（`dxr_mc:vrs`），VRS 诊断行可由玩家在 F3+F6 里开关 |
-| `misc/IllusionLogger.kt` | JVM 侧唯一日志出口 + 级别枚举 + 把级别/关停标记/镜像文件路径推给 native |
-| `misc/settings/D3D12Settings.kt` | 把配置解析成不可变 `Snapshot`，并用 ABI/环境变量推给 native（建设备前就要的值） |
-| `d3d12/backend/D3D12Backend.kt` | 后端入口：窗口/设备创建、三组无条件自检、失败时调 `D3D12Fatal.crash` |
-| `d3d12/extern/MCDR_ABI.kt` | FFM 绑定；`LOAD_FAILURE`/`isAvailable()` 与日志/诊断相关导出（SetLogLevel、SetLogFile、SetPIX…） |
-| `d3d12/render/core/D3D12GpuBuffer.kt` | 识别设备移除（三个 HRESULT）、一次性报告、把 `mcdrLastError` 原文带进异常 |
-| `d3d12/render/core/D3D12GpuSurface.kt` | `present()`：blit/呈现推进、帧统计计数、`DXGI_STATUS_OCCLUDED` 等的 JVM 侧表现 |
-| `d3d12/backend/D3D12PixCaptureController.kt` | F9 键位与 PIX timing 抓帧的启停/帧数预算（配置在按下瞬间读） |
-| `dxrmc/framegen/FrameGenerationSelfTest.kt` | 只给自动化用的 tick 钩子（`dxrmc.selfTest` 属性驱动） |
-| `IllusionConfig.kt` | `[logging]` / `[debug]` 等全部配置项的定义与中英文注释（配置界面文案来源） |
-| `IllusionClient.kt` | 客户端入口：应用默认日志级别、启动 watchdog、注册 PIX 键位与自检钩子 |
+| `diagnostics/D3D12Fatal.kt` | 后端失败策略：复位首选图形 API、原生弹窗、自定义崩溃报告，抛 `ReportedException` |
+| `diagnostics/D3D12ExitWatchdog.kt` | 退出卡死看守：`Render thread` 消失 15 s 后 dump 全线程栈并 `System.exit(1)` |
+| `diagnostics/D3D12DebugInfo.kt` | F3 `system_specs` 组追加的分辨率/显存/后端行，以及地形行的 `with mesh` 后缀 |
+| `diagnostics/D3D12FrameStats.kt` | F3 帧率行的 `rendered/output` 双数值与 `(FG n.nx)` 倍率（1 s 窗口 + 指数平滑） |
+| `diagnostics/D3D12VrsDebugEntry.kt` | 独立的 F3 debug entry（`dxr_mc:vrs`），VRS 诊断行可由玩家在 F3+F6 里开关 |
+| `diagnostics/IllusionLogger.kt` | JVM 侧唯一日志出口 + 级别枚举 + 把级别/关停标记/镜像文件路径推给 native |
+| `config/D3D12Settings.kt` | 把配置解析成不可变 `Snapshot`，并用 ABI/环境变量推给 native（建设备前就要的值） |
+| `d3d12/backend/D3D12Backend.kt` | 后端入口：窗口/设备创建、能力契约检查、失败时调 `D3D12Fatal.crash` |
+| `d3d12/ffi/MCDR_ABI.kt` | FFM 绑定；`LOAD_FAILURE`/`isAvailable()` 与日志/诊断相关导出（SetLogLevel、SetLogFile、SetPIX…） |
+| `d3d12/resource/D3D12GpuBuffer.kt` | 识别设备移除（三个 HRESULT）、一次性报告、把 `mcdrLastError` 原文带进异常 |
+| `d3d12/surface/D3D12GpuSurface.kt` | `present()`：blit/呈现推进、帧统计计数、`DXGI_STATUS_OCCLUDED` 等的 JVM 侧表现 |
+| `diagnostics/D3D12PixCaptureController.kt` | F9 键位与 PIX timing 抓帧的启停/帧数预算（配置在按下瞬间读） |
+| `diagnostics/D3D12DebugWindow.kt` | F10 键位、面板纹理生命周期和每秒最多四次的常规采样 |
+| `config/IllusionConfig.kt` | `[logging]` / `[debug]` 等全部配置项的定义与中英文注释（配置界面文案来源） |
+| `IllusionClient.kt` | 客户端入口：应用默认日志级别、启动 watchdog、注册 PIX 键位 |
 
 native 侧（相对仓库根）：
 
 | 路径 | 一句话职责 |
 | --- | --- |
-| `MCDR\src\core\d3d12_device.cpp` | `gLogLevel` / `formatLogPrefix` / `emitLogLine` / `dbgLog*` / 镜像文件 / SEH `dx12CrashFilter` / `deviceStatusText` / `deviceRemoved` |
-| `MCDR\src\core\d3d12_surface.cpp` | `presentSurface` 的 HRESULT 分支、`DXGI_ERROR_DEVICE_REMOVED` 时调 `logDeviceStatus` |
+| `MCDR/src/diagnostics/d3d12_diagnostics.cpp` | `gLogLevel` / `formatLogPrefix` / `emitLogLine` / `dbgLog*` / 镜像文件 / SEH `dx12CrashFilter` |
+| `MCDR/src/backend/device/d3d12_device.cpp` | `deviceStatusText` / `logDeviceStatus` / `deviceRemoved` |
+| `MCDR\src/render/presentation/d3d12_surface.cpp` | `presentSurface` 的 HRESULT 分支、`DXGI_ERROR_DEVICE_REMOVED` 时调 `logDeviceStatus` |
 | `MCDR\src\c_abi\abi_common.cpp` | 公共错误状态与字符串写出（`mcdrLastError` 的读写），供 JVM 侧把 native 原文带进异常/日志 |
 
 ## 7. 文档维护

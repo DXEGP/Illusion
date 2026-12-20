@@ -1,59 +1,136 @@
 package io.github.dxegp.d3d12.backend
 
-import com.mojang.renderpearl.api.pipeline.BindGroupLayout
-import com.mojang.renderpearl.api.pipeline.RenderPipeline
-import com.mojang.renderpearl.api.pipeline.UniformType
 import com.mojang.renderpearl.backend.api.BackendRenderPipeline
-import io.github.dxegp.d3d12.extern.MCDR_ABI
-import io.github.dxegp.d3d12.render.shader.D3D12IntermediaryShaderModule
+import com.mojang.renderpearl.api.pipeline.RenderPipeline
+import io.github.dxegp.d3d12.ffi.MCDR_ABI
 
-/**
- * 编译后的渲染管线：持有 native 的 `Dx12Pipeline*`（D3DCompile 字节码 + root signature + PSO）。
- * 由 D3D12Device.precompilePipeline 创建、clearPipelineCache 统一销毁；bindings 由 [buildBindings] 动态推导。
- */
+internal data class D3D12TerrainVisibilityUniform(val binding: String, val layout: String, val member: String)
+
+internal data class D3D12TerrainVisibilityProgram(
+    val uniforms: List<D3D12TerrainVisibilityUniform>,
+    val backfaceCull: Boolean,
+    val depthPyramid: Boolean,
+) {
+    val bindings = uniforms.map { it.binding }.distinct()
+}
+
+internal class D3D12TerrainProgram(val location: String, val handle: Long, val pageLimit: Int, val bindings: MCDR_ABI.TerrainGraphBindings,
+    val visibility: D3D12TerrainVisibilityProgram?, val candidateLayout: MCDR_ABI.TerrainCandidateLayout)
 class D3D12CompiledRenderPipeline(
     private val info: RenderPipeline,
     private var handle: Long,
-    private val vertexShader: D3D12IntermediaryShaderModule,
-    private val fragmentShader: D3D12IntermediaryShaderModule,
-    private val vertexHlsl: String,
-    private val fragmentHlsl: String,
-    /** 转换器接管的 buffer texture：这些条目的 HLSL 是 `ByteAddressBuffer`，描述符要建 RAW 视图。 */
-    private val rawBuffers: Set<String> = emptySet(),
+    bindings: List<D3D12BindGroupEntry> = emptyList(),
+    val rootConstants: io.github.dxegp.d3d12.shader.D3D12RootConstantLayout? = null,
+    val cameraReprojectable: Boolean = false,
 ) : BackendRenderPipeline {
-    /** 管线生命周期内恒定，缓存以避免每帧重复构建（含 stream/集合分配）。 */
+    internal val bindingLayout = D3D12BindingLayout(bindings)
+    internal val uniformBindings = bindingLayout.entries.filter { it.type == D3D12BindGroupEntry.Type.UNIFORM_BUFFER }
+    private val motionBindingLayouts = HashMap<String, D3D12BindingLayout>()
+    private val additionalBindingLayouts = HashMap<String, D3D12BindingLayout>()
     @Volatile
-    private var cachedBindings: List<D3D12BindGroupEntry>? = null
+    private var closed = false
+    private var retainedPasses = 0
+
+    @Synchronized
+    internal fun motionBindingLayout(parameterName: String, historyName: String,
+        additionalParameterName: String? = null): D3D12BindingLayout {
+        val key = "$parameterName\u0000$historyName\u0000${additionalParameterName ?: ""}"
+        return motionBindingLayouts.getOrPut(key) {
+            val additional = additionalParameterName?.let {
+                D3D12BindGroupEntry(D3D12BindGroupEntry.Type.UNIFORM_BUFFER, it, null)
+            }
+            val motionSlot = bindingLayout.entries.size + if (additional == null) 0 else 1
+            D3D12BindingLayout(bindingLayout.entries + listOfNotNull(additional) + listOf(
+                D3D12BindGroupEntry(D3D12BindGroupEntry.Type.UNIFORM_BUFFER, parameterName, null),
+                D3D12BindGroupEntry(D3D12BindGroupEntry.Type.TEXEL_BUFFER, historyName,
+                    com.mojang.renderpearl.api.GpuFormat.RGBA32_FLOAT)),
+                intArrayOf(motionSlot, motionSlot + 1))
+        }
+    }
+
+    @Synchronized
+    internal fun additionalBindingLayout(parameterName: String): D3D12BindingLayout =
+        additionalBindingLayouts.getOrPut(parameterName) {
+            D3D12BindingLayout(bindingLayout.entries + D3D12BindGroupEntry(
+                D3D12BindGroupEntry.Type.UNIFORM_BUFFER, parameterName, null))
+        }
+
+    internal var rasterMotionPso: Long = 0L
+        private set
+    internal var rasterMotionLineQuadPso: Long = 0L
+        private set
+    internal var rasterMotionExact: Boolean = false
+        private set
+
+    internal fun attachRasterMotionVariant(pso: Long, exact: Boolean, lineQuadPso: Long = 0L) {
+        check(pso != 0L && rasterMotionPso == 0L && rasterMotionLineQuadPso == 0L)
+        rasterMotionPso = pso
+        rasterMotionLineQuadPso = lineQuadPso
+        rasterMotionExact = exact
+    }
 
     /** meshlet 版地形的 PSO（`D3D12MeshletShader` 的 MS + 同一条 PS）：每线程组 16 quad。 */
     var meshletPso: Long = 0L
         private set
 
-    /** 挂上 meshlet 变体（重复挂会先释放旧的）。`asActive` = 该 PSO 带 AS 剔除。 */
-    fun attachMeshletVariant(pso: Long, asActive: Boolean) {
+    private var meshletCullPso: Long = 0L
+    private val meshletSizes = mutableMapOf<Int, Pair<Long, Long>>()
+    private var terrainSizes: MutableMap<Int, Long> = mutableMapOf()
+    private var terrainMotionSizes: MutableMap<Int, Long> = mutableMapOf()
+    val terrainProgram: Long get() = terrainGraph?.handle ?: 0L
+    internal var terrainGraph: D3D12TerrainProgram? = null
+        private set
+
+    fun terrainPipeline(quads: Int): Long = terrainSizes[quads] ?: 0L
+    internal val hasTerrainRasterMotionVariant: Boolean get() = terrainMotionSizes.isNotEmpty()
+
+    internal fun terrainRasterMotionPipeline(quads: Int): Long = terrainMotionSizes[quads] ?: 0L
+
+    internal fun attachTerrainVariants(program: D3D12TerrainProgram, pipelines: Map<Int, Long>,
+        motionPipelines: Map<Int, Long>) {
+        check(terrainProgram == 0L && (motionPipelines.isEmpty() || motionPipelines.keys == pipelines.keys))
+        terrainSizes = pipelines.toMutableMap()
+        terrainMotionSizes = motionPipelines.toMutableMap()
+        terrainGraph = program
+    }
+
+    fun attachMeshletSize(quads: Int, pso: Long, cullPso: Long) {
+        if (quads == 16) attachMeshletVariants(pso, cullPso)
+        else {
+            meshletSizes.put(quads, pso to cullPso)?.let { previous ->
+                if (previous.first != 0L) MCDR_ABI.D3D12DestroyPipeline(previous.first)
+                if (previous.second != 0L) MCDR_ABI.D3D12DestroyPipeline(previous.second)
+            }
+        }
+    }
+
+    fun attachMeshletVariants(pso: Long, cullPso: Long) {
         if (this.meshletPso != 0L && this.meshletPso != pso) {
             MCDR_ABI.D3D12DestroyPipeline(this.meshletPso)
         }
+        if (this.meshletCullPso != 0L && this.meshletCullPso != cullPso) {
+            MCDR_ABI.D3D12DestroyPipeline(this.meshletCullPso)
+        }
         this.meshletPso = pso
-        this.meshletAs = asActive
+        this.meshletCullPso = cullPso
     }
 
-    fun hasMeshletVariant(): Boolean = this.meshletPso != 0L
+    fun hasMeshletVariant(cull: Boolean, quads: Int = 16): Boolean = meshletPipeline(cull, quads) != 0L
 
-    /** meshlet 变体是否带 AS（派发组数按 ceil(meshlet/32) 折算）。 */
-    var meshletAs: Boolean = false
-        private set
-
-    fun meshletPipeline(): Long = this.meshletPso
+    fun meshletPipeline(cull: Boolean, quads: Int = 16): Long =
+        if (quads == 16) { if (cull) this.meshletCullPso else this.meshletPso }
+        else meshletSizes[quads]?.let { if (cull) it.second else it.first } ?: 0L
 
     /**
      * 线管线的 **TRIANGLES 拓扑变体** PSO：同一套着色器/顶点/索引，只换 `PrimitiveTopologyType`。
-     * D3D12 没有宽线（`LINELIST` 恒 1px），线宽只靠 vsh 把端点横移，必须摊成两个三角形才是一条带子。
+     * D3D12 没有宽线（`LINELIST` 恒 1px），线宽必须摊成两个三角形才是一条带子。
      */
     private var lineQuadPso: Long = 0L
 
     /** 挂上三角形变体（重复挂会先释放旧的）。 */
+    @Synchronized
     fun attachLineQuadVariant(pso: Long) {
+        check(!closed && retainedPasses == 0)
         if (this.lineQuadPso != 0L && this.lineQuadPso != pso) {
             MCDR_ABI.D3D12DestroyPipeline(this.lineQuadPso)
         }
@@ -64,19 +141,6 @@ class D3D12CompiledRenderPipeline(
 
     fun lineQuadPipeline(): Long = this.lineQuadPso
 
-    var gbufferProgram: Long = 0L
-        private set
-
-    fun attachGBufferProgram(program: Long) {
-        if (this.gbufferProgram != 0L && this.gbufferProgram != program) {
-            check(MCDR_ABI.D3D12ReleaseRtGBufferProgram(this.gbufferProgram))
-        }
-        this.gbufferProgram = program
-    }
-
-    fun hasGBufferVariant(): Boolean = this.gbufferProgram != 0L
-
-
     fun info(): RenderPipeline {
         return this.info
     }
@@ -85,52 +149,11 @@ class D3D12CompiledRenderPipeline(
         return this.handle
     }
 
-    /** 从 BindGroupLayout + shader modules 推导绑定条目，逻辑镜像 D3D12ShaderCompiler.addToBindGroup。 */
-    fun buildBindings(): List<D3D12BindGroupEntry> {
-        val cached = this.cachedBindings
-        if (cached != null) {
-            return cached
-        }
-        val allUniforms =
-            BindGroupLayout.flattenUniforms(this.info.bindGroupLayouts)
-        val allNames = mutableSetOf<String>()
-        allUniforms.forEach { u -> allNames.add(u.name()) }
+    fun buildBindings(): List<D3D12BindGroupEntry> = bindingLayout.entries
 
-        val entries = mutableListOf<D3D12BindGroupEntry>()
-        val seen = mutableSetOf<String>()
-        for (shader in listOf(vertexShader, fragmentShader)) {
-            for (buf in shader.uniformBuffers()) {
-                val name = buf.name()
-                if (!allNames.contains(name) || !seen.add(name)) continue
-                entries.add(D3D12BindGroupEntry(D3D12BindGroupEntry.Type.UNIFORM_BUFFER, name, null))
-            }
-            for (sampler in shader.samplers()) {
-                val name = sampler.name()
-                if (!allNames.contains(name) || !seen.add(name)) continue
-                val utbDesc = allUniforms.stream()
-                    .filter { d -> d.name() == name }.findFirst().orElse(null)
-                // 26.3 起 BindGroupLayout 为每个纹理 uniform 都报一条描述，「名字在 allUniforms 里」
-                // 不再等于「texel buffer」：必须按 UniformType 判定（26.2 是靠 getSamplers() 的存在性）。
-                if (utbDesc != null && utbDesc.type() == UniformType.TEXEL_BUFFER) {
-                    // 转换器把该 buffer texture 降级成只读 storage buffer（HLSL 是 ByteAddressBuffer），
-                    // 描述符必须建 RAW 视图；保留格式会得到一个喂不进 ByteAddressBuffer 的类型化视图。
-                    val type = if (name in this.rawBuffers) D3D12BindGroupEntry.Type.RAW_BUFFER
-                        else D3D12BindGroupEntry.Type.TEXEL_BUFFER
-                    entries.add(D3D12BindGroupEntry(type, name,
-                        if (type == D3D12BindGroupEntry.Type.RAW_BUFFER) null else utbDesc.gpuFormat()))
-                } else {
-                    entries.add(D3D12BindGroupEntry(D3D12BindGroupEntry.Type.SAMPLED_IMAGE, name, null))
-                }
-            }
-        }
-        val result = java.util.List.copyOf(entries)
-        this.cachedBindings = result
-        return result
-    }
-
-    /** 26.3 的 `CompiledRenderPipeline` 只剩 [isClosed]/[close]；这是本实现自己的有效性判据。 */
+    /** 本实现自己的有效性判据（26.3 的基类只剩 [isClosed]/[close]）。 */
     fun isValid(): Boolean {
-        return this.handle != 0L
+        return !closed && this.handle != 0L
     }
 
     /**
@@ -149,28 +172,67 @@ class D3D12CompiledRenderPipeline(
     }
 
     override fun isClosed(): Boolean {
-        return this.handle == 0L
+        return closed || this.handle == 0L
     }
 
+    @Synchronized
+    internal fun retainPass() {
+        check(isValid()) { "Cannot record a closed graphics pipeline" }
+        retainedPasses++
+    }
+
+    @Synchronized
+    internal fun releasePass() {
+        check(retainedPasses > 0)
+        retainedPasses--
+        if (retainedPasses == 0 && closed) destroyHandles()
+    }
+
+    @Synchronized
     override fun close() {
+        if (closed) return
+        closed = true
+        if (retainedPasses == 0) destroyHandles()
+    }
+
+    private fun destroyHandles() {
+        if (rasterMotionPso != 0L) MCDR_ABI.D3D12DestroyPipeline(rasterMotionPso)
+        rasterMotionPso = 0L
+        if (rasterMotionLineQuadPso != 0L) MCDR_ABI.D3D12DestroyPipeline(rasterMotionLineQuadPso)
+        rasterMotionLineQuadPso = 0L
+        for (pipeline in terrainSizes.values + terrainMotionSizes.values)
+            MCDR_ABI.D3D12DestroyPipeline(pipeline)
+        terrainSizes.clear()
+        terrainMotionSizes.clear()
+        if (terrainProgram != 0L) MCDR_ABI.D3D12DestroyTerrainWorkGraph(terrainProgram)
+        terrainGraph = null
+        val meshlets = meshletSizes.entries.iterator()
+        while (meshlets.hasNext()) {
+            val entry = meshlets.next()
+            val variant = entry.value
+            if (variant.first != 0L) {
+                MCDR_ABI.D3D12DestroyPipeline(variant.first)
+                entry.setValue(0L to variant.second)
+            }
+            if (variant.second != 0L) MCDR_ABI.D3D12DestroyPipeline(variant.second)
+            meshlets.remove()
+        }
         if (this.meshletPso != 0L) {
             MCDR_ABI.D3D12DestroyPipeline(this.meshletPso)
             this.meshletPso = 0L
         }
-        if (this.lineQuadPso != 0L) {
-            MCDR_ABI.D3D12DestroyPipeline(this.lineQuadPso)
-            this.lineQuadPso = 0L
+        if (this.meshletCullPso != 0L) {
+            MCDR_ABI.D3D12DestroyPipeline(this.meshletCullPso)
+            this.meshletCullPso = 0L
         }
-        if (this.gbufferProgram != 0L) {
-            MCDR_ABI.D3D12ReleaseRtGBufferProgram(this.gbufferProgram)
-            this.gbufferProgram = 0L
+        if (lineQuadPso != 0L) {
+            MCDR_ABI.D3D12DestroyPipeline(lineQuadPso)
+            lineQuadPso = 0L
         }
-        // 先取走再归零：FrontendGpuDevice.close() 与缓存/桥接路径都可能再 close 一次，
-        // 不归零就是同一个 Dx12Pipeline* 被销毁两次（原生 double free → 退出时 0xC0000374 堆损坏）。
         val pipeline = this.handle
-        this.handle = 0L
         if (pipeline != 0L) {
             MCDR_ABI.D3D12DestroyPipeline(pipeline)
+            this.handle = 0L
         }
     }
 }
