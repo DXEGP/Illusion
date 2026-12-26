@@ -61,7 +61,7 @@ Source comments keep only the constraints that bite when you read the code; desi
 ## Details
 
 - [DirectXMod](https://github.com/366862732/DirectXmod) was implemented with JNI. Following the changes in Minecraft 26.1 — the game dropped deobfuscation and upgraded Java 21 to Java 25 LTS, the first LTS release after the FFM API left preview — this project replaces the whole JNI implementation with the [Java FFM API](https://docs.oracle.com/en/java/javase/21/core/foreign-function-and-memory-api.html), which is theoretically faster and makes calling and implementing native code safer and easier.
-- Since release-26.3, the game has switched from LWJGL to SDL, which makes it easier to wrap the backend presentation (26.4-snapshot-5 already introduced a native DXGI-wrapped presentation path). This mod therefore gives up on 26.2 and raises its target Minecraft version to release-26.3 for the next stage of development.
+- Since release-26.3, the game has switched from GLFW to SDL, which makes it easier to wrap the backend presentation (26.4-snapshot-5 already introduced a native DXGI-wrapped presentation path). This mod therefore gives up on 26.2 and raises its target Minecraft version to release-26.3 for the next stage of development.
 
 # Acknowledgments
 This is the acknowledgements part of the project DXRMC.
