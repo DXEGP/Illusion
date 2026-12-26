@@ -60,7 +60,7 @@ Illusion（幻光影现） 是一个基于微软 DirectX 12 后端的 Minecraft 
 ## 一些细枝末节
 
 - 自 Minecraft release-26.1 起，游戏取消了反混淆，并将 Java 21 升级到了 Java 25 LTS，至此 FFM API 在退出预览特性后引来了第一个 LTS 版本。
-- 自 release-26.3 起，游戏从 LWJGL 更换到了 SDL，由此更加容易对后端进行呈现的包装（26.4-snapshot-5 就引入了原生的 DXGI 包装呈现形式），因此本模组将放弃 26.2，直接把目标 Minecraft 版本提升到 release-26.3 进行下一步的开发。
+- 自 release-26.3 起，游戏从 GLFW 更换到了 SDL，由此更加容易对后端进行呈现的包装（26.4-snapshot-5 就引入了原生的 DXGI 包装呈现形式），因此本模组将放弃 26.2，直接把目标 Minecraft 版本提升到 release-26.3 进行下一步的开发。
 
 # 鸣谢
 这是 DXRMC 项目的鸣谢部分：
